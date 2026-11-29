@@ -1408,7 +1408,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         coordinator.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                let current = ((response["result"] as? [String: Any])?["playlist_loop"] as? [[String: Any]])?.first
+                // An empty response is a failed request: leave the line as it is.
+                guard let result = response["result"] as? [String: Any] else {
+                    os_log(.error, log: self.logger, "❌ No status for the artist tap")
+                    return
+                }
+                let current = (result["playlist_loop"] as? [[String: Any]])?.first
                 guard let current = current, let artistID = Self.primaryArtistID(current["artist_id"]) else {
                     os_log(.error, log: self.logger, "❌ Current track has no library artist")
                     CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = false
@@ -1417,15 +1422,18 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 let name = (current["artist"] as? String) ?? "Artist"
                 let artist = Artist(id: artistID, name: name, albumCount: nil)
 
-                // Pushed on top of Now Playing, so Back returns to it. A full
-                // stack has no room: start from the home screen instead.
-                guard let interfaceController = self.interfaceController else { return }
-                if interfaceController.templates.count + self.pushesInFlight >= CarPlaySceneDelegate.maxTemplateDepth {
-                    interfaceController.popToRootTemplate(animated: false) { [weak self] _, _ in
-                        self?.showArtistAlbums(artist: artist)
+                // Like Up Next: rebuild the stack as home, Now Playing, artist, so
+                // Back returns to Now Playing and the stack stays at 3 whatever
+                // depth the tap came from. The artist list is pushed only if Now
+                // Playing is still on top when its albums arrive (the user may
+                // have gone Back, or tapped twice).
+                let nowPlaying = CPNowPlayingTemplate.shared
+                self.interfaceController?.popToRootTemplate(animated: false) { [weak self] _, _ in
+                    guard let self = self else { return }
+                    self.pushTemplateSafely(nowPlaying, animated: false) { [weak self] success, _ in
+                        guard success else { return }
+                        self?.showArtistAlbums(artist: artist, above: nowPlaying)
                     }
-                } else {
-                    self.showArtistAlbums(artist: artist)
                 }
             }
         }
@@ -2294,7 +2302,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    private func showArtistAlbums(artist: Artist, replacing: CPTemplate? = nil) {
+    /// `above`: push only if that template is still on top when the list is ready.
+    private func showArtistAlbums(artist: Artist, replacing: CPTemplate? = nil, above: CPTemplate? = nil) {
         os_log(.info, log: logger, "🎤 Fetching albums for artist: %{public}s", artist.name)
 
         // The Hits rows sit above the albums, so know whether to show them first.
@@ -2307,7 +2316,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             }
 
             self.showPagedList(title: artist.name, leadingSections: leading, usesIcons: hitsAvailable,
-                               emptyText: "No albums", replacing: replacing) { [weak self] offset, limit, done in
+                               emptyText: "No albums", replacing: replacing, above: above) { [weak self] offset, limit, done in
                 guard let self = self else { return }
                 self.fetchArtistAlbums(artistId: artist.id, offset: offset, limit: limit) { [weak self] albums, total in
                     guard let self = self else { return }
@@ -2353,6 +2362,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                emptyText: String = "Nothing here",
                                offset: Int = 0,
                                replacing: CPTemplate? = nil,
+                               above: CPTemplate? = nil,
                                into existing: CPListTemplate? = nil,
                                fetchPage: @escaping (_ offset: Int, _ limit: Int,
                                                      _ completion: @escaping ([CPListItem]?, Int) -> Void) -> Void) {
@@ -2414,6 +2424,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 self.finishReload(existing, sections: sections, limit: limit)
             } else {
                 let template = CPListTemplate(title: title, sections: sections)
+                if let above = above, self.interfaceController?.topTemplate !== above {
+                    os_log(.info, log: self.logger, "↩️ %{public}s: screen it was opened from is gone; not showing it", title)
+                    return
+                }
                 self.showTemplate(template, replacing: replacing)
                 self.registerRefresh(template, limit: limit, usesIcons: usesIcons && offset == 0) { [weak self] template in
                     self?.showPagedList(title: title, leadingSections: leadingSections, usesIcons: usesIcons,
@@ -3504,10 +3518,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         coordinator.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
             guard let self = self else { return }
 
-            let current = ((response["result"] as? [String: Any])?["playlist_loop"] as? [[String: Any]])?.first
-            let hasArtist = Self.primaryArtistID(current?["artist_id"]) != nil
-            DispatchQueue.main.async {
-                CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = hasArtist
+            // An empty response is a failed request: leave the artist line as it is.
+            if let result = response["result"] as? [String: Any] {
+                let current = (result["playlist_loop"] as? [[String: Any]])?.first
+                let hasArtist = Self.primaryArtistID(current?["artist_id"]) != nil
+                DispatchQueue.main.async {
+                    CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = hasArtist
+                }
             }
 
             guard let result = response["result"] as? [String: Any],
