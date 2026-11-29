@@ -55,9 +55,10 @@ final class CarPlayStackCapTests: XCTestCase {
         XCTAssertEqual(action([false, false, false], replace: false), .push)
     }
 
-    func testNotOpenedFromTheTopScreenNeverReplaces() {
-        // pushTemplateSafely passes replaceAtCap false when the screen the push
-        // came from is no longer on top (a late reply).
-        XCTAssertEqual(action([false, false, false, false], replace: false), .refuse)
+    func testOnlyThePushOpenedFromTheTopScreenMayReplace() {
+        let artist = NSObject(), other = NSObject()
+        XCTAssertTrue(CarPlaySceneDelegate.mayReplace(top: artist, from: artist))
+        XCTAssertFalse(CarPlaySceneDelegate.mayReplace(top: other, from: artist))   // late reply
+        XCTAssertFalse(CarPlaySceneDelegate.mayReplace(top: artist, from: nil))     // error screens, retries
     }
 }

@@ -330,7 +330,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
         let stack = interfaceController.templates.map { $0 is CPNowPlayingTemplate }
         let pushingNowPlaying = template is CPNowPlayingTemplate
-        let replaceAtCap = from != nil && interfaceController.topTemplate === from
+        let replaceAtCap = Self.mayReplace(top: interfaceController.topTemplate, from: from)
         let action = Self.pushAction(stack: stack, inFlight: pushesInFlight,
                                      pushingNowPlaying: pushingNowPlaying, replaceAtCap: replaceAtCap)
         switch action {
@@ -362,6 +362,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     enum PushAction: Equatable { case push, replaceTop, refuse }
+
+    /// A push may replace the top screen only if it was opened from that screen.
+    static func mayReplace(top: AnyObject?, from: AnyObject?) -> Bool {
+        guard let from = from else { return false }
+        return top === from
+    }
 
     /// What a push does with the current stack (`stack[i]` is true for Now
     /// Playing). Replacing needs no push in flight (the top might not be what
@@ -430,13 +436,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func showPlaylists() {
         os_log(.info, log: logger, "📂 Showing playlists in CarPlay")
 
+        let openedFrom = interfaceController?.topTemplate
         fetchPlaylists { [weak self] playlists in
-            self?.displayPlaylists(playlists)
+            self?.displayPlaylists(playlists, from: openedFrom)
         }
     }
 
-    private func displayPlaylists(_ playlists: [Playlist]) {
-        showPagedList(title: "Playlists", emptyText: "No playlists") { [weak self] offset, limit, done in
+    private func displayPlaylists(_ playlists: [Playlist], from: CPTemplate? = nil) {
+        showPagedList(title: "Playlists", emptyText: "No playlists", from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             let page = playlists.dropFirst(offset).prefix(limit)
             let items = page.map { playlist -> CPListItem in
@@ -1121,8 +1128,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// showPlaylists → fetch → display skeleton.
     private func showFavorites() {
         os_log(.info, log: logger, "⭐ Showing favorites in CarPlay")
+        let openedFrom = interfaceController?.topTemplate
         fetchFavorites { [weak self] favorites in
-            self?.displayFavorites(favorites)
+            self?.displayFavorites(favorites, from: openedFrom)
         }
     }
 
