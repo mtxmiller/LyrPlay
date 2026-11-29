@@ -1387,6 +1387,60 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         showUpNextQueue()
     }
 
+    func nowPlayingTemplateAlbumArtistButtonTapped(_ nowPlayingTemplate: CPNowPlayingTemplate) {
+        os_log(.info, log: logger, "🎤 Artist tapped on Now Playing screen")
+        showCurrentTrackArtist()
+    }
+
+    /// Opens the current song's artist. Asks the server at tap time, so the
+    /// artist is the one playing now even if the track just changed.
+    private func showCurrentTrackArtist() {
+        guard let coordinator = AudioManager.shared.slimClient else { return }
+        let playerID = SettingsManager.shared.playerMACAddress
+
+        // tag "a" = artist name, "s" = artist_id (absent for radio and other streams).
+        let statusCommand: [String: Any] = [
+            "id": 1,
+            "method": "slim.request",
+            "params": [playerID, ["status", "-", 1, "tags:as"]]
+        ]
+
+        coordinator.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let current = ((response["result"] as? [String: Any])?["playlist_loop"] as? [[String: Any]])?.first
+                guard let current = current, let artistID = Self.primaryArtistID(current["artist_id"]) else {
+                    os_log(.error, log: self.logger, "❌ Current track has no library artist")
+                    CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = false
+                    return
+                }
+                let name = (current["artist"] as? String) ?? "Artist"
+                let artist = Artist(id: artistID, name: name, albumCount: nil)
+
+                // Pushed on top of Now Playing, so Back returns to it. A full
+                // stack has no room: start from the home screen instead.
+                guard let interfaceController = self.interfaceController else { return }
+                if interfaceController.templates.count + self.pushesInFlight >= CarPlaySceneDelegate.maxTemplateDepth {
+                    interfaceController.popToRootTemplate(animated: false) { [weak self] _, _ in
+                        self?.showArtistAlbums(artist: artist)
+                    }
+                } else {
+                    self.showArtistAlbums(artist: artist)
+                }
+            }
+        }
+    }
+
+    /// The first id of an `artist_id` value. LMS sends a number, a string, or
+    /// "id1,id2" when a track has several artists. Nil when there's none.
+    static func primaryArtistID(_ raw: Any?) -> String? {
+        guard let raw = raw else { return nil }
+        let text = "\(raw)"
+        guard let first = text.split(separator: ",").first?.trimmingCharacters(in: .whitespaces),
+              !first.isEmpty, first != "0" else { return nil }
+        return first
+    }
+
     // MARK: - Material-Style Home Page
 
     /// Builds an immediate template with just the Resume item - no network calls
@@ -3440,14 +3494,21 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         let playerID = SettingsManager.shared.playerMACAddress
 
         // tag "u" = track URL; title is returned by default in playlist_loop.
+        // tag "s" = artist_id, which decides whether the artist line is tappable.
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": [playerID, ["status", "-", 1, "tags:u"]]
+            "params": [playerID, ["status", "-", 1, "tags:us"]]
         ]
 
         coordinator.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
             guard let self = self else { return }
+
+            let current = ((response["result"] as? [String: Any])?["playlist_loop"] as? [[String: Any]])?.first
+            let hasArtist = Self.primaryArtistID(current?["artist_id"]) != nil
+            DispatchQueue.main.async {
+                CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = hasArtist
+            }
 
             guard let result = response["result"] as? [String: Any],
                   let loop = result["playlist_loop"] as? [[String: Any]],
