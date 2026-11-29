@@ -314,37 +314,75 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// Exceeding the cap raises NSException in CPInterfaceController
     /// (clientExceededHierarchyDepthLimit) and crashes the app — refuse and
     /// log instead. All pushTemplate calls must go through here.
+    ///
+    /// At the cap, a list replaces the screen on top instead of doing nothing
+    /// (Home → Artists → B → artist → album hit it): Back then skips the
+    /// replaced screen. `replaceAtCap: false` is the retry after that pop.
     private func pushTemplateSafely(_ template: CPTemplate, animated: Bool,
+                                    replaceAtCap: Bool = true,
                                     completion: ((Bool, Error?) -> Void)? = nil) {
         guard let interfaceController = interfaceController else {
             os_log(.error, log: logger, "❌ Cannot push template - no interface controller")
             completion?(false, nil)
             return
         }
-        let stackDepth = interfaceController.templates.count + pushesInFlight
-        let limit = depthLimit(pushingNowPlaying: template is CPNowPlayingTemplate)
-        guard stackDepth < limit else {
+        let stack = interfaceController.templates.map { $0 is CPNowPlayingTemplate }
+        let pushingNowPlaying = template is CPNowPlayingTemplate
+        let action = Self.pushAction(stack: stack, inFlight: pushesInFlight,
+                                     pushingNowPlaying: pushingNowPlaying, replaceAtCap: replaceAtCap)
+        switch action {
+        case .push:
+            pushesInFlight += 1
+            interfaceController.pushTemplate(template, animated: animated) { [weak self] success, error in
+                if let self = self { self.pushesInFlight = max(0, self.pushesInFlight - 1) }
+                completion?(success, error)
+            }
+        case .replaceTop:
+            os_log(.info, log: logger, "🔁 CarPlay stack at %d: %{public}s replaces the top screen",
+                   stack.count, String(describing: type(of: template)))
+            // The pop holds the freed slot, so nothing else claims it meanwhile.
+            pushesInFlight += 1
+            interfaceController.popTemplate(animated: false) { [weak self] _, _ in
+                guard let self = self else {
+                    completion?(false, nil)
+                    return
+                }
+                self.pushesInFlight = max(0, self.pushesInFlight - 1)
+                self.pushTemplateSafely(template, animated: animated, replaceAtCap: false, completion: completion)
+            }
+        case .refuse:
             os_log(.error, log: logger, "⛔ Refusing %{public}s push — CarPlay stack at %d (%d in flight), limit %d",
-                   String(describing: type(of: template)), stackDepth, pushesInFlight, limit)
+                   String(describing: type(of: template)), stack.count + pushesInFlight, pushesInFlight,
+                   Self.depthLimit(nowPlayingInStack: stack.contains(true), pushingNowPlaying: pushingNowPlaying))
             completion?(false, nil)
-            return
         }
-        pushesInFlight += 1
-        interfaceController.pushTemplate(template, animated: animated) { [weak self] success, error in
-            if let self = self { self.pushesInFlight = max(0, self.pushesInFlight - 1) }
-            completion?(success, error)
-        }
+    }
+
+    enum PushAction: Equatable { case push, replaceTop, refuse }
+
+    /// What a push does with the current stack (`stack[i]` is true for Now
+    /// Playing). Replacing needs no push in flight (the top might not be what
+    /// it looks like yet) and must leave a stack the push fits in, judged
+    /// without the popped screen: popping Now Playing lowers the limit to 4.
+    /// Now Playing itself is never pushed by replacing a screen.
+    static func pushAction(stack: [Bool], inFlight: Int, pushingNowPlaying: Bool,
+                           replaceAtCap: Bool) -> PushAction {
+        let limit = depthLimit(nowPlayingInStack: stack.contains(true), pushingNowPlaying: pushingNowPlaying)
+        if stack.count + inFlight < limit { return .push }
+        guard replaceAtCap, !pushingNowPlaying, inFlight == 0, stack.count > 1 else { return .refuse }
+        let remaining = stack.dropLast()
+        let limitAfterPop = depthLimit(nowPlayingInStack: remaining.contains(true), pushingNowPlaying: false)
+        return remaining.count < limitAfterPop ? .replaceTop : .refuse
     }
 
     /// The stack depth a push may reach. Now Playing counts as a template, and
     /// CarPlay puts it on top by itself (its Now Playing button, the iOS 27
     /// MiniPlayer) without asking us, which crashed 1.8.0 (1) at the cap. So our
     /// lists stop one short of the cap while Now Playing isn't in the stack.
-    private func depthLimit(pushingNowPlaying: Bool) -> Int {
-        let nowPlayingInStack = interfaceController?.templates.contains { $0 is CPNowPlayingTemplate } ?? false
+    static func depthLimit(nowPlayingInStack: Bool, pushingNowPlaying: Bool) -> Int {
         return pushingNowPlaying || nowPlayingInStack
-            ? CarPlaySceneDelegate.maxTemplateDepth
-            : CarPlaySceneDelegate.maxTemplateDepth - 1
+            ? maxTemplateDepth
+            : maxTemplateDepth - 1
     }
 
     /// Re-pull server-driven Now Playing button state (shuffle mode + DSTM
@@ -1233,8 +1271,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func drillIntoFolder(_ folder: FavoriteItem) {
         os_log(.info, log: logger, "📂 Drill into favorites folder: %{public}s", folder.name)
 
-        let stackDepth = (interfaceController?.templates.count ?? 0) + pushesInFlight
-        guard stackDepth < depthLimit(pushingNowPlaying: false) else {
+        // At the cap the folder replaces the top screen (pushTemplateSafely);
+        // the alert is for a stack where even that can't fit.
+        let stack = interfaceController?.templates.map { $0 is CPNowPlayingTemplate } ?? []
+        let stackDepth = stack.count + pushesInFlight
+        guard Self.pushAction(stack: stack, inFlight: pushesInFlight, pushingNowPlaying: false,
+                              replaceAtCap: true) != .refuse else {
             // Present modally — a push here would itself exceed the cap and crash
             let alert = CPAlertTemplate(
                 titleVariants: ["Can’t go deeper here — open this folder in the LyrPlay app"],
