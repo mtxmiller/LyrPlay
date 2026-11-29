@@ -43,7 +43,21 @@ final class CarPlayStackCapTests: XCTestCase {
         XCTAssertEqual(action([false, false, false, false], replace: false), .refuse)
     }
 
-    func testRootAloneNeverPopped() {
-        XCTAssertEqual(action([false], inFlight: 4), .refuse)
+    func testNowPlayingJustUnderTheTopReplaces() {
+        XCTAssertEqual(action([false, false, false, true, false]), .replaceTop)
+    }
+
+    func testNowPlayingInStackWithAPushInFlight() {
+        XCTAssertEqual(action([false, true, false, false], inFlight: 1), .refuse)
+    }
+
+    func testRetryThatFitsPushes() {
+        XCTAssertEqual(action([false, false, false], replace: false), .push)
+    }
+
+    func testNotOpenedFromTheTopScreenNeverReplaces() {
+        // pushTemplateSafely passes replaceAtCap false when the screen the push
+        // came from is no longer on top (a late reply).
+        XCTAssertEqual(action([false, false, false, false], replace: false), .refuse)
     }
 }
