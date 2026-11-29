@@ -1458,6 +1458,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// artist is the one playing now even if the track just changed.
     private func showCurrentTrackArtist() {
         guard let coordinator = AudioManager.shared.slimClient else { return }
+        // The screen the tap came from; a reply after the user left it is dropped.
+        let tappedFrom = interfaceController?.topTemplate
         let playerID = SettingsManager.shared.playerMACAddress
 
         // tag "a" = artist name, "s" = artist_id (absent for radio and other streams).
@@ -1486,16 +1488,20 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
                 guard let interfaceController = self.interfaceController else { return }
                 let top = interfaceController.topTemplate
+                guard top === tappedFrom else {
+                    os_log(.default, log: self.logger, "↩️ Artist tap: screen changed before the reply; not opening %{public}s", name)
+                    return
+                }
                 let depth = interfaceController.templates.count + self.pushesInFlight
                 // .default, not .info: the in-app log export keeps only these.
                 os_log(.default, log: self.logger, "🎤 Artist tap: %{public}s, stack %d, top %{public}s",
                        name, depth, top.map { String(describing: type(of: $0)) } ?? "none")
 
                 // Pushed on top of whatever is showing (Now Playing, normally), like
-                // Apple Music, so Back returns to it. With room for less than two
-                // more screens, rebuild as home, Now Playing, artist (like Up Next)
-                // so the artist list never sits at the cap above Now Playing.
-                guard depth >= CarPlaySceneDelegate.maxTemplateDepth - 1 else {
+                // Apple Music, so Back returns to it. Deeper than home + Now Playing,
+                // rebuild as home, Now Playing, artist (like Up Next), so the artist
+                // and an album opened from it stay below the cap (at most 4).
+                guard depth >= CarPlaySceneDelegate.maxTemplateDepth - 2 else {
                     self.showArtistAlbums(artist: artist, from: top)
                     return
                 }
@@ -1504,13 +1510,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     guard let self = self else { return }
                     self.pushTemplateSafely(nowPlaying, animated: false) { [weak self] success, error in
                         guard let self = self else { return }
-                        guard success else {
+                        if !success {
                             os_log(.error, log: self.logger, "❌ Artist tap: Now Playing push failed: %{public}s",
                                    error?.localizedDescription ?? "refused")
-                            self.showArtistAlbums(artist: artist, from: self.interfaceController?.topTemplate)
-                            return
                         }
-                        self.showArtistAlbums(artist: artist, from: nowPlaying)
+                        // Above whatever is really on top, so the list is never dropped here.
+                        self.showArtistAlbums(artist: artist, from: self.interfaceController?.topTemplate)
                     }
                 }
             }
