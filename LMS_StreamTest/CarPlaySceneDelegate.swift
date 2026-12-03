@@ -314,37 +314,90 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// Exceeding the cap raises NSException in CPInterfaceController
     /// (clientExceededHierarchyDepthLimit) and crashes the app — refuse and
     /// log instead. All pushTemplate calls must go through here.
+    ///
+    /// At the cap, a list replaces the screen on top instead of doing nothing
+    /// (Home → Artists → B → artist → album hit it): Back then skips the
+    /// replaced screen. Only a push that names the screen it was opened from
+    /// (`from`) may do that, and only while that screen is still on top, so a
+    /// late reply never pops a screen the user moved to since.
     private func pushTemplateSafely(_ template: CPTemplate, animated: Bool,
+                                    from: CPTemplate? = nil,
                                     completion: ((Bool, Error?) -> Void)? = nil) {
         guard let interfaceController = interfaceController else {
             os_log(.error, log: logger, "❌ Cannot push template - no interface controller")
             completion?(false, nil)
             return
         }
-        let stackDepth = interfaceController.templates.count + pushesInFlight
-        let limit = depthLimit(pushingNowPlaying: template is CPNowPlayingTemplate)
-        guard stackDepth < limit else {
+        let stack = interfaceController.templates.map { $0 is CPNowPlayingTemplate }
+        let pushingNowPlaying = template is CPNowPlayingTemplate
+        let replaceAtCap = Self.mayReplace(top: interfaceController.topTemplate, from: from)
+        let action = Self.pushAction(stack: stack, inFlight: pushesInFlight,
+                                     pushingNowPlaying: pushingNowPlaying, replaceAtCap: replaceAtCap)
+        switch action {
+        case .push:
+            pushesInFlight += 1
+            interfaceController.pushTemplate(template, animated: animated) { [weak self] success, error in
+                if let self = self {
+                    self.pushesInFlight = max(0, self.pushesInFlight - 1)
+                    if !success {
+                        os_log(.error, log: self.logger, "❌ %{public}s push failed: %{public}s",
+                               String(describing: type(of: template)), error?.localizedDescription ?? "no error")
+                    }
+                }
+                completion?(success, error)
+            }
+        case .replaceTop:
+            os_log(.default, log: logger, "🔁 CarPlay stack at %d: %{public}s replaces the top screen",
+                   stack.count, String(describing: type(of: template)))
+            // The pop holds the freed slot, so nothing else claims it meanwhile.
+            pushesInFlight += 1
+            interfaceController.popTemplate(animated: false) { [weak self] _, _ in
+                guard let self = self else {
+                    completion?(false, nil)
+                    return
+                }
+                self.pushesInFlight = max(0, self.pushesInFlight - 1)
+                self.pushTemplateSafely(template, animated: animated, completion: completion)
+            }
+        case .refuse:
             os_log(.error, log: logger, "⛔ Refusing %{public}s push — CarPlay stack at %d (%d in flight), limit %d",
-                   String(describing: type(of: template)), stackDepth, pushesInFlight, limit)
+                   String(describing: type(of: template)), stack.count + pushesInFlight, pushesInFlight,
+                   Self.depthLimit(nowPlayingInStack: stack.contains(true), pushingNowPlaying: pushingNowPlaying))
             completion?(false, nil)
-            return
         }
-        pushesInFlight += 1
-        interfaceController.pushTemplate(template, animated: animated) { [weak self] success, error in
-            if let self = self { self.pushesInFlight = max(0, self.pushesInFlight - 1) }
-            completion?(success, error)
-        }
+    }
+
+    enum PushAction: Equatable { case push, replaceTop, refuse }
+
+    /// A push may replace the top screen only if it was opened from that screen.
+    static func mayReplace(top: AnyObject?, from: AnyObject?) -> Bool {
+        guard let from = from else { return false }
+        return top === from
+    }
+
+    /// What a push does with the current stack (`stack[i]` is true for Now
+    /// Playing). Replacing needs no push in flight (the top might not be what
+    /// it looks like yet) and must leave a stack the push fits in, judged
+    /// without the popped screen: popping Now Playing lowers the limit to 4.
+    /// Now Playing itself is never pushed by replacing a screen.
+    static func pushAction(stack: [Bool], inFlight: Int, pushingNowPlaying: Bool,
+                           replaceAtCap: Bool) -> PushAction {
+        let limit = depthLimit(nowPlayingInStack: stack.contains(true), pushingNowPlaying: pushingNowPlaying)
+        if stack.count + inFlight < limit { return .push }
+        guard replaceAtCap, !pushingNowPlaying, inFlight == 0, stack.count > 1 else { return .refuse }
+        let remaining = stack.dropLast()
+        let limitAfterPop = depthLimit(nowPlayingInStack: remaining.contains(true), pushingNowPlaying: false)
+        return remaining.count < limitAfterPop ? .replaceTop : .refuse
     }
 
     /// The stack depth a push may reach. Now Playing counts as a template, and
     /// CarPlay puts it on top by itself (its Now Playing button, the iOS 27
     /// MiniPlayer) without asking us, which crashed 1.8.0 (1) at the cap. So our
     /// lists stop one short of the cap while Now Playing isn't in the stack.
-    private func depthLimit(pushingNowPlaying: Bool) -> Int {
-        let nowPlayingInStack = interfaceController?.templates.contains { $0 is CPNowPlayingTemplate } ?? false
+    static func depthLimit(nowPlayingInStack: Bool, pushingNowPlaying: Bool) -> Int {
         return pushingNowPlaying || nowPlayingInStack
-            ? CarPlaySceneDelegate.maxTemplateDepth
-            : CarPlaySceneDelegate.maxTemplateDepth - 1
+            ? maxTemplateDepth
+            : maxTemplateDepth - 1
     }
 
     /// Re-pull server-driven Now Playing button state (shuffle mode + DSTM
@@ -389,13 +442,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func showPlaylists() {
         os_log(.info, log: logger, "📂 Showing playlists in CarPlay")
 
+        let openedFrom = interfaceController?.topTemplate
         fetchPlaylists { [weak self] playlists in
-            self?.displayPlaylists(playlists)
+            self?.displayPlaylists(playlists, from: openedFrom)
         }
     }
 
-    private func displayPlaylists(_ playlists: [Playlist]) {
-        showPagedList(title: "Playlists", emptyText: "No playlists") { [weak self] offset, limit, done in
+    private func displayPlaylists(_ playlists: [Playlist], from: CPTemplate? = nil) {
+        showPagedList(title: "Playlists", emptyText: "No playlists", from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             let page = playlists.dropFirst(offset).prefix(limit)
             let items = page.map { playlist -> CPListItem in
@@ -777,7 +831,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     if let interfaceController = self.interfaceController,
                        let upNext = self.upNextTemplate,
                        interfaceController.topTemplate === upNext {
-                        interfaceController.popTemplate(animated: true)
+                        self.pushesInFlight += 1
+                        interfaceController.popTemplate(animated: true) { [weak self] _, _ in
+                            guard let self = self else { return }
+                            self.pushesInFlight = max(0, self.pushesInFlight - 1)
+                        }
                     }
                 } else {
                     os_log(.error, log: self.logger, "❌ Failed to jump to track")
@@ -1076,8 +1134,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// showPlaylists → fetch → display skeleton.
     private func showFavorites() {
         os_log(.info, log: logger, "⭐ Showing favorites in CarPlay")
+        let openedFrom = interfaceController?.topTemplate
         fetchFavorites { [weak self] favorites in
-            self?.displayFavorites(favorites)
+            self?.displayFavorites(favorites, from: openedFrom)
         }
     }
 
@@ -1130,7 +1189,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// or the folder name when drilling. Folders get a disclosure chevron and
     /// drill; everything else plays on tap. Artwork loads async and fills rows
     /// in after the push (capped — see below).
-    private func displayFavorites(_ favorites: [FavoriteItem], title: String = "Favorites") {
+    private func displayFavorites(_ favorites: [FavoriteItem], title: String = "Favorites", from: CPTemplate? = nil) {
         // Empty list: show an explicit row, not a blank template.
         guard !favorites.isEmpty else {
             let emptyItem = CPListItem(
@@ -1141,7 +1200,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 accessoryType: .none
             )
             let template = CPListTemplate(title: title, sections: [CPListSection(items: [emptyItem])])
-            pushTemplateSafely(template, animated: true)
+            pushTemplateSafely(template, animated: true, from: from)
             os_log(.info, log: logger, "⭐ Favorites empty — showed placeholder (%{public}s)", title)
             return
         }
@@ -1152,7 +1211,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         // order), so without this they fall off the bottom first.
         let ordered = favorites.filter { $0.isFolder } + favorites.filter { !$0.isFolder }
 
-        showPagedList(title: title) { [weak self] offset, limit, done in
+        showPagedList(title: title, from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             let page = Array(ordered.dropFirst(offset).prefix(limit))
 
@@ -1225,19 +1284,21 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// Drill into a favorites FOLDER (hasitems, non-audio) by fetching its
-    /// children and pushing a new list. Guards CarPlay's 5-template navigation
-    /// cap: `interfaceController.templates.count` is the WHOLE stack (root=1,
-    /// Favorites=2, …), so refuse the push once it would exceed the cap and show
-    /// a modal alert instead — there is no in-app deep-link to a nested favorite
-    /// (the app UI is a Material WebView).
+    /// children and pushing a new list. At CarPlay's template cap the folder
+    /// replaces the screen on top (pushTemplateSafely). Where even that can't
+    /// fit (another push in flight), show a modal alert instead.
     private func drillIntoFolder(_ folder: FavoriteItem) {
         os_log(.info, log: logger, "📂 Drill into favorites folder: %{public}s", folder.name)
 
-        let stackDepth = (interfaceController?.templates.count ?? 0) + pushesInFlight
-        guard stackDepth < depthLimit(pushingNowPlaying: false) else {
+        // At the cap the folder replaces the top screen (pushTemplateSafely);
+        // the alert is for a stack where even that can't fit.
+        let stack = interfaceController?.templates.map { $0 is CPNowPlayingTemplate } ?? []
+        let stackDepth = stack.count + pushesInFlight
+        guard Self.pushAction(stack: stack, inFlight: pushesInFlight, pushingNowPlaying: false,
+                              replaceAtCap: true) != .refuse else {
             // Present modally — a push here would itself exceed the cap and crash
             let alert = CPAlertTemplate(
-                titleVariants: ["Can’t go deeper here — open this folder in the LyrPlay app"],
+                titleVariants: ["Can’t open this folder right now — try again"],
                 actions: [CPAlertAction(title: "OK", style: .default) { [weak self] _ in
                     self?.interfaceController?.dismissTemplate(animated: true, completion: nil)
                 }]
@@ -1247,8 +1308,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             return
         }
 
+        let openedFrom = interfaceController?.topTemplate
         fetchFavorites(itemID: folder.id) { [weak self] items in
-            self?.displayFavorites(items, title: folder.name)
+            self?.displayFavorites(items, title: folder.name, from: openedFrom)
         }
     }
 
@@ -1385,6 +1447,89 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     func nowPlayingTemplateUpNextButtonTapped(_ nowPlayingTemplate: CPNowPlayingTemplate) {
         os_log(.info, log: logger, "🎵 Up Next button tapped on Now Playing screen")
         showUpNextQueue()
+    }
+
+    func nowPlayingTemplateAlbumArtistButtonTapped(_ nowPlayingTemplate: CPNowPlayingTemplate) {
+        os_log(.info, log: logger, "🎤 Artist tapped on Now Playing screen")
+        showCurrentTrackArtist()
+    }
+
+    /// Opens the current song's artist. Asks the server at tap time, so the
+    /// artist is the one playing now even if the track just changed.
+    private func showCurrentTrackArtist() {
+        guard let coordinator = AudioManager.shared.slimClient else { return }
+        // The screen the tap came from; a reply after the user left it is dropped.
+        let tappedFrom = interfaceController?.topTemplate
+        let playerID = SettingsManager.shared.playerMACAddress
+
+        // tag "a" = artist name, "s" = artist_id (absent for radio and other streams).
+        let statusCommand: [String: Any] = [
+            "id": 1,
+            "method": "slim.request",
+            "params": [playerID, ["status", "-", 1, "tags:as"]]
+        ]
+
+        coordinator.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                // An empty response is a failed request: leave the line as it is.
+                guard let result = response["result"] as? [String: Any] else {
+                    os_log(.error, log: self.logger, "❌ No status for the artist tap")
+                    return
+                }
+                let current = (result["playlist_loop"] as? [[String: Any]])?.first
+                guard let current = current, let artistID = Self.primaryArtistID(current["artist_id"]) else {
+                    os_log(.error, log: self.logger, "❌ Current track has no library artist")
+                    CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = false
+                    return
+                }
+                let name = (current["artist"] as? String) ?? "Artist"
+                let artist = Artist(id: artistID, name: name, albumCount: nil)
+
+                guard let interfaceController = self.interfaceController else { return }
+                let top = interfaceController.topTemplate
+                guard top === tappedFrom else {
+                    os_log(.default, log: self.logger, "↩️ Artist tap: screen changed before the reply; not opening %{public}s", name)
+                    return
+                }
+                let depth = interfaceController.templates.count + self.pushesInFlight
+                // .default, not .info: the in-app log export keeps only these.
+                os_log(.default, log: self.logger, "🎤 Artist tap: %{public}s, stack %d, top %{public}s",
+                       name, depth, top.map { String(describing: type(of: $0)) } ?? "none")
+
+                // Pushed on top of whatever is showing (Now Playing, normally), like
+                // Apple Music, so Back returns to it. Deeper than home + Now Playing,
+                // rebuild as home, Now Playing, artist (like Up Next), so the artist
+                // and an album opened from it stay below the cap (at most 4).
+                guard depth >= CarPlaySceneDelegate.maxTemplateDepth - 2 else {
+                    self.showArtistAlbums(artist: artist, from: top)
+                    return
+                }
+                let nowPlaying = CPNowPlayingTemplate.shared
+                interfaceController.popToRootTemplate(animated: false) { [weak self] _, _ in
+                    guard let self = self else { return }
+                    self.pushTemplateSafely(nowPlaying, animated: false) { [weak self] success, error in
+                        guard let self = self else { return }
+                        if !success {
+                            os_log(.error, log: self.logger, "❌ Artist tap: Now Playing push failed: %{public}s",
+                                   error?.localizedDescription ?? "refused")
+                        }
+                        // Above whatever is really on top, so the list is never dropped here.
+                        self.showArtistAlbums(artist: artist, from: self.interfaceController?.topTemplate)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first id of an `artist_id` value. LMS sends a number, a string, or
+    /// "id1,id2" when a track has several artists. Nil when there's none.
+    static func primaryArtistID(_ raw: Any?) -> String? {
+        guard let raw = raw else { return nil }
+        let text = "\(raw)"
+        guard let first = text.split(separator: ",").first?.trimmingCharacters(in: .whitespaces),
+              !first.isEmpty, first != "0" else { return nil }
+        return first
     }
 
     // MARK: - Material-Style Home Page
@@ -2240,7 +2385,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    private func showArtistAlbums(artist: Artist, replacing: CPTemplate? = nil) {
+    /// `from`: the screen it's opened from; the list shows only if that is still on top.
+    private func showArtistAlbums(artist: Artist, replacing: CPTemplate? = nil, from: CPTemplate? = nil) {
+        let from = replacing == nil ? (from ?? interfaceController?.topTemplate) : nil
         os_log(.info, log: logger, "🎤 Fetching albums for artist: %{public}s", artist.name)
 
         // The Hits rows sit above the albums, so know whether to show them first.
@@ -2253,7 +2400,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             }
 
             self.showPagedList(title: artist.name, leadingSections: leading, usesIcons: hitsAvailable,
-                               emptyText: "No albums", replacing: replacing) { [weak self] offset, limit, done in
+                               emptyText: "No albums", replacing: replacing, from: from) { [weak self] offset, limit, done in
                 guard let self = self else { return }
                 self.fetchArtistAlbums(artistId: artist.id, offset: offset, limit: limit) { [weak self] albums, total in
                     guard let self = self else { return }
@@ -2299,11 +2446,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                emptyText: String = "Nothing here",
                                offset: Int = 0,
                                replacing: CPTemplate? = nil,
+                               from: CPTemplate? = nil,
                                into existing: CPListTemplate? = nil,
                                fetchPage: @escaping (_ offset: Int, _ limit: Int,
                                                      _ completion: @escaping ([CPListItem]?, Int) -> Void) -> Void) {
         let limit = listRowLimit
         let leading = offset == 0 ? leadingSections() : []
+        // The screen this list is opened from: the caller's (taken at tap time)
+        // or the one on top now. A reply that lands after the user left it is
+        // dropped. More pages and reloads have their own screen to replace.
+        let origin = (existing == nil && replacing == nil) ? (from ?? interfaceController?.topTemplate) : nil
         let leadingRows = leading.reduce(0) { $0 + $1.items.count }
         let room = max(2, limit - leadingRows)
         let generation = existing.map { beginReload($0) }
@@ -2360,7 +2512,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 self.finishReload(existing, sections: sections, limit: limit)
             } else {
                 let template = CPListTemplate(title: title, sections: sections)
-                self.showTemplate(template, replacing: replacing)
+                if let origin = origin, self.interfaceController?.topTemplate !== origin {
+                    os_log(.default, log: self.logger, "↩️ %{public}s: screen it was opened from is gone; not showing it", title)
+                    return
+                }
+                self.showTemplate(template, replacing: replacing, from: origin)
                 self.registerRefresh(template, limit: limit, usesIcons: usesIcons && offset == 0) { [weak self] template in
                     self?.showPagedList(title: title, leadingSections: leadingSections, usesIcons: usesIcons,
                                         emptyText: emptyText, offset: offset, into: template, fetchPage: fetchPage)
@@ -2454,9 +2610,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// Go to Artist), but only if it is still on top: if the user has moved on
     /// (to Now Playing, say), the stale result is dropped rather than popping
     /// whatever is there now.
-    private func showTemplate(_ template: CPTemplate, replacing: CPTemplate? = nil) {
+    private func showTemplate(_ template: CPTemplate, replacing: CPTemplate? = nil, from: CPTemplate? = nil) {
         guard let replacing = replacing else {
-            pushTemplateSafely(template, animated: true)
+            pushTemplateSafely(template, animated: true, from: from)
             return
         }
         guard let interfaceController = interfaceController,
@@ -2465,8 +2621,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             os_log(.info, log: logger, "↩️ Page no longer on top; dropping its replacement")
             return
         }
+        // Counted as in flight, so no other push replaces a screen meanwhile.
+        pushesInFlight += 1
         interfaceController.popTemplate(animated: false) { [weak self] _, _ in
-            self?.pushTemplateSafely(template, animated: true)
+            guard let self = self else { return }
+            self.pushesInFlight = max(0, self.pushesInFlight - 1)
+            self.pushTemplateSafely(template, animated: true)
         }
     }
 
@@ -3050,6 +3210,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         os_log(.info, log: logger, "🎵 Selected album: %{public}s by %{public}s", album.name, album.artist)
 
         // Fetch album tracks and show track list (similar to playlist behavior)
+        let openedFrom = interfaceController?.topTemplate
         fetchAlbumTracks(album: album) { [weak self] tracks in
             guard let self = self else { return }
 
@@ -3059,7 +3220,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 self.loadAlbumDirectly(album: album)
             } else {
                 os_log(.info, log: self.logger, "🎶 Found %d tracks, displaying: %{public}s", tracks.count, album.name)
-                self.displayAlbumTracks(tracks, album: album)
+                self.displayAlbumTracks(tracks, album: album, from: openedFrom)
             }
         }
     }
@@ -3158,7 +3319,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// Display album tracks in a CarPlay list template, one page at a time.
-    private func displayAlbumTracks(_ tracks: [PlaylistTrack], album: Album) {
+    private func displayAlbumTracks(_ tracks: [PlaylistTrack], album: Album, from: CPTemplate? = nil) {
         // No "Play All" row: tapping the first track loads the whole album from the start.
         // Built on each load, so a reload after a style change recolors the icon.
         let leading: () -> [CPListSection] = { [weak self] in
@@ -3177,7 +3338,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         showPagedList(title: album.name, leadingSections: leading, usesIcons: true,
-                      emptyText: "No tracks") { [weak self] offset, limit, done in
+                      emptyText: "No tracks", from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             // Already in album order (disc, then track) from fetchAlbumTracks.
             let page = Array(tracks.dropFirst(offset).prefix(limit))
@@ -3440,14 +3601,24 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         let playerID = SettingsManager.shared.playerMACAddress
 
         // tag "u" = track URL; title is returned by default in playlist_loop.
+        // tag "s" = artist_id, which decides whether the artist line is tappable.
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": [playerID, ["status", "-", 1, "tags:u"]]
+            "params": [playerID, ["status", "-", 1, "tags:us"]]
         ]
 
         coordinator.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
             guard let self = self else { return }
+
+            // An empty response is a failed request: leave the artist line as it is.
+            if let result = response["result"] as? [String: Any] {
+                let current = (result["playlist_loop"] as? [[String: Any]])?.first
+                let hasArtist = Self.primaryArtistID(current?["artist_id"]) != nil
+                DispatchQueue.main.async {
+                    CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = hasArtist
+                }
+            }
 
             guard let result = response["result"] as? [String: Any],
                   let loop = result["playlist_loop"] as? [[String: Any]],
