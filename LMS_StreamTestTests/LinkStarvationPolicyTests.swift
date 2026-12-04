@@ -54,6 +54,18 @@ struct UserPausePolicyTests {
         #expect(!UserPausePolicy.resendsOnPoll(pendingSince: nil, now: now, serverMode: "play",
                                                minimumAge: 4, resends: 0, maxResends: 3))
     }
+
+    @Test func delayedPauseIsDroppedWhenANewerCommandReplacedIt() {
+        let press = UUID()
+        // Still the latest press: send.
+        #expect(UserPausePolicy.sendsDelayedPause(command: "pause", intentAtPress: press, intentNow: press))
+        // Play (clears the intent) or a newer pause came while it waited: drop.
+        #expect(!UserPausePolicy.sendsDelayedPause(command: "pause", intentAtPress: press, intentNow: nil))
+        #expect(!UserPausePolicy.sendsDelayedPause(command: "pause", intentAtPress: press, intentNow: UUID()))
+        // A pause no press started (silent recovery) and other commands go out.
+        #expect(UserPausePolicy.sendsDelayedPause(command: "pause", intentAtPress: nil, intentNow: nil))
+        #expect(UserPausePolicy.sendsDelayedPause(command: "play", intentAtPress: press, intentNow: nil))
+    }
 }
 
 struct OutputUnderrunPolicyTests {
