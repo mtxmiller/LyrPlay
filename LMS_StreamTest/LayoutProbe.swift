@@ -6,6 +6,7 @@
 //   launch argument  -LayoutProbeFile <path>   one JSON line is appended per probe
 //   Darwin notification com.lmsstream.debug.layout.probe     take a probe
 //   Darwin notification com.lmsstream.debug.layout.killweb   end the web content process
+//   Darwin notification com.lmsstream.debug.layout.reload    load Material again (as Retry does)
 //
 // ContentView calls tick() once a second; requests are served there, on main.
 #if DEBUG
@@ -19,6 +20,7 @@ enum LayoutProbe {
     private static var registered = false
     private static var probeRequested = false
     private static var killRequested = false
+    private static var reloadRequested = false
     private static var sequence = 0
 
     /// What the page reports. Rects are [left, top, right, bottom] in CSS px.
@@ -82,8 +84,13 @@ enum LayoutProbe {
     """
 
     /// Called once a second from ContentView. `native` is read only when a probe was asked for.
-    static func tick(webView: WKWebView?, native: () -> [String: Any]) {
+    static func tick(webView: WKWebView?, reload: () -> Void, native: () -> [String: Any]) {
         register()
+        if reloadRequested {
+            reloadRequested = false
+            os_log(.default, log: logger, "🧪 Loading Material again")
+            reload()
+        }
         if killRequested {
             killRequested = false
             os_log(.default, log: logger, "🧪 Ending the web content process")
@@ -132,12 +139,13 @@ enum LayoutProbe {
         guard !registered else { return }
         registered = true
         let center = CFNotificationCenterGetDarwinNotifyCenter()
-        for name in ["probe", "killweb"] {
+        for name in ["probe", "killweb", "reload"] {
             CFNotificationCenterAddObserver(center, nil, { _, _, cfName, _, _ in
                 let command = (cfName?.rawValue as String?)?.components(separatedBy: ".").last
                 DispatchQueue.main.async {
                     if command == "probe" { LayoutProbe.probeRequested = true }
                     if command == "killweb" { LayoutProbe.killRequested = true }
+                    if command == "reload" { LayoutProbe.reloadRequested = true }
                 }
             }, "com.lmsstream.debug.layout.\(name)" as CFString, nil, .deliverImmediately)
         }

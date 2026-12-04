@@ -85,6 +85,16 @@ final class MaterialLayoutUITests: XCTestCase {
         rotate(.portrait)
         record("10-cold-landscape-to-portrait")
 
+        // A fresh load (Retry, server switch) while the inset is not 0, then turned.
+        freshLoad()
+        record("10a-fresh-load-portrait")
+        rotate(.landscapeLeft)
+        background(seconds: 3)
+        freshLoad()
+        record("10b-fresh-load-landscape")
+        rotate(.portrait)
+        record("10c-fresh-load-landscape-to-portrait")
+
         // Material's menu row opens the app's Settings.
         let menu = app.webViews.buttons["Main Menu"].firstMatch
         if menu.waitForExistence(timeout: 5) {
@@ -108,6 +118,12 @@ final class MaterialLayoutUITests: XCTestCase {
     private func launch() {
         app.launchArguments = ["-PlayerMACAddress", playerID, "-LayoutProbeFile", probeFile]
         app.launch()
+    }
+
+    private func freshLoad() {
+        notify("reload")
+        Thread.sleep(forTimeInterval: 4)
+        _ = waitForMaterial()
     }
 
     private func rotate(_ orientation: UIDeviceOrientation) {

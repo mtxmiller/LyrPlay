@@ -390,7 +390,7 @@ struct ContentView: View {
             tickLoadingWatchdog()
             noteStateChanges()
             #if DEBUG
-            LayoutProbe.tick(webView: webView) {
+            LayoutProbe.tick(webView: webView, reload: loadMaterialFresh) {
                 ["server": "\(settings.activeServerHost):\(settings.activeServerWebPort)/\(settings.activeServerSlimProtoPort)",
                  "expectedTopPad": Int(materialTopPad), "topInset": Int(topInset),
                  "loading": loadingScreenVisible, "cantConnect": hasConnectionError,
