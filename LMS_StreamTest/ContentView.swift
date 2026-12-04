@@ -1296,24 +1296,12 @@ private func recalcWebViewLayout(_ webView: WKWebView) {
     scrollView.setContentOffset(CGPoint(x: oldOffset.x + 1, y: oldOffset.y), animated: false)
     scrollView.setContentOffset(oldOffset, animated: false)
 
-    // Step 3: Material/Vue layout recalculation + reflow.
-    let recalcScript = """
-    (function() {
-        if (window.lmsApp && window.lmsApp.checkLayout) { window.lmsApp.checkLayout(); }
-        if (document.documentElement) {
-            let vh = window.innerHeight * 0.01;
-            document.documentElement.style.setProperty('--vh', vh + 'px');
-        }
-        if (window.lmsApp && window.lmsApp.$forceUpdate) { window.lmsApp.$forceUpdate(); }
-        window.dispatchEvent(new Event('resize'));
-        window.dispatchEvent(new Event('orientationchange'));
-        setTimeout(function() {
-            void document.body.offsetWidth;
-            window.dispatchEvent(new Event('resize'));
-        }, 50);
-    })();
-    """
-    webView.evaluateJavaScript(recalcScript) { _, error in
+    // Step 3: let Material catch up on a size change it missed in the background.
+    // Its own resize handler (main.js) re-reads the window size, updates --vh and
+    // runs checkLayout(), and does nothing when the size is the one it last saw.
+    // Before bd hpqx this also called checkLayout() and $forceUpdate(), set --vh,
+    // sent 'orientationchange' (Material has no listener) and a second resize.
+    webView.evaluateJavaScript("window.dispatchEvent(new Event('resize'));") { _, error in
         if let error = error {
             os_log(.error, log: webViewLayoutLog, "❌ Material layout recalculation failed: %{public}s", error.localizedDescription)
         }
