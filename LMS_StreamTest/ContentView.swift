@@ -1565,31 +1565,21 @@ struct WebView: UIViewRepresentable {
                     // (navdrawer.js); decidePolicyFor catches it. A window.open hook
                     // that stood here until bd hpqx was never called for it.
 
-                    // Rename "Application" to "LyrPlay Settings" in sidebar menu.
-                    // Material renders the sidebar once into DOM (v-show, not v-if),
-                    // so we poll until the text node exists and replace it directly.
-                    if (typeof TB_APP_SETTINGS !== 'undefined') {
-                        TB_APP_SETTINGS.stitle = 'LyrPlay Settings';
-                        TB_APP_SETTINGS.title = 'LyrPlay Settings';
-                    }
-                    var renameChecks = 0;
-                    var renameTimer = setInterval(function() {
-                        renameChecks++;
-                        // Also keep the global updated in case Vue re-reads it
+                    // Name Material's appSettings row "LyrPlay Settings". The row shows
+                    // TB_APP_SETTINGS.stitle, which Vue watches, and Material sets it
+                    // back to its own word on every language change (navdrawer.js
+                    // initItems), so set it now and again after each 'langChanged'.
+                    // Our listener is added after Material's, so it runs after it.
+                    var nameSettingsRow = function() {
                         if (typeof TB_APP_SETTINGS !== 'undefined') {
                             TB_APP_SETTINGS.stitle = 'LyrPlay Settings';
                             TB_APP_SETTINGS.title = 'LyrPlay Settings';
                         }
-                        // Find and replace in DOM - check all potential text containers
-                        var els = document.querySelectorAll('.v-list-tile__title, .v-list-tile-title');
-                        for (var i = 0; i < els.length; i++) {
-                            if (els[i].textContent.trim() === 'Application') {
-                                els[i].textContent = 'LyrPlay Settings';
-                                console.log('LyrPlay: Renamed Application -> LyrPlay Settings in DOM');
-                            }
-                        }
-                        if (renameChecks > 30) clearInterval(renameTimer);
-                    }, 500);
+                    };
+                    nameSettingsRow();
+                    if (typeof bus !== 'undefined' && bus.$on) {
+                        bus.$on('langChanged', nameSettingsRow);
+                    }
 
                     console.log('LyrPlay: Material settings handler injected successfully');
                 })();
