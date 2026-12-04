@@ -472,9 +472,8 @@ struct ContentView: View {
                 settings.shouldReloadWebView = false
                 
                 // Force WebView reload by updating the URL with a new timestamp
-                if let webView = webView {
+                if let webView = webView, let newURL = URL(string: materialWebURL) {
                     print("🔄 WebView found, reloading...")
-                    let newURL = URL(string: materialWebURL)!
                     webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
                     print("🔄 WebView reload requested")
                 } else {
@@ -503,8 +502,7 @@ struct ContentView: View {
                    previous.displayName, newServer.displayName)
 
             // Force WebView reload with new server URL
-            if let webView = webView {
-                let newURL = URL(string: materialWebURL)!
+            if let webView = webView, let newURL = URL(string: materialWebURL) {
                 webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
                 os_log(.info, log: logger, "✅ WebView reloaded for server switch to: %{public}s", settings.activeServerHost)
             }
@@ -758,7 +756,7 @@ struct ContentView: View {
         let encodedSettingsName = settingsName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? settingsName
 
         // Add player parameter to show only LyrPlay when iOS Player Focus is enabled
-        let playerName = settings.iOSPlayerFocus ? getLyrPlayPlayerName() : ""
+        let playerName = settings.iOSPlayerFocus ? MaterialURL.queryValue(getLyrPlayPlayerName()) : ""
 
         // REMOVED: Cache busting timestamp - let browser cache Material skin static assets
         // Material skin handles data freshness via its own API calls
