@@ -47,7 +47,6 @@ enum LayoutProbe {
             page: (typeof store !== 'undefined' && store.state) ? store.state.page : null,
             settingsTitle: (typeof TB_APP_SETTINGS !== 'undefined') ? (TB_APP_SETTINGS.stitle || null) : null,
             techReplacer: !!window.lyrplayTechReplacer,
-            openHooked: String(window.open).indexOf('[native code]') < 0,
             toolbar: rect(q('.lms-toolbar')),
             toolbarRow: rect(q('.lms-toolbar > .v-toolbar__content')),
             subToolbar: rect(q('.subtoolbar')),

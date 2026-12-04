@@ -68,7 +68,7 @@ final class MaterialLayoutUITests: XCTestCase {
         background(seconds: 3)
         record("06-landscape-foreground")
 
-        // The page reloads with the URL it was first loaded with (portrait inset).
+        // The page reloads with the address it was first loaded with.
         notify("killweb")
         Thread.sleep(forTimeInterval: 4)
         _ = waitForMaterial()

@@ -759,17 +759,26 @@ struct ContentView: View {
         // REMOVED: Cache busting timestamp - let browser cache Material skin static assets
         // Material skin handles data freshness via its own API calls
 
-        // No topPad parameter: Material's top padding (toolbar colour behind the status
-        // bar, controls below it) is set by injectTopPad at didCommit, didFinish, on an
-        // inset change and on foreground. The first load never had the parameter (the
-        // inset is still 0 on the first body pass), and a reload() reused the address
-        // the page was first loaded with, so a value in it could be stale (bd hpqx).
+        // Material topPad: Material's own parameter for apps that draw under the status
+        // bar. It extends the toolbar background into that area and keeps the controls
+        // below it. Use the GeometryReader-captured inset, NOT UIWindow.safeAreaInsets:
+        // reading the window inset during body evaluation makes UIKit query the hosting
+        // controller's status-bar preference, re-entering the view graph mid-update
+        // (AttributeGraph cycle) — the main screen then stops updating and stays on the
+        // loading screen.
+        // A cold launch loads without it (the inset is still 0 on the first body pass)
+        // and reload() reuses the first address, so injectTopPad (didCommit, didFinish,
+        // inset change, foreground) is what keeps it right; on Retry and server-switch
+        // loads the parameter gives Material the value from the first script on.
+        let topPad = Int(topInset)
+        let topPadParam = topPad > 0 ? "&topPad=\(topPad)" : ""
 
         // Add Material skin query parameters:
         // - hide=mediaControls: Hides lock screen/notification settings (prevents Material web player from interfering with native iOS lock screen)
         //   NOTE: Material code checks for 'mediaControls' not 'notif' (ui-settings.js:506)
         // - appSettings: Custom iOS app settings integration
         // - player: Show only specified player when iOS Player Focus is enabled
+        // - topPad: Extends Material toolbar background behind iOS status bar
         // - nativePlayer=w: Material posts MATERIAL-PLAYER messages to the mskNative
         //   handler on every player switch (GH#75 volume rocker). The VALUE must be
         //   the letter 'w' (WebKit) — Material's parser maps w→3, c→2, anything
@@ -781,9 +790,9 @@ struct ContentView: View {
         //   spelling) to the same handler whenever its cometd link to LMS comes or
         //   goes (bd toz7: we restart that link when Material cannot).
         if settings.iOSPlayerFocus {
-            return "\(baseURL)?player=\(playerName)&single&hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w&appSettings=\(encodedSettingsURL)"
+            return "\(baseURL)?player=\(playerName)&single&hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)"
         } else {
-            return "\(baseURL)?hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w&appSettings=\(encodedSettingsURL)"
+            return "\(baseURL)?hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)"
         }
     }
 
@@ -1207,7 +1216,7 @@ struct ContentView: View {
 // Single source of truth for the two operations that keep Material correctly
 // sized: topPad injection (status-bar spacing) and full layout recalculation
 // (cached viewport / scrollView.contentSize). Called from load callbacks
-// (didCommit/didFinish/verify), the reactive updateUIView path (inset change),
+// (didCommit/didFinish), the reactive updateUIView path (inset change),
 // and willEnterForeground (warm resume). See LMS_StreamTest CarPlay mis-sizing fix.
 private let webViewLayoutLog = OSLog(subsystem: "com.lmsstream", category: "WebViewLayout")
 
@@ -1328,7 +1337,7 @@ struct WebView: UIViewRepresentable {
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         
-        // CRITICAL: Enable custom URL scheme handling for Material integration
+        // Script message handlers (the lmsstream:// settings link is caught in decidePolicyFor)
         let contentController = WKUserContentController()
         // GH#75: Material's native bridge — receives MATERIAL-PLAYER messages
         // when loaded with nativePlayer=3 (lms-material utils.js emitNative dest 3)
@@ -1456,12 +1465,12 @@ struct WebView: UIViewRepresentable {
         init(_ parent: WebView) {
             self.parent = parent
             super.init()
-            os_log(.info, log: logger, "Coordinator initialized with Material settings handler")
+            os_log(.info, log: logger, "Coordinator initialized")
         }
 
 
 
-        // MARK: - Material Settings Integration Handler
+        // MARK: - Messages from Material (mskNative)
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             os_log(.info, log: logger, "📱 Received message from Material: %{public}s", message.name)
 
@@ -1507,8 +1516,8 @@ struct WebView: UIViewRepresentable {
             }
 
             // Inject topPad early — on slow connections, didFinish may be minutes away.
-            // The DOM exists at didCommit so we can set the CSS variable before Material's
-            // Vue created() reads it. This prevents overlapping icons in the status bar area.
+            // The DOM exists at didCommit, so the CSS variable is set while the page is
+            // still building. This prevents overlapping icons in the status bar area.
             injectTopPad(into: webView,
                          top: expectedTopPad(webView),
                          source: "didCommit")
@@ -1547,14 +1556,15 @@ struct WebView: UIViewRepresentable {
 
                 // Inject topPad for status bar spacing. Also sets queryParams.topPad,
                 // which exists only from here on (Material's scripts have run).
-                // Always inject (even when 0) to correct a value from a prior orientation.
+                // Always inject (even when 0) to correct a stale value from the address
+                // (reload() reuses the first one) or a prior orientation.
                 injectTopPad(into: webView,
                              top: self.expectedTopPad(webView),
                              source: "didFinish")
 
-                // Material writes --top-pad once, in its root created(), and only when
-                // the address has topPad (main.js); nothing overwrites this later, so
-                // the 1 s re-check that stood here is gone (bd hpqx).
+                // Material writes --top-pad once, in its root created() (main.js), from
+                // the address; that is before didFinish, so nothing overwrites this
+                // later and the 1 s re-check that stood here is gone (bd hpqx).
 
                 // CRITICAL: Inject JavaScript to handle Material's appSettings integration
                 let settingsHandlerScript = """
