@@ -389,6 +389,16 @@ struct ContentView: View {
             }
             tickLoadingWatchdog()
             noteStateChanges()
+            #if DEBUG
+            LayoutProbe.tick(webView: webView) {
+                ["server": "\(settings.activeServerHost):\(settings.activeServerWebPort)/\(settings.activeServerSlimProtoPort)",
+                 "expectedTopPad": Int(materialTopPad), "topInset": Int(topInset),
+                 "loading": loadingScreenVisible, "cantConnect": hasConnectionError,
+                 "error": loadError ?? "", "fallbackSettings": settings.showFallbackSettingsButton,
+                 "offlineBanner": showsOfflineBanner, "offlinePlayer": showingOfflinePlayer,
+                 "settings": showingSettings]
+            }
+            #endif
         }
         .onReceive(audioManager.audioPlayer.$currentOutputInfo) { _ in
             pushStreamInfoToWebView()
