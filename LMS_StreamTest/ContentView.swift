@@ -750,10 +750,8 @@ struct ContentView: View {
     private var materialWebURL: String {
         let baseURL = settings.webURL
         let settingsURL = "lmsstream://settings"
-        let settingsName = "iOS App Settings"
 
         let encodedSettingsURL = settingsURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? settingsURL
-        let encodedSettingsName = settingsName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? settingsName
 
         // Add player parameter to show only LyrPlay when iOS Player Focus is enabled
         let playerName = settings.iOSPlayerFocus ? MaterialURL.queryValue(getLyrPlayPlayerName()) : ""
@@ -788,9 +786,9 @@ struct ContentView: View {
         //   spelling) to the same handler whenever its cometd link to LMS comes or
         //   goes (bd toz7: we restart that link when Material cannot).
         if settings.iOSPlayerFocus {
-            return "\(baseURL)?player=\(playerName)&single&hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)&appSettingsName=\(encodedSettingsName)"
+            return "\(baseURL)?player=\(playerName)&single&hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)"
         } else {
-            return "\(baseURL)?hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)&appSettingsName=\(encodedSettingsName)"
+            return "\(baseURL)?hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)"
         }
     }
 
@@ -1337,7 +1335,6 @@ struct WebView: UIViewRepresentable {
         
         // CRITICAL: Enable custom URL scheme handling for Material integration
         let contentController = WKUserContentController()
-        contentController.add(context.coordinator, name: "lmsStreamHandler")
         // GH#75: Material's native bridge — receives MATERIAL-PLAYER messages
         // when loaded with nativePlayer=3 (lms-material utils.js emitNative dest 3)
         contentController.add(context.coordinator, name: "mskNative")
@@ -1492,19 +1489,6 @@ struct WebView: UIViewRepresentable {
                 return
             }
 
-            if message.name == "lmsStreamHandler" {
-                if let body = message.body as? String {
-                    os_log(.info, log: logger, "📱 Material message body: %{public}s", body)
-                    
-                    // Handle the settings URL from Material
-                    if body.contains("lmsstream://settings") {
-                        os_log(.info, log: logger, "✅ Material settings button pressed - opening app settings")
-                        DispatchQueue.main.async {
-                            self.parent.onSettingsPressed()
-                        }
-                    }
-                }
-            }
         }
         
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -1597,30 +1581,9 @@ struct WebView: UIViewRepresentable {
                 (function() {
                     console.log('LyrPlay: Injecting Material settings handler...');
 
-                    // Note: Lock screen/notification controls are now hidden via Material's hide=notif parameter
-                    // Native iOS media controls are handled entirely by LyrPlay's NowPlayingManager
-
-                    // Override window.open to catch the appSettings URL
-                    const originalOpen = window.open;
-                    window.open = function(url, name, specs) {
-                        console.log('LyrPlay: window.open called with URL:', url);
-
-                        if (url && url.startsWith('lmsstream://')) {
-                            console.log('LyrPlay: Handling settings URL:', url);
-                            // Send message to Swift
-                            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lmsStreamHandler) {
-                                window.webkit.messageHandlers.lmsStreamHandler.postMessage(url);
-                            }
-                            return null; // Prevent actual navigation
-                        }
-
-                        // For other URLs, use original behavior
-                        return originalOpen.call(this, url, name, specs);
-                    };
-
-                    // Note: Direct location changes to lmsstream:// are handled by
-                    // the native WKNavigationDelegate (decidePolicyFor) which intercepts
-                    // the URL at the navigation level. No JS override needed.
+                    // Material's settings row is a plain link to the appSettings URL
+                    // (navdrawer.js); decidePolicyFor catches it. A window.open hook
+                    // that stood here until bd hpqx was never called for it.
 
                     // Rename "Application" to "LyrPlay Settings" in sidebar menu.
                     // Material renders the sidebar once into DOM (v-show, not v-if),
