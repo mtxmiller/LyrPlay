@@ -389,6 +389,16 @@ struct ContentView: View {
             }
             tickLoadingWatchdog()
             noteStateChanges()
+            #if DEBUG
+            LayoutProbe.tick(webView: webView, reload: loadMaterialFresh) {
+                ["server": "\(settings.activeServerHost):\(settings.activeServerWebPort)/\(settings.activeServerSlimProtoPort)",
+                 "expectedTopPad": Int(materialTopPad), "topInset": Int(topInset),
+                 "loading": loadingScreenVisible, "cantConnect": hasConnectionError,
+                 "error": loadError ?? "", "fallbackSettings": settings.showFallbackSettingsButton,
+                 "offlineBanner": showsOfflineBanner, "offlinePlayer": showingOfflinePlayer,
+                 "settings": showingSettings]
+            }
+            #endif
         }
         .onReceive(audioManager.audioPlayer.$currentOutputInfo) { _ in
             pushStreamInfoToWebView()
@@ -462,9 +472,8 @@ struct ContentView: View {
                 settings.shouldReloadWebView = false
                 
                 // Force WebView reload by updating the URL with a new timestamp
-                if let webView = webView {
+                if let webView = webView, let newURL = URL(string: materialWebURL) {
                     print("🔄 WebView found, reloading...")
-                    let newURL = URL(string: materialWebURL)!
                     webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
                     print("🔄 WebView reload requested")
                 } else {
@@ -493,8 +502,7 @@ struct ContentView: View {
                    previous.displayName, newServer.displayName)
 
             // Force WebView reload with new server URL
-            if let webView = webView {
-                let newURL = URL(string: materialWebURL)!
+            if let webView = webView, let newURL = URL(string: materialWebURL) {
                 webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
                 os_log(.info, log: logger, "✅ WebView reloaded for server switch to: %{public}s", settings.activeServerHost)
             }
@@ -742,24 +750,26 @@ struct ContentView: View {
     private var materialWebURL: String {
         let baseURL = settings.webURL
         let settingsURL = "lmsstream://settings"
-        let settingsName = "iOS App Settings"
 
         let encodedSettingsURL = settingsURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? settingsURL
-        let encodedSettingsName = settingsName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? settingsName
 
         // Add player parameter to show only LyrPlay when iOS Player Focus is enabled
-        let playerName = settings.iOSPlayerFocus ? getLyrPlayPlayerName() : ""
+        let playerName = settings.iOSPlayerFocus ? MaterialURL.queryValue(getLyrPlayPlayerName()) : ""
 
         // REMOVED: Cache busting timestamp - let browser cache Material skin static assets
         // Material skin handles data freshness via its own API calls
 
-        // Material topPad: tells Material to extend toolbar background into the status bar area
-        // while keeping interactive elements below it (toolbar icons, nav drawer items, etc.)
-        // Use the GeometryReader-captured inset, NOT UIWindow.safeAreaInsets: reading the
-        // window inset during body evaluation makes UIKit query the hosting controller's
-        // status-bar preference, re-entering the view graph mid-update (AttributeGraph
-        // cycle) — the main screen then stops updating and stays on the loading screen.
-        // A 0 inset on first pass is fine: updateUIView/didCommit re-inject topPad via JS.
+        // Material topPad: Material's own parameter for apps that draw under the status
+        // bar. It extends the toolbar background into that area and keeps the controls
+        // below it. Use the GeometryReader-captured inset, NOT UIWindow.safeAreaInsets:
+        // reading the window inset during body evaluation makes UIKit query the hosting
+        // controller's status-bar preference, re-entering the view graph mid-update
+        // (AttributeGraph cycle) — the main screen then stops updating and stays on the
+        // loading screen.
+        // A cold launch loads without it (the inset is still 0 on the first body pass)
+        // and reload() reuses the first address, so injectTopPad (didCommit, didFinish,
+        // inset change, foreground) is what keeps it right; on Retry and server-switch
+        // loads the parameter gives Material the value from the first script on.
         let topPad = Int(topInset)
         let topPadParam = topPad > 0 ? "&topPad=\(topPad)" : ""
 
@@ -780,9 +790,9 @@ struct ContentView: View {
         //   spelling) to the same handler whenever its cometd link to LMS comes or
         //   goes (bd toz7: we restart that link when Material cannot).
         if settings.iOSPlayerFocus {
-            return "\(baseURL)?player=\(playerName)&single&hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)&appSettingsName=\(encodedSettingsName)"
+            return "\(baseURL)?player=\(playerName)&single&hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)"
         } else {
-            return "\(baseURL)?hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)&appSettingsName=\(encodedSettingsName)"
+            return "\(baseURL)?hide=mediaControls&nativePlayer=w&nativeConnectionStatus=w\(topPadParam)&appSettings=\(encodedSettingsURL)"
         }
     }
 
@@ -1206,7 +1216,7 @@ struct ContentView: View {
 // Single source of truth for the two operations that keep Material correctly
 // sized: topPad injection (status-bar spacing) and full layout recalculation
 // (cached viewport / scrollView.contentSize). Called from load callbacks
-// (didCommit/didFinish/verify), the reactive updateUIView path (inset change),
+// (didCommit/didFinish), the reactive updateUIView path (inset change),
 // and willEnterForeground (warm resume). See LMS_StreamTest CarPlay mis-sizing fix.
 private let webViewLayoutLog = OSLog(subsystem: "com.lmsstream", category: "WebViewLayout")
 
@@ -1288,24 +1298,12 @@ private func recalcWebViewLayout(_ webView: WKWebView) {
     scrollView.setContentOffset(CGPoint(x: oldOffset.x + 1, y: oldOffset.y), animated: false)
     scrollView.setContentOffset(oldOffset, animated: false)
 
-    // Step 3: Material/Vue layout recalculation + reflow.
-    let recalcScript = """
-    (function() {
-        if (window.lmsApp && window.lmsApp.checkLayout) { window.lmsApp.checkLayout(); }
-        if (document.documentElement) {
-            let vh = window.innerHeight * 0.01;
-            document.documentElement.style.setProperty('--vh', vh + 'px');
-        }
-        if (window.lmsApp && window.lmsApp.$forceUpdate) { window.lmsApp.$forceUpdate(); }
-        window.dispatchEvent(new Event('resize'));
-        window.dispatchEvent(new Event('orientationchange'));
-        setTimeout(function() {
-            void document.body.offsetWidth;
-            window.dispatchEvent(new Event('resize'));
-        }, 50);
-    })();
-    """
-    webView.evaluateJavaScript(recalcScript) { _, error in
+    // Step 3: let Material catch up on a size change it missed in the background.
+    // Its own resize handler (main.js) re-reads the window size, updates --vh and
+    // runs checkLayout(), and does nothing when the size is the one it last saw.
+    // Before bd hpqx this also called checkLayout() and $forceUpdate(), set --vh,
+    // sent 'orientationchange' (Material has no listener) and a second resize.
+    webView.evaluateJavaScript("window.dispatchEvent(new Event('resize'));") { _, error in
         if let error = error {
             os_log(.error, log: webViewLayoutLog, "❌ Material layout recalculation failed: %{public}s", error.localizedDescription)
         }
@@ -1339,9 +1337,8 @@ struct WebView: UIViewRepresentable {
         configuration.allowsInlineMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
         
-        // CRITICAL: Enable custom URL scheme handling for Material integration
+        // Script message handlers (the lmsstream:// settings link is caught in decidePolicyFor)
         let contentController = WKUserContentController()
-        contentController.add(context.coordinator, name: "lmsStreamHandler")
         // GH#75: Material's native bridge — receives MATERIAL-PLAYER messages
         // when loaded with nativePlayer=3 (lms-material utils.js emitNative dest 3)
         contentController.add(context.coordinator, name: "mskNative")
@@ -1468,12 +1465,12 @@ struct WebView: UIViewRepresentable {
         init(_ parent: WebView) {
             self.parent = parent
             super.init()
-            os_log(.info, log: logger, "Coordinator initialized with Material settings handler")
+            os_log(.info, log: logger, "Coordinator initialized")
         }
 
 
 
-        // MARK: - Material Settings Integration Handler
+        // MARK: - Messages from Material (mskNative)
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             os_log(.info, log: logger, "📱 Received message from Material: %{public}s", message.name)
 
@@ -1496,19 +1493,6 @@ struct WebView: UIViewRepresentable {
                 return
             }
 
-            if message.name == "lmsStreamHandler" {
-                if let body = message.body as? String {
-                    os_log(.info, log: logger, "📱 Material message body: %{public}s", body)
-                    
-                    // Handle the settings URL from Material
-                    if body.contains("lmsstream://settings") {
-                        os_log(.info, log: logger, "✅ Material settings button pressed - opening app settings")
-                        DispatchQueue.main.async {
-                            self.parent.onSettingsPressed()
-                        }
-                    }
-                }
-            }
         }
         
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -1532,8 +1516,8 @@ struct WebView: UIViewRepresentable {
             }
 
             // Inject topPad early — on slow connections, didFinish may be minutes away.
-            // The DOM exists at didCommit so we can set the CSS variable before Material's
-            // Vue created() reads it. This prevents overlapping icons in the status bar area.
+            // The DOM exists at didCommit, so the CSS variable is set while the page is
+            // still building. This prevents overlapping icons in the status bar area.
             injectTopPad(into: webView,
                          top: expectedTopPad(webView),
                          source: "didCommit")
@@ -1570,87 +1554,42 @@ struct WebView: UIViewRepresentable {
 
                 // If no error detected, proceed with normal Material setup
 
-                // Inject topPad for status bar spacing — the URL param may be 0 on first
-                // launch (safe area not yet available), so we always set it here where
-                // the webView is in the view hierarchy and the window insets are known.
-                // Always inject (even when 0) to correct stale values from URL param or prior orientation.
+                // Inject topPad for status bar spacing. Also sets queryParams.topPad,
+                // which exists only from here on (Material's scripts have run).
+                // Always inject (even when 0) to correct a stale value from the address
+                // (reload() reuses the first one) or a prior orientation.
                 injectTopPad(into: webView,
                              top: self.expectedTopPad(webView),
                              source: "didFinish")
 
-                // Verify topPad took effect after a short delay — Material's Vue may
-                // overwrite it during its own initialization. Read-only check; if it
-                // drifted, re-inject via the shared helper.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    let expectedInset = self.expectedTopPad(webView)
-                    let readScript = "getComputedStyle(document.documentElement).getPropertyValue('--top-pad').trim();"
-                    webView.evaluateJavaScript(readScript) { result, _ in
-                        let current = (result as? String) ?? ""
-                        if current != "\(expectedInset)px" {
-                            os_log(.error, log: self.logger, "topPad verify: drifted (was %{public}s, expected %dpx, window reports %dpx) — re-injecting",
-                                   current, expectedInset, Int(webView.window?.safeAreaInsets.top ?? -1))
-                            injectTopPad(into: webView, top: expectedInset, source: "didFinish-verify")
-                        } else {
-                            os_log(.info, log: self.logger, "topPad verify: ok (%{public}s)", current)
-                        }
-                    }
-                }
+                // Material writes --top-pad once, in its root created() (main.js), from
+                // the address; that is before didFinish, so nothing overwrites this
+                // later and the 1 s re-check that stood here is gone (bd hpqx).
 
                 // CRITICAL: Inject JavaScript to handle Material's appSettings integration
                 let settingsHandlerScript = """
                 (function() {
                     console.log('LyrPlay: Injecting Material settings handler...');
 
-                    // Note: Lock screen/notification controls are now hidden via Material's hide=notif parameter
-                    // Native iOS media controls are handled entirely by LyrPlay's NowPlayingManager
+                    // Material's settings row is a plain link to the appSettings URL
+                    // (navdrawer.js); decidePolicyFor catches it. A window.open hook
+                    // that stood here until bd hpqx was never called for it.
 
-                    // Override window.open to catch the appSettings URL
-                    const originalOpen = window.open;
-                    window.open = function(url, name, specs) {
-                        console.log('LyrPlay: window.open called with URL:', url);
-
-                        if (url && url.startsWith('lmsstream://')) {
-                            console.log('LyrPlay: Handling settings URL:', url);
-                            // Send message to Swift
-                            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lmsStreamHandler) {
-                                window.webkit.messageHandlers.lmsStreamHandler.postMessage(url);
-                            }
-                            return null; // Prevent actual navigation
-                        }
-
-                        // For other URLs, use original behavior
-                        return originalOpen.call(this, url, name, specs);
-                    };
-
-                    // Note: Direct location changes to lmsstream:// are handled by
-                    // the native WKNavigationDelegate (decidePolicyFor) which intercepts
-                    // the URL at the navigation level. No JS override needed.
-
-                    // Rename "Application" to "LyrPlay Settings" in sidebar menu.
-                    // Material renders the sidebar once into DOM (v-show, not v-if),
-                    // so we poll until the text node exists and replace it directly.
-                    if (typeof TB_APP_SETTINGS !== 'undefined') {
-                        TB_APP_SETTINGS.stitle = 'LyrPlay Settings';
-                        TB_APP_SETTINGS.title = 'LyrPlay Settings';
-                    }
-                    var renameChecks = 0;
-                    var renameTimer = setInterval(function() {
-                        renameChecks++;
-                        // Also keep the global updated in case Vue re-reads it
+                    // Name Material's appSettings row "LyrPlay Settings". The row shows
+                    // TB_APP_SETTINGS.stitle, which Vue watches, and Material sets it
+                    // back to its own word on every language change (navdrawer.js
+                    // initItems), so set it now and again after each 'langChanged'.
+                    // Our listener is added after Material's, so it runs after it.
+                    var nameSettingsRow = function() {
                         if (typeof TB_APP_SETTINGS !== 'undefined') {
                             TB_APP_SETTINGS.stitle = 'LyrPlay Settings';
                             TB_APP_SETTINGS.title = 'LyrPlay Settings';
                         }
-                        // Find and replace in DOM - check all potential text containers
-                        var els = document.querySelectorAll('.v-list-tile__title, .v-list-tile-title');
-                        for (var i = 0; i < els.length; i++) {
-                            if (els[i].textContent.trim() === 'Application') {
-                                els[i].textContent = 'LyrPlay Settings';
-                                console.log('LyrPlay: Renamed Application -> LyrPlay Settings in DOM');
-                            }
-                        }
-                        if (renameChecks > 30) clearInterval(renameTimer);
-                    }, 500);
+                    };
+                    nameSettingsRow();
+                    if (typeof bus !== 'undefined' && bus.$on) {
+                        bus.$on('langChanged', nameSettingsRow);
+                    }
 
                     console.log('LyrPlay: Material settings handler injected successfully');
                 })();
