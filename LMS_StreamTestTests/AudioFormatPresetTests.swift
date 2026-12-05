@@ -35,4 +35,21 @@ struct AudioFormatPresetTests {
             #expect(codes.firstIndex(of: "aac")! < codes.firstIndex(of: "mp3")!, "\(preset.displayName)")
         }
     }
+
+    /// LMS streams a DSD file as it is only to a player that lists its type
+    /// (convert.conf "dsf dsf", "dff dff"); with the setting off nothing changes.
+    @Test func dsdTypesAreAddedOnlyWhenTheSettingIsOn() {
+        #expect(SettingsManager.formatCodes("flc,mp3", dsd: false) == "flc,mp3")
+        #expect(SettingsManager.formatCodes("flc,mp3", dsd: true) == "dsf,dff,flc,mp3")
+        // Custom codes that already list a DSD type keep their place.
+        #expect(SettingsManager.formatCodes("flc,dsf,mp3", dsd: true) == "dff,flc,dsf,mp3")
+        #expect(SettingsManager.formatCodes("dsf, dff,flc", dsd: true) == "dsf, dff,flc")
+    }
+
+    @Test func dsdIsConvertedAtARateTheMaxSampleRateAllows() {
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 192000) == 88200)
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 96000) == 88200)
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 48000) == 44100)
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 44100) == 44100)
+    }
 }

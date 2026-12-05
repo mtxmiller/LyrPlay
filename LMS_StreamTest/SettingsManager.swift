@@ -129,6 +129,9 @@ class SettingsManager: ObservableObject {
     @Published var seenPluginShelfKeys: Set<String> = []
     @Published var maxSampleRate: Int = 192000  // Max sample rate for server transcoding (192000 = no limit)
     @Published var customFormatCodes: String = ""  // User-defined format codes (e.g., "flc,wav,mp3") - used when audioFormat == .custom
+    /// Ask LMS for DSD files (DSF, DFF) as they are; BASSDSD converts them to PCM
+    /// in the app. Off by default: DSD64 is about 40 MB a minute. iOS only (bd xysc).
+    @Published var dsdPlaybackEnabled: Bool = false
 
     // MARK: - Authentication Properties
     @Published var serverUsername: String = ""
@@ -245,6 +248,7 @@ class SettingsManager: ObservableObject {
         static let matchOutputSampleRate = "MatchOutputSampleRate"
         static let maxSampleRate = "MaxSampleRate"
         static let customFormatCodes = "CustomFormatCodes"
+        static let dsdPlaybackEnabled = "DSDPlaybackEnabled"
         static let iOSPlayerFocus = "lyrplay_iOS_Player_Focus"
         static let syncGroupID = "SyncGroupID"  // PHASE 5: Multi-room audio sync group
         static let experimentalRateMatching = "ExperimentalRateMatching"
@@ -379,10 +383,38 @@ class SettingsManager: ObservableObject {
 
     /// The format codes portion of capabilities (e.g., "flc,wav,mp3")
     var activeFormatCodes: String {
+        Self.formatCodes(selectedFormatCodes, dsd: advertisesDSD)
+    }
+
+    private var selectedFormatCodes: String {
         if audioFormat == .custom && !customFormatCodes.isEmpty {
             return customFormatCodes
         }
         return audioFormat.capabilities.isEmpty ? "mp3,aac" : audioFormat.capabilities
+    }
+
+    /// tvOS never advertises DSD: there is no BASSDSD for tvOS.
+    private var advertisesDSD: Bool {
+        #if os(iOS)
+        return dsdPlaybackEnabled
+        #else
+        return false
+        #endif
+    }
+
+    /// `codes` with the DSD file types in front when `dsd` is on. LMS streams a
+    /// dsf or dff file as it is only to a player that lists that type.
+    static func formatCodes(_ codes: String, dsd: Bool) -> String {
+        guard dsd else { return codes }
+        let listed = codes.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        let missing = ["dsf", "dff"].filter { !listed.contains($0) }
+        return (missing + [codes]).joined(separator: ",")
+    }
+
+    /// The PCM rate BASSDSD converts DSD to: 88.2 kHz, or 44.1 kHz when
+    /// Max Sample Rate is below that.
+    static func dsdConversionRate(maxSampleRate: Int) -> Int {
+        maxSampleRate >= 88200 ? 88200 : 44100
     }
 
     /// The full capabilities string sent to the server
@@ -433,6 +465,7 @@ class SettingsManager: ObservableObject {
         matchOutputSampleRate = UserDefaults.standard.bool(forKey: Keys.matchOutputSampleRate)
         maxSampleRate = UserDefaults.standard.object(forKey: Keys.maxSampleRate) as? Int ?? 192000
         customFormatCodes = UserDefaults.standard.string(forKey: Keys.customFormatCodes) ?? ""
+        dsdPlaybackEnabled = UserDefaults.standard.bool(forKey: Keys.dsdPlaybackEnabled)
         iOSPlayerFocus = UserDefaults.standard.object(forKey: Keys.iOSPlayerFocus) as? Bool ?? false
         experimentalRateMatching = UserDefaults.standard.object(forKey: Keys.experimentalRateMatching) as? Bool ?? true
         hardwareVolumeButtonsEnabled = UserDefaults.standard.object(forKey: Keys.hardwareVolumeButtonsEnabled) as? Bool ?? false
@@ -577,6 +610,7 @@ class SettingsManager: ObservableObject {
         UserDefaults.standard.set(matchOutputSampleRate, forKey: Keys.matchOutputSampleRate)
         UserDefaults.standard.set(maxSampleRate, forKey: Keys.maxSampleRate)
         UserDefaults.standard.set(customFormatCodes, forKey: Keys.customFormatCodes)
+        UserDefaults.standard.set(dsdPlaybackEnabled, forKey: Keys.dsdPlaybackEnabled)
         UserDefaults.standard.set(iOSPlayerFocus, forKey: Keys.iOSPlayerFocus)
         UserDefaults.standard.set(experimentalRateMatching, forKey: Keys.experimentalRateMatching)
         UserDefaults.standard.set(hardwareVolumeButtonsEnabled, forKey: Keys.hardwareVolumeButtonsEnabled)

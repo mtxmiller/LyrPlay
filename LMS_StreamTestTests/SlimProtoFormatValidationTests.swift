@@ -47,6 +47,7 @@ final class SlimProtoFormatValidationTests: XCTestCase {
     func testFormatNameMapping() {
         XCTAssertEqual(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("f")), "FLAC")
         XCTAssertEqual(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("a")), "AAC")
+        XCTAssertEqual(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("d")), "DSD")  // dsf and dff
         XCTAssertNil(SlimProtoCommandHandler.formatName(forStrmFormatByte: 0x00))
     }
 }

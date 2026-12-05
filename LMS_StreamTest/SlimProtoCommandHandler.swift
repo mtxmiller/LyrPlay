@@ -156,6 +156,7 @@ class SlimProtoCommandHandler: ObservableObject {
         case UInt8(ascii: "w"): return "WAV"
         case UInt8(ascii: "o"): return "OGG"
         case UInt8(ascii: "u"): return "Opus"
+        case UInt8(ascii: "d"): return "DSD"
         default: return nil
         }
     }

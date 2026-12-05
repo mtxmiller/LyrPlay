@@ -700,7 +700,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# Embed BASS Frameworks into app bundle\nset -e\n\n# Determine which slice to use based on SDK\nif [[ \"$PLATFORM_NAME\" == \"iphonesimulator\" ]]; then\n  SLICE=\"ios-arm64_i386_x86_64-simulator\"\nelse\n  SLICE=\"ios-arm64_armv7_armv7s\"\nfi\n\necho \"Platform: $PLATFORM_NAME\"\necho \"Using slice: $SLICE\"\necho \"Code signing identity: ${EXPANDED_CODE_SIGN_IDENTITY}\"\n\n# Create Frameworks directory in app bundle\nmkdir -p \"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\n\n# Copy and sign each framework\nfor FRAMEWORK in bass bassflac bassopus; do\n  SOURCE=\"${PROJECT_DIR}/Frameworks/${FRAMEWORK}.xcframework/${SLICE}/${FRAMEWORK}.framework\"\n  DEST=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/${FRAMEWORK}.framework\"\n  \n  echo \"Copying ${FRAMEWORK}.framework from ${SLICE}\"\n  rm -rf \"${DEST}\"\n  cp -R \"${SOURCE}\" \"${DEST}\"\n  \n  # Remove extended attributes and resource forks (macOS metadata)\n  echo \"Cleaning macOS metadata from ${FRAMEWORK}.framework\"\n  xattr -cr \"${DEST}\"\n  \n  # Strip any existing signature\n  echo \"Stripping existing signature from ${FRAMEWORK}.framework\"\n  codesign --remove-signature \"${DEST}\" 2>/dev/null || true\n  \n  # Code sign the framework\n  echo \"Code signing ${FRAMEWORK}.framework with identity: ${EXPANDED_CODE_SIGN_IDENTITY}\"\n  /usr/bin/codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" \\\n    --timestamp=none \\\n    --generate-entitlement-der \\\n    \"${DEST}\"\n  \n  # Verify signature\n  echo \"Verifying signature for ${FRAMEWORK}.framework\"\n  codesign --verify --verbose \"${DEST}\"\ndone\n\necho \"BASS frameworks embedded and signed successfully\"\n";
+			shellScript = "# Embed BASS Frameworks into app bundle\nset -e\n\n# Determine which slice to use based on SDK\nif [[ \"$PLATFORM_NAME\" == \"iphonesimulator\" ]]; then\n  SLICE=\"ios-arm64_i386_x86_64-simulator\"\nelse\n  SLICE=\"ios-arm64_armv7_armv7s\"\nfi\n\necho \"Platform: $PLATFORM_NAME\"\necho \"Using slice: $SLICE\"\necho \"Code signing identity: ${EXPANDED_CODE_SIGN_IDENTITY}\"\n\n# Create Frameworks directory in app bundle\nmkdir -p \"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\n\n# Copy and sign each framework\nfor FRAMEWORK in bass bassflac bassopus bassdsd; do\n  SOURCE=\"${PROJECT_DIR}/Frameworks/${FRAMEWORK}.xcframework/${SLICE}/${FRAMEWORK}.framework\"\n  DEST=\"${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/${FRAMEWORK}.framework\"\n  \n  echo \"Copying ${FRAMEWORK}.framework from ${SLICE}\"\n  rm -rf \"${DEST}\"\n  cp -R \"${SOURCE}\" \"${DEST}\"\n  \n  # Remove extended attributes and resource forks (macOS metadata)\n  echo \"Cleaning macOS metadata from ${FRAMEWORK}.framework\"\n  xattr -cr \"${DEST}\"\n  \n  # Strip any existing signature\n  echo \"Stripping existing signature from ${FRAMEWORK}.framework\"\n  codesign --remove-signature \"${DEST}\" 2>/dev/null || true\n  \n  # Code sign the framework\n  echo \"Code signing ${FRAMEWORK}.framework with identity: ${EXPANDED_CODE_SIGN_IDENTITY}\"\n  /usr/bin/codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" \\\n    --timestamp=none \\\n    --generate-entitlement-der \\\n    \"${DEST}\"\n  \n  # Verify signature\n  echo \"Verifying signature for ${FRAMEWORK}.framework\"\n  codesign --verify --verbose \"${DEST}\"\ndone\n\necho \"BASS frameworks embedded and signed successfully\"\n";
 			showEnvVarsInLog = 0;
 		};
 		F37F9B9ED7FDC926B4E10694 /* [CP] Check Pods Manifest.lock */ = {
@@ -1140,12 +1140,14 @@
 					"$(PROJECT_DIR)/Frameworks/bass.xcframework/ios-arm64_armv7_armv7s",
 					"$(PROJECT_DIR)/Frameworks/bassflac.xcframework/ios-arm64_armv7_armv7s",
 					"$(PROJECT_DIR)/Frameworks/bassopus.xcframework/ios-arm64_armv7_armv7s",
+					"$(PROJECT_DIR)/Frameworks/bassdsd.xcframework/ios-arm64_armv7_armv7s",
 				);
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]" = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/Frameworks/bass.xcframework/ios-arm64_i386_x86_64-simulator",
 					"$(PROJECT_DIR)/Frameworks/bassflac.xcframework/ios-arm64_i386_x86_64-simulator",
 					"$(PROJECT_DIR)/Frameworks/bassopus.xcframework/ios-arm64_i386_x86_64-simulator",
+					"$(PROJECT_DIR)/Frameworks/bassdsd.xcframework/ios-arm64_i386_x86_64-simulator",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
@@ -1175,6 +1177,8 @@
 					bassflac,
 					"-framework",
 					bassopus,
+					"-framework",
+					bassdsd,
 				);
 				OTHER_SWIFT_FLAGS = "";
 				PRODUCT_BUNDLE_IDENTIFIER = "elm.LMS-StreamTest";
@@ -1209,12 +1213,14 @@
 					"$(PROJECT_DIR)/Frameworks/bass.xcframework/ios-arm64_armv7_armv7s",
 					"$(PROJECT_DIR)/Frameworks/bassflac.xcframework/ios-arm64_armv7_armv7s",
 					"$(PROJECT_DIR)/Frameworks/bassopus.xcframework/ios-arm64_armv7_armv7s",
+					"$(PROJECT_DIR)/Frameworks/bassdsd.xcframework/ios-arm64_armv7_armv7s",
 				);
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]" = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/Frameworks/bass.xcframework/ios-arm64_i386_x86_64-simulator",
 					"$(PROJECT_DIR)/Frameworks/bassflac.xcframework/ios-arm64_i386_x86_64-simulator",
 					"$(PROJECT_DIR)/Frameworks/bassopus.xcframework/ios-arm64_i386_x86_64-simulator",
+					"$(PROJECT_DIR)/Frameworks/bassdsd.xcframework/ios-arm64_i386_x86_64-simulator",
 				);
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
@@ -1244,6 +1250,8 @@
 					bassflac,
 					"-framework",
 					bassopus,
+					"-framework",
+					bassdsd,
 				);
 				OTHER_SWIFT_FLAGS = "";
 				PRODUCT_BUNDLE_IDENTIFIER = "elm.LMS-StreamTest";
