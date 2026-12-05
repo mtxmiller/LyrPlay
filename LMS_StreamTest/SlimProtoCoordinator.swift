@@ -88,6 +88,11 @@ class SlimProtoCoordinator: ObservableObject {
     // Slow link (bd jbbf, tes3; policies in LinkStarvationPolicy.swift)
     /// When the user's pause was applied on the phone and LMS has yet to confirm it (strm 'p').
     private var userPausePendingSince: Date?
+    /// The user's latest pause press; a later play, next, previous or stop clears it.
+    /// A pause whose send was delayed (reconnect wait, the 0.5 s wait, a retry) is
+    /// dropped when it no longer matches: it would land on top of the newer command
+    /// (bd th5j, car log 2026-12-04: pause then play 0.9 s apart on a dead connection).
+    private var userPauseIntent: UUID?
     static let userPausePendingWindow: TimeInterval = 60
     /// Pauses re-sent on a held 'u' and on a poll that still says "play" (each bounded on its own).
     private var userPauseHolds = 0
@@ -3495,7 +3500,7 @@ extension SlimProtoCoordinator {
 extension SlimProtoCoordinator {
     
     func sendLockScreenCommand(_ command: String) {
-        os_log(.info, log: logger, "🔒 Lock Screen command: %{public}s", command)
+        os_log(.default, log: logger, "🔒 Lock Screen command: %{public}s", command)
 
         // A user pause/stop ends any attempt to resume playback (bd 6lvg).
         if command.lowercased() == "pause" || command.lowercased() == "stop" {
@@ -3509,6 +3514,9 @@ extension SlimProtoCoordinator {
         if command.lowercased() != "pause" {
             // Play, next, previous, stop: LMS's next 'u' is wanted again.
             userPausePendingSince = nil
+            userPauseIntent = nil
+        } else {
+            userPauseIntent = UUID()
         }
 
         // Save position on pause commands (creates save point for future recovery)
@@ -3575,7 +3583,9 @@ extension SlimProtoCoordinator {
                 connect()
 
                 // Wait briefly for connection
+                let pauseIntent = userPauseIntent
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    guard self.delayedPauseStillWanted(command, intent: pauseIntent) else { return }
                     self.sendJSONRPCCommand(command)
                 }
             } else {
@@ -3711,7 +3721,9 @@ extension SlimProtoCoordinator {
             os_log(.info, log: logger, "🔒 Pause command - getting current server position first")
             
             // Wait a moment for sync to complete, then continue with normal pause logic
+            let pauseIntent = userPauseIntent
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard self.delayedPauseStillWanted("pause", intent: pauseIntent) else { return }
                 // Now do the normal pause command processing
                 self.sendNormalJSONRPCCommand("pause", retryCount: retryCount)
             }
@@ -3723,6 +3735,15 @@ extension SlimProtoCoordinator {
     }
 
     // ADD this new method right after the sendJSONRPCCommand method:
+    /// False for a pause that was waiting to be sent when a newer command replaced it.
+    private func delayedPauseStillWanted(_ command: String, intent: UUID?) -> Bool {
+        guard UserPausePolicy.sendsDelayedPause(command: command, intentAtPress: intent, intentNow: userPauseIntent) else {
+            os_log(.default, log: logger, "⏸️ User pause: a newer command came before this pause was sent - dropping it")
+            return false
+        }
+        return true
+    }
+
     private func sendNormalJSONRPCCommand(_ command: String, retryCount: Int = 0) {
         let playerID = settings.playerMACAddress
         
@@ -3798,6 +3819,7 @@ extension SlimProtoCoordinator {
 
         let started = Date()
         let playGeneration = sendJSONRPCPlayGeneration
+        let pauseIntent = userPauseIntent
         let task = URLSession.lms.dataTask(with: request) { data, response, error in
             self.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
@@ -3808,6 +3830,7 @@ extension SlimProtoCoordinator {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                             // Saved copies took over the Play: a late plain play would restart LMS's stream over them.
                             guard command.lowercased() != "play" || playGeneration == self.sendJSONRPCPlayGeneration else { return }
+                            guard self.delayedPauseStillWanted(command, intent: pauseIntent) else { return }
                             self.sendJSONRPCCommand(command, retryCount: retryCount + 1)
                         }
                     }
@@ -4165,7 +4188,7 @@ extension SlimProtoCoordinator {
     ///   - maxRetries: Maximum number of retry attempts (default 3)
     ///   - completion: Optional callback with success/failure result
     public func sendPauseWithConfirmation(maxRetries: Int = 3, completion: ((Bool) -> Void)? = nil) {
-        os_log(.info, log: logger, "⏸️ Sending pause with confirmation (max retries: %d)", maxRetries)
+        os_log(.default, log: logger, "⏸️ Sending pause with confirmation (max retries: %d)", maxRetries)
 
         // Send initial pause command
         sendLockScreenCommand("pause")

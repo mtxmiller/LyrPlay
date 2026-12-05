@@ -295,7 +295,7 @@ final class PlaybackSessionController {
             self?.endBackgroundTask()
         }
 
-        os_log(.info, log: logger, "🔒 Remote command handled: %{public}s", command.slimCommand)
+        os_log(.default, log: logger, "🔒 Remote command handled: %{public}s", command.slimCommand)
         return .success
     }
 
@@ -401,7 +401,7 @@ final class PlaybackSessionController {
                                                       shouldAutoResume: shouldResume,
                                                       wasPlaying: wasPlaying)
 
-            os_log(.info, log: logger, "🚫 Interruption began (%{public}s, autoResume=%{public}s)",
+            os_log(.default, log: logger, "🚫 Interruption began (%{public}s, autoResume=%{public}s)",
                    interruptionKind.rawValue, shouldResume ? "YES" : "NO")
             // A call or another app's audio ends any outage-recovery attempt,
             // even when nothing is playing right now (bd 6lvg).
@@ -409,7 +409,7 @@ final class PlaybackSessionController {
             if wasPlaying {
                 // Send server pause command instead of local CBass pause
                 slimProtoProvider?()?.sendLockScreenCommand("pause")
-                os_log(.info, log: logger, "📡 Sent server pause command for interruption")
+                os_log(.default, log: logger, "📡 Sent server pause command for interruption")
                 updateIdleTimerState()
             }
         case .ended:
@@ -421,7 +421,7 @@ final class PlaybackSessionController {
             // Trust our own shouldAutoResume logic instead
             let shouldResume = context?.shouldAutoResume ?? false
 
-            os_log(.info, log: logger, "✅ Interruption ended (%{public}s, iOS.shouldResume=%{public}s, app.shouldResume=%{public}s)",
+            os_log(.default, log: logger, "✅ Interruption ended (%{public}s, iOS.shouldResume=%{public}s, app.shouldResume=%{public}s)",
                    context?.type.rawValue ?? InterruptionType.unknown.rawValue,
                    options.contains(.shouldResume) ? "YES" : "NO",
                    shouldResume ? "YES" : "NO")
@@ -534,7 +534,7 @@ final class PlaybackSessionController {
         if reason == .oldDeviceUnavailable && !previousHadCarPlay {
             let wasPlaying = playbackController?.isPlaying ?? false
             if wasPlaying {
-                os_log(.info, log: logger, "🎧 AirPods/headphones disconnected - pausing server")
+                os_log(.default, log: logger, "🎧 AirPods/headphones disconnected - pausing server")
                 slimProtoProvider?()?.sendLockScreenCommand("pause")
             }
         }
@@ -565,7 +565,7 @@ final class PlaybackSessionController {
     private func handleCarPlayConnected() {
         guard !shouldThrottleCarPlayEvent() else { return }
         endBackgroundTask()
-        os_log(.info, log: logger, "🚗 CarPlay connected - BASS auto-switching to CarPlay audio route")
+        os_log(.default, log: logger, "🚗 CarPlay connected - BASS auto-switching to CarPlay audio route")
 
         // BASS automatically handles CarPlay route switching - no manual session management needed
         // DON'T refresh remote command center here - it activates audio session and triggers iOS auto-resume
@@ -575,7 +575,7 @@ final class PlaybackSessionController {
 
     private func handleCarPlayDisconnected() {
         guard !shouldThrottleCarPlayEvent() else { return }
-        os_log(.info, log: logger, "🚗 CarPlay disconnected - BASS auto-switching from CarPlay route")
+        os_log(.default, log: logger, "🚗 CarPlay disconnected - BASS auto-switching from CarPlay route")
         wasPlayingBeforeCarPlayDetach = playbackController?.isPlaying ?? false
         beginBackgroundTask(named: "CarPlayDisconnect")
 

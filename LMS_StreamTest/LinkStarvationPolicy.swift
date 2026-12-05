@@ -41,6 +41,13 @@ enum UserPausePolicy {
               now.timeIntervalSince(since) >= minimumAge else { return false }
         return resends < maxResends
     }
+
+    /// A pause is sent after a wait (reconnect, position sync, retry). Send it
+    /// only if no newer command replaced the press it came from; other
+    /// commands, and pauses that no press started (nil then and now), go out.
+    static func sendsDelayedPause(command: String, intentAtPress: UUID?, intentNow: UUID?) -> Bool {
+        command.lowercased() != "pause" || intentAtPress == intentNow
+    }
 }
 
 enum OutputUnderrunPolicy {
