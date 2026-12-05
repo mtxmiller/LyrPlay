@@ -422,17 +422,6 @@ struct SettingsView: View {
                 }
             }
 
-            Toggle("DSD Playback", isOn: $settings.dsdPlaybackEnabled)
-                .onChange(of: settings.dsdPlaybackEnabled) { _ in
-                    settings.saveSettings()
-                    // Restart connection to apply new capabilities
-                    if coordinator.isConnected {
-                        Task {
-                            await coordinator.restartConnection()
-                        }
-                    }
-                }
-
             Toggle("Fixed Output (100%)", isOn: fixedOutputBinding)
 
             if audioPrefs.replayGainMode != nil {
@@ -453,7 +442,7 @@ struct SettingsView: View {
         } header: {
             Text("Audio")
         } footer: {
-            Text("DSD Playback gets DSF and DFF files from the server as they are and converts them to PCM on this device. DSD files are large: about 40 MB a minute, more for DSD128.\n\nFixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
+            Text("With a Lossless format, DSD files (DSF, DFF) come from the server as they are and are converted to PCM on this device. They are large: about 40 MB a minute, more for DSD128.\n\nFixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
         }
     }
 

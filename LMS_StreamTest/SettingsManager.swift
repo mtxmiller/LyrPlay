@@ -129,9 +129,6 @@ class SettingsManager: ObservableObject {
     @Published var seenPluginShelfKeys: Set<String> = []
     @Published var maxSampleRate: Int = 192000  // Max sample rate for server transcoding (192000 = no limit)
     @Published var customFormatCodes: String = ""  // User-defined format codes (e.g., "flc,wav,mp3") - used when audioFormat == .custom
-    /// Ask LMS for DSD files (DSF, DFF) as they are; BASSDSD converts them to PCM
-    /// in the app. Off by default: DSD64 is about 40 MB a minute. iOS only (bd xysc).
-    @Published var dsdPlaybackEnabled: Bool = false
 
     // MARK: - Authentication Properties
     @Published var serverUsername: String = ""
@@ -196,22 +193,32 @@ class SettingsManager: ObservableObject {
             switch self {
             case .compressed: return "Compressed formats: mp3, aac"
             case .aacPreferred: return "Compressed formats: aac, mp3"
-            case .wavSeekable: return "Lossless (higher data usage): wav, ops, ogg, alc, aac, mp3"
+            case .wavSeekable: return "Lossless (higher data usage): \(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))wav, ops, ogg, alc, aac, mp3"
             case .oggVorbis: return "High quality: ogg, aac, mp3"
             case .opus: return "Premium quality: ops, ogg, aac, mp3"
-            case .flac: return "Lossless: flc, ops, ogg, alc, aac, mp3"
+            case .flac: return "Lossless: \(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))flc, ops, ogg, alc, aac, mp3"
             case .custom: return "User-defined format codes"
             }
         }
+
+        /// The DSD file types, listed by the lossless presets on iOS. LMS sends
+        /// a dsf or dff file as it is only to a player that lists that type
+        /// (stock LMS has no other rule for DSD), and BASSDSD converts it to
+        /// PCM in the app. Not on tvOS: there is no BASSDSD for it (bd xysc).
+        #if os(iOS)
+        static let dsdCodes = "dsf,dff,"
+        #else
+        static let dsdCodes = ""
+        #endif
 
         var capabilities: String {
             switch self {
             case .compressed: return "mp3,aac"
             case .aacPreferred: return "aac,mp3"
-            case .wavSeekable: return "wav,ops,ogg,alc,aac,mp3"
+            case .wavSeekable: return "\(Self.dsdCodes)wav,ops,ogg,alc,aac,mp3"
             case .oggVorbis: return "ogg,aac,mp3"
             case .opus: return "ops,ogg,aac,mp3"
-            case .flac: return "flc,ops,ogg,alc,aac,mp3"
+            case .flac: return "\(Self.dsdCodes)flc,ops,ogg,alc,aac,mp3"
             case .custom: return ""  // Will use customFormatCodes instead
             }
         }
@@ -248,7 +255,6 @@ class SettingsManager: ObservableObject {
         static let matchOutputSampleRate = "MatchOutputSampleRate"
         static let maxSampleRate = "MaxSampleRate"
         static let customFormatCodes = "CustomFormatCodes"
-        static let dsdPlaybackEnabled = "DSDPlaybackEnabled"
         static let iOSPlayerFocus = "lyrplay_iOS_Player_Focus"
         static let syncGroupID = "SyncGroupID"  // PHASE 5: Multi-room audio sync group
         static let experimentalRateMatching = "ExperimentalRateMatching"
@@ -383,32 +389,10 @@ class SettingsManager: ObservableObject {
 
     /// The format codes portion of capabilities (e.g., "flc,wav,mp3")
     var activeFormatCodes: String {
-        Self.formatCodes(selectedFormatCodes, dsd: advertisesDSD)
-    }
-
-    private var selectedFormatCodes: String {
         if audioFormat == .custom && !customFormatCodes.isEmpty {
             return customFormatCodes
         }
         return audioFormat.capabilities.isEmpty ? "mp3,aac" : audioFormat.capabilities
-    }
-
-    /// tvOS never advertises DSD: there is no BASSDSD for tvOS.
-    private var advertisesDSD: Bool {
-        #if os(iOS)
-        return dsdPlaybackEnabled
-        #else
-        return false
-        #endif
-    }
-
-    /// `codes` with the DSD file types in front when `dsd` is on. LMS streams a
-    /// dsf or dff file as it is only to a player that lists that type.
-    static func formatCodes(_ codes: String, dsd: Bool) -> String {
-        guard dsd else { return codes }
-        let listed = codes.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        let missing = ["dsf", "dff"].filter { !listed.contains($0) }
-        return (missing + [codes]).joined(separator: ",")
     }
 
     /// The PCM rate BASSDSD converts DSD to: 88.2 kHz, or 44.1 kHz when
@@ -465,7 +449,6 @@ class SettingsManager: ObservableObject {
         matchOutputSampleRate = UserDefaults.standard.bool(forKey: Keys.matchOutputSampleRate)
         maxSampleRate = UserDefaults.standard.object(forKey: Keys.maxSampleRate) as? Int ?? 192000
         customFormatCodes = UserDefaults.standard.string(forKey: Keys.customFormatCodes) ?? ""
-        dsdPlaybackEnabled = UserDefaults.standard.bool(forKey: Keys.dsdPlaybackEnabled)
         iOSPlayerFocus = UserDefaults.standard.object(forKey: Keys.iOSPlayerFocus) as? Bool ?? false
         experimentalRateMatching = UserDefaults.standard.object(forKey: Keys.experimentalRateMatching) as? Bool ?? true
         hardwareVolumeButtonsEnabled = UserDefaults.standard.object(forKey: Keys.hardwareVolumeButtonsEnabled) as? Bool ?? false
@@ -610,7 +593,6 @@ class SettingsManager: ObservableObject {
         UserDefaults.standard.set(matchOutputSampleRate, forKey: Keys.matchOutputSampleRate)
         UserDefaults.standard.set(maxSampleRate, forKey: Keys.maxSampleRate)
         UserDefaults.standard.set(customFormatCodes, forKey: Keys.customFormatCodes)
-        UserDefaults.standard.set(dsdPlaybackEnabled, forKey: Keys.dsdPlaybackEnabled)
         UserDefaults.standard.set(iOSPlayerFocus, forKey: Keys.iOSPlayerFocus)
         UserDefaults.standard.set(experimentalRateMatching, forKey: Keys.experimentalRateMatching)
         UserDefaults.standard.set(hardwareVolumeButtonsEnabled, forKey: Keys.hardwareVolumeButtonsEnabled)

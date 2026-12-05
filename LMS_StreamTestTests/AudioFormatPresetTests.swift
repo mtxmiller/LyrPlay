@@ -36,14 +36,19 @@ struct AudioFormatPresetTests {
         }
     }
 
-    /// LMS streams a DSD file as it is only to a player that lists its type
-    /// (convert.conf "dsf dsf", "dff dff"); with the setting off nothing changes.
-    @Test func dsdTypesAreAddedOnlyWhenTheSettingIsOn() {
-        #expect(SettingsManager.formatCodes("flc,mp3", dsd: false) == "flc,mp3")
-        #expect(SettingsManager.formatCodes("flc,mp3", dsd: true) == "dsf,dff,flc,mp3")
-        // Custom codes that already list a DSD type keep their place.
-        #expect(SettingsManager.formatCodes("flc,dsf,mp3", dsd: true) == "dff,flc,dsf,mp3")
-        #expect(SettingsManager.formatCodes("dsf, dff,flc", dsd: true) == "dsf, dff,flc")
+    /// LMS streams a DSD file as it is only to a player that lists its type.
+    /// Only the lossless presets ask for it: a DSD track is about 40 MB a minute.
+    @Test func onlyTheLosslessPresetsAdvertiseDSD() {
+        for preset in Self.presets {
+            let codes = preset.capabilities.split(separator: ",").map(String.init)
+            #if os(iOS)
+            let expected = preset == .flac || preset == .wavSeekable
+            #else
+            let expected = false
+            #endif
+            #expect(codes.contains("dsf") == expected, "\(preset.displayName)")
+            #expect(codes.contains("dff") == expected, "\(preset.displayName)")
+        }
     }
 
     @Test func dsdIsConvertedAtARateTheMaxSampleRateAllows() {
