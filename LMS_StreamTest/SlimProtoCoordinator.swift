@@ -3500,7 +3500,7 @@ extension SlimProtoCoordinator {
 extension SlimProtoCoordinator {
     
     func sendLockScreenCommand(_ command: String) {
-        os_log(.info, log: logger, "🔒 Lock Screen command: %{public}s", command)
+        os_log(.default, log: logger, "🔒 Lock Screen command: %{public}s", command)
 
         // A user pause/stop ends any attempt to resume playback (bd 6lvg).
         if command.lowercased() == "pause" || command.lowercased() == "stop" {
@@ -4188,7 +4188,7 @@ extension SlimProtoCoordinator {
     ///   - maxRetries: Maximum number of retry attempts (default 3)
     ///   - completion: Optional callback with success/failure result
     public func sendPauseWithConfirmation(maxRetries: Int = 3, completion: ((Bool) -> Void)? = nil) {
-        os_log(.info, log: logger, "⏸️ Sending pause with confirmation (max retries: %d)", maxRetries)
+        os_log(.default, log: logger, "⏸️ Sending pause with confirmation (max retries: %d)", maxRetries)
 
         // Send initial pause command
         sendLockScreenCommand("pause")
