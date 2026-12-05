@@ -492,12 +492,15 @@ struct SettingsView: View {
         case .nativeRate(let a), .resampled(let a): alterations = a
         }
         let source = stream.isSavedCopy ? "Saved copy · " : ""
-        let path = "\(source)\(stream.format) \(AudioPlayer.formatSampleRateKHz(stream.sampleRate)) kHz · \(stream.bitDepth)-bit → \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
+        let path = "\(source)\(stream.signalPathSource) → \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
         return VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text("Signal Path")
                 Spacer()
                 switch status {
+                case .native where stream.isConvertedDSD, .nativeRate where stream.isConvertedDSD:
+                    // DSD reaches the output as PCM, so it is never "Native".
+                    signalBadge(Text("Converted"), color: .secondary)
                 case .native:
                     signalBadge(Label("Native", systemImage: "checkmark"), color: .green)
                 case .nativeRate:

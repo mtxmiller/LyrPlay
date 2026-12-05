@@ -54,7 +54,18 @@ class AudioPlayer: NSObject, ObservableObject {
             default: channelStr = " • \(channels)ch"
             }
             let bitrateStr = bitrateText.map { " • \($0)" } ?? ""
-            return "\(format) • \(AudioPlayer.formatSampleRateKHz(sampleRate))kHz • \(bitDepth)-bit\(channelStr)\(bitrateStr)"
+            let bitDepthStr = isConvertedDSD ? "" : " • \(bitDepth)-bit"
+            return "\(format) • \(AudioPlayer.formatSampleRateKHz(sampleRate))kHz\(bitDepthStr)\(channelStr)\(bitrateStr)"
+        }
+
+        /// DSD is converted to PCM in the app (BASSDSD). `sampleRate` is the
+        /// conversion rate, and the decoder reports no bit depth for it.
+        var isConvertedDSD: Bool { format == "DSD" }
+
+        /// The source half of Settings' Signal Path line.
+        var signalPathSource: String {
+            let rate = "\(AudioPlayer.formatSampleRateKHz(sampleRate)) kHz"
+            return isConvertedDSD ? "DSD → PCM \(rate)" : "\(format) \(rate) · \(bitDepth)-bit"
         }
     }
 
