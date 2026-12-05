@@ -51,6 +51,24 @@ struct AudioFormatPresetTests {
         }
     }
 
+    /// ALAC streamed as it is ends early after a seek, so no preset asks for it;
+    /// LMS then converts it. DSD is last so no PCM → DSD server rule comes first.
+    @Test func noPresetAdvertisesALACAndDSDComesLast() {
+        for preset in Self.presets {
+            let codes = preset.capabilities.split(separator: ",").map(String.init)
+            #expect(!codes.contains("alc"), "\(preset.displayName)")
+            if let dsf = codes.firstIndex(of: "dsf") {
+                #expect(Array(codes[dsf...]) == ["dsf", "dff"], "\(preset.displayName)")
+            }
+        }
+    }
+
+    @Test func dsdGainIsOneOfTheTwoOfferedValues() {
+        #expect(SettingsManager.dsdGain(stored: nil) == 0)
+        #expect(SettingsManager.dsdGain(stored: 6) == 6)
+        #expect(SettingsManager.dsdGain(stored: 3) == 0)
+    }
+
     @Test func dsdIsConvertedAtARateTheMaxSampleRateAllows() {
         #expect(SettingsManager.dsdConversionRate(maxSampleRate: 192000) == 88200)
         #expect(SettingsManager.dsdConversionRate(maxSampleRate: 96000) == 88200)

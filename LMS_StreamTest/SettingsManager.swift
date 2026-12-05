@@ -128,6 +128,11 @@ class SettingsManager: ObservableObject {
     /// shelves. Persisted alongside `enabledLibraryShelves`.
     @Published var seenPluginShelfKeys: Set<String> = []
     @Published var maxSampleRate: Int = 192000  // Max sample rate for server transcoding (192000 = no limit)
+    /// Gain BASSDSD applies when it converts DSD to PCM, in dB: 0 or 6.
+    /// +6 dB puts a disc mastered to the SACD reference level at full scale
+    /// (BASSDSD's own default), but a hotter disc then clips. 0 dB cannot
+    /// clip and is 6 dB quieter. iOS only (bd xysc).
+    @Published var dsdGainDB: Int = 0
     @Published var customFormatCodes: String = ""  // User-defined format codes (e.g., "flc,wav,mp3") - used when audioFormat == .custom
 
     // MARK: - Authentication Properties
@@ -193,10 +198,10 @@ class SettingsManager: ObservableObject {
             switch self {
             case .compressed: return "Compressed formats: mp3, aac"
             case .aacPreferred: return "Compressed formats: aac, mp3"
-            case .wavSeekable: return "Lossless (higher data usage): \(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))wav, ops, ogg, alc, aac, mp3"
+            case .wavSeekable: return "Lossless (higher data usage): wav, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))"
             case .oggVorbis: return "High quality: ogg, aac, mp3"
             case .opus: return "Premium quality: ops, ogg, aac, mp3"
-            case .flac: return "Lossless: \(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))flc, ops, ogg, alc, aac, mp3"
+            case .flac: return "Lossless: flc, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))"
             case .custom: return "User-defined format codes"
             }
         }
@@ -205,8 +210,15 @@ class SettingsManager: ObservableObject {
         /// a dsf or dff file as it is only to a player that lists that type
         /// (stock LMS has no other rule for DSD), and BASSDSD converts it to
         /// PCM in the app. Not on tvOS: there is no BASSDSD for it (bd xysc).
+        /// Last in the list, so a server rule that makes DSD out of PCM (the
+        /// DSDPlayer plugin has such rules) is never picked before FLAC or WAV.
+        ///
+        /// No preset lists `alc`: an ALAC file streamed as it is plays from
+        /// the start, but after a seek LMS sends a rebuilt MP4 that the
+        /// decoder ends early (simulator, 2026-12-05). Without `alc` LMS
+        /// converts ALAC to the preset's first format it has a rule for.
         #if os(iOS)
-        static let dsdCodes = "dsf,dff,"
+        static let dsdCodes = ",dsf,dff"
         #else
         static let dsdCodes = ""
         #endif
@@ -215,10 +227,10 @@ class SettingsManager: ObservableObject {
             switch self {
             case .compressed: return "mp3,aac"
             case .aacPreferred: return "aac,mp3"
-            case .wavSeekable: return "\(Self.dsdCodes)wav,ops,ogg,alc,aac,mp3"
+            case .wavSeekable: return "wav,ops,ogg,aac,mp3\(Self.dsdCodes)"
             case .oggVorbis: return "ogg,aac,mp3"
             case .opus: return "ops,ogg,aac,mp3"
-            case .flac: return "\(Self.dsdCodes)flc,ops,ogg,alc,aac,mp3"
+            case .flac: return "flc,ops,ogg,aac,mp3\(Self.dsdCodes)"
             case .custom: return ""  // Will use customFormatCodes instead
             }
         }
@@ -249,6 +261,7 @@ class SettingsManager: ObservableObject {
         static let automaticFailoverEnabled = "AutomaticFailoverEnabled"
         static let currentActiveServer = "CurrentActiveServer"
         static let audioFormat = "AudioFormat"
+        static let dsdGainDB = "DSDGainDB"
         static let enableAppOpenRecovery = "EnableAppOpenRecovery"
         static let keepScreenAwake = "KeepScreenAwake"
         static let fixOutputAt100Percent = "FixOutputAt100Percent"
@@ -395,6 +408,9 @@ class SettingsManager: ObservableObject {
         return audioFormat.capabilities.isEmpty ? "mp3,aac" : audioFormat.capabilities
     }
 
+    /// A stored DSD gain limited to the two values the setting offers.
+    static func dsdGain(stored: Int?) -> Int { stored == 6 ? 6 : 0 }
+
     /// The PCM rate BASSDSD converts DSD to: 88.2 kHz, or 44.1 kHz when
     /// Max Sample Rate is below that.
     static func dsdConversionRate(maxSampleRate: Int) -> Int {
@@ -443,6 +459,7 @@ class SettingsManager: ObservableObject {
         } else {
             audioFormat = Self.defaultAudioFormat
         }
+        dsdGainDB = Self.dsdGain(stored: UserDefaults.standard.object(forKey: Keys.dsdGainDB) as? Int)
         enableAppOpenRecovery = UserDefaults.standard.object(forKey: Keys.enableAppOpenRecovery) as? Bool ?? true
         keepScreenAwake = UserDefaults.standard.object(forKey: Keys.keepScreenAwake) as? Bool ?? Self.keepScreenAwakeDefault
         fixOutputAt100Percent = UserDefaults.standard.object(forKey: Keys.fixOutputAt100Percent) as? Bool ?? Self.fixOutputAt100PercentDefault
@@ -587,6 +604,7 @@ class SettingsManager: ObservableObject {
         // switches + full reset only), NOT here — so an automatic failover that changes it
         // in-session is never written to disk and can't overwrite the saved preference. (bd 9iu)
         UserDefaults.standard.set(audioFormat.rawValue, forKey: Keys.audioFormat)
+        UserDefaults.standard.set(dsdGainDB, forKey: Keys.dsdGainDB)
         UserDefaults.standard.set(enableAppOpenRecovery, forKey: Keys.enableAppOpenRecovery)
         UserDefaults.standard.set(keepScreenAwake, forKey: Keys.keepScreenAwake)
         UserDefaults.standard.set(fixOutputAt100Percent, forKey: Keys.fixOutputAt100Percent)

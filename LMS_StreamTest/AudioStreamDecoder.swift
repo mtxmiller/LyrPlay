@@ -1200,6 +1200,10 @@ class AudioStreamDecoder {
             // The iOS default is 44100. Set per track so a changed Max Sample Rate applies.
             let rate = SettingsManager.dsdConversionRate(maxSampleRate: SettingsManager.shared.maxSampleRate)
             BASS_SetConfig(0x10800, DWORD(rate))
+            // BASS_CONFIG_DSD_GAIN: dB added in the conversion (BASSDSD default 6).
+            BASS_SetConfig(0x10801, DWORD(SettingsManager.shared.dsdGainDB))
+            os_log(.info, log: logger, "🎵 DSD → PCM at %d Hz, gain %d dB",
+                   Int(BASS_GetConfig(0x10800)), Int(BASS_GetConfig(0x10801)))
         }
         #endif
         let createError: Int32

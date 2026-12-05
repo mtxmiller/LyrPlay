@@ -422,6 +422,15 @@ struct SettingsView: View {
                 }
             }
 
+            Picker("DSD Gain", selection: $settings.dsdGainDB) {
+                Text("0 dB").tag(0)
+                Text("+6 dB").tag(6)
+            }
+            .pickerStyle(.menu)
+            .onChange(of: settings.dsdGainDB) { _ in
+                settings.saveSettings()
+            }
+
             Toggle("Fixed Output (100%)", isOn: fixedOutputBinding)
 
             if audioPrefs.replayGainMode != nil {
@@ -442,7 +451,7 @@ struct SettingsView: View {
         } header: {
             Text("Audio")
         } footer: {
-            Text("With a Lossless format, DSD files (DSF, DFF) come from the server as they are and are converted to PCM on this device. They are large: about 40 MB a minute, more for DSD128.\n\nFixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
+            Text("With a Lossless format, DSD files (DSF, DFF) come from the server as they are and are converted to PCM on this device. They are large: about 40 MB a minute, more for DSD128. DSD Gain +6 dB plays most SACD music at the level of a CD, but loud discs can then distort; 0 dB never does. A change applies from the next track.\n\nFixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
         }
     }
 
