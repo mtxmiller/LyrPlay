@@ -54,7 +54,18 @@ class AudioPlayer: NSObject, ObservableObject {
             default: channelStr = " • \(channels)ch"
             }
             let bitrateStr = bitrateText.map { " • \($0)" } ?? ""
-            return "\(format) • \(AudioPlayer.formatSampleRateKHz(sampleRate))kHz • \(bitDepth)-bit\(channelStr)\(bitrateStr)"
+            let bitDepthStr = isConvertedDSD ? "" : " • \(bitDepth)-bit"
+            return "\(format) • \(AudioPlayer.formatSampleRateKHz(sampleRate))kHz\(bitDepthStr)\(channelStr)\(bitrateStr)"
+        }
+
+        /// DSD is converted to PCM in the app (BASSDSD). `sampleRate` is the
+        /// conversion rate, and the decoder reports no bit depth for it.
+        var isConvertedDSD: Bool { format == "DSD" }
+
+        /// The source half of Settings' Signal Path line.
+        var signalPathSource: String {
+            let rate = "\(AudioPlayer.formatSampleRateKHz(sampleRate)) kHz"
+            return isConvertedDSD ? "DSD → PCM \(rate)" : "\(format) \(rate) · \(bitDepth)-bit"
         }
     }
 
@@ -239,6 +250,17 @@ class AudioPlayer: NSObject, ObservableObject {
         } else {
             os_log(.error, log: logger, "❌ Failed to load BASSOPUS plugin: %d", BASS_ErrorGetCode())
         }
+
+        #if os(iOS)
+        // DSD (DSF, DFF) is converted to PCM by BASSDSD. iOS only: un4seen has
+        // no tvOS build, and Apple TV output stops at 48 kHz (bd xysc).
+        let dsdPlugin = BASS_PluginLoad("bassdsd", 0)
+        if dsdPlugin != 0 {
+            os_log(.info, log: logger, "✅ BASSDSD plugin loaded: handle=%d", dsdPlugin)
+        } else {
+            os_log(.error, log: logger, "❌ Failed to load BASSDSD plugin: %d", BASS_ErrorGetCode())
+        }
+        #endif
 
         // Don't ask for ICY (Shoutcast) metadata. LMS answers the request with
         // an `icy-name` header holding its localised welcome string, and sizes
@@ -1080,6 +1102,7 @@ class AudioPlayer: NSObject, ObservableObject {
         let BASS_CTYPE_STREAM_VORBIS: DWORD = 0x10002  // OGG Vorbis
         let BASS_CTYPE_STREAM_OPUS: DWORD = 0x11200    // From bassopus.h
         let BASS_CTYPE_STREAM_FLAC: DWORD = 0x10900    // From bassflac.h
+        let BASS_CTYPE_STREAM_DSD: DWORD = 0x11700     // From bassdsd.h
         let BASS_CTYPE_STREAM_FLAC_OGG: DWORD = 0x10901  // FLAC in OGG container
         let BASS_CTYPE_STREAM_WAV: DWORD = 0x40000     // WAV format flag
         let BASS_CTYPE_STREAM_WAV_PCM: DWORD = 0x10001
@@ -1102,6 +1125,8 @@ class AudioPlayer: NSObject, ObservableObject {
         }
 
         switch ctype {
+        case BASS_CTYPE_STREAM_DSD:
+            return "DSD"
         case BASS_CTYPE_STREAM_MP3:
             return "MP3"
         case BASS_CTYPE_STREAM_VORBIS:

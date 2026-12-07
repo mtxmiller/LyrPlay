@@ -35,4 +35,44 @@ struct AudioFormatPresetTests {
             #expect(codes.firstIndex(of: "aac")! < codes.firstIndex(of: "mp3")!, "\(preset.displayName)")
         }
     }
+
+    /// LMS streams a DSD file as it is only to a player that lists its type.
+    /// Only the lossless presets ask for it: a DSD track is about 40 MB a minute.
+    @Test func onlyTheLosslessPresetsAdvertiseDSD() {
+        for preset in Self.presets {
+            let codes = preset.capabilities.split(separator: ",").map(String.init)
+            #if os(iOS)
+            let expected = preset == .flac || preset == .wavSeekable
+            #else
+            let expected = false
+            #endif
+            #expect(codes.contains("dsf") == expected, "\(preset.displayName)")
+            #expect(codes.contains("dff") == expected, "\(preset.displayName)")
+        }
+    }
+
+    /// ALAC streamed as it is ends early after a seek, so no preset asks for it;
+    /// LMS then converts it. DSD is last so no PCM → DSD server rule comes first.
+    @Test func noPresetAdvertisesALACAndDSDComesLast() {
+        for preset in Self.presets {
+            let codes = preset.capabilities.split(separator: ",").map(String.init)
+            #expect(!codes.contains("alc"), "\(preset.displayName)")
+            if let dsf = codes.firstIndex(of: "dsf") {
+                #expect(Array(codes[dsf...]) == ["dsf", "dff"], "\(preset.displayName)")
+            }
+        }
+    }
+
+    @Test func dsdGainIsOneOfTheTwoOfferedValues() {
+        #expect(SettingsManager.dsdGain(stored: nil) == 0)
+        #expect(SettingsManager.dsdGain(stored: 6) == 6)
+        #expect(SettingsManager.dsdGain(stored: 3) == 0)
+    }
+
+    @Test func dsdIsConvertedAtARateTheMaxSampleRateAllows() {
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 192000) == 88200)
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 96000) == 88200)
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 48000) == 44100)
+        #expect(SettingsManager.dsdConversionRate(maxSampleRate: 44100) == 44100)
+    }
 }

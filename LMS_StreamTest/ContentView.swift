@@ -650,7 +650,7 @@ struct ContentView: View {
             var parts = [];
             parts.push('\(safeFormat)');
             parts.push('\(AudioPlayer.formatSampleRateKHz(outputSampleRate))kHz');
-            parts.push('\(streamInfo.bitDepth)bit');
+            if (\(streamInfo.isConvertedDSD ? "false" : "true")) parts.push('\(streamInfo.bitDepth)bit');
             if ('\(safeBitrate)'.length > 0) parts.push('\(safeBitrate)');
             window.lyrplayStreamText = parts.join(', ');
             window.lyrplayPlayerId = '\(playerID)';

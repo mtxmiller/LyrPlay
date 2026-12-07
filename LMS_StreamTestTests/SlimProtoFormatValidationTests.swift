@@ -36,7 +36,7 @@ final class SlimProtoFormatValidationTests: XCTestCase {
     }
 
     func testStartCommandAcceptsSupportedFormats() {
-        for format: Character in ["a", "A", "m", "f", "p", "w", "o", "u"] {
+        for format: Character in ["a", "l", "m", "f", "p", "w", "o", "u"] {
             XCTAssertFalse(
                 SlimProtoCommandHandler.rejectsFormat(streamCommand: ascii("s"), format: ascii(format)),
                 "format '\(format)' should be accepted on 's'"
@@ -47,6 +47,10 @@ final class SlimProtoFormatValidationTests: XCTestCase {
     func testFormatNameMapping() {
         XCTAssertEqual(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("f")), "FLAC")
         XCTAssertEqual(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("a")), "AAC")
+        XCTAssertEqual(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("d")), "DSD")  // dsf and dff
+        // LMS sends 'l' for alc (Squeezebox.pm). 'A' was in this table by mistake.
+        XCTAssertEqual(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("l")), "ALAC")
+        XCTAssertNil(SlimProtoCommandHandler.formatName(forStrmFormatByte: ascii("A")))
         XCTAssertNil(SlimProtoCommandHandler.formatName(forStrmFormatByte: 0x00))
     }
 }

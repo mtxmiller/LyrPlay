@@ -149,13 +149,14 @@ class SlimProtoCommandHandler: ObservableObject {
     static func formatName(forStrmFormatByte format: UInt8) -> String? {
         switch format {
         case UInt8(ascii: "a"): return "AAC"
-        case UInt8(ascii: "A"): return "ALAC"
+        case UInt8(ascii: "l"): return "ALAC"  // LMS: alc → 'l' (Squeezebox.pm); squeezelite the same
         case UInt8(ascii: "m"): return "MP3"
         case UInt8(ascii: "f"): return "FLAC"
         case UInt8(ascii: "p"): return "PCM"
         case UInt8(ascii: "w"): return "WAV"
         case UInt8(ascii: "o"): return "OGG"
         case UInt8(ascii: "u"): return "Opus"
+        case UInt8(ascii: "d"): return "DSD"
         default: return nil
         }
     }

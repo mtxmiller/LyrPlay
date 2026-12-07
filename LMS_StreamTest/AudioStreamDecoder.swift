@@ -1194,6 +1194,18 @@ class AudioStreamDecoder {
         // then waits on the response; a gapless next-track open has the
         // current track's buffered tail to spare. Thread-scoped so the legacy
         // main-thread URL path keeps the 5s default.
+        #if os(iOS)
+        if format == "DSD" {
+            // BASS_CONFIG_DSD_FREQ (bassdsd.h): the PCM rate DSD is converted to.
+            // The iOS default is 44100. Set per track so a changed Max Sample Rate applies.
+            let rate = SettingsManager.dsdConversionRate(maxSampleRate: SettingsManager.shared.maxSampleRate)
+            BASS_SetConfig(0x10800, DWORD(rate))
+            // BASS_CONFIG_DSD_GAIN: dB added in the conversion (BASSDSD default 6).
+            BASS_SetConfig(0x10801, DWORD(SettingsManager.shared.dsdGainDB))
+            os_log(.info, log: logger, "🎵 DSD → PCM at %d Hz, gain %d dB",
+                   Int(BASS_GetConfig(0x10800)), Int(BASS_GetConfig(0x10801)))
+        }
+        #endif
         let createError: Int32
         decoderIsLocalFile = Self.localFilePath(url) != nil
         if let localPath = Self.localFilePath(url) {
@@ -2124,6 +2136,7 @@ class AudioStreamDecoder {
         let BASS_CTYPE_STREAM_VORBIS: DWORD = 0x10002  // OGG Vorbis
         let BASS_CTYPE_STREAM_OPUS: DWORD = 0x11200    // From bassopus.h
         let BASS_CTYPE_STREAM_FLAC: DWORD = 0x10900    // From bassflac.h
+        let BASS_CTYPE_STREAM_DSD: DWORD = 0x11700     // From bassdsd.h
         let BASS_CTYPE_STREAM_FLAC_OGG: DWORD = 0x10901  // FLAC in OGG container
         let BASS_CTYPE_STREAM_WAV: DWORD = 0x40000     // WAV format flag
         let BASS_CTYPE_STREAM_WAV_PCM: DWORD = 0x10001
@@ -2146,6 +2159,8 @@ class AudioStreamDecoder {
         }
 
         switch ctype {
+        case BASS_CTYPE_STREAM_DSD:
+            return "DSD"
         case BASS_CTYPE_STREAM_MP3:
             return "MP3"
         case BASS_CTYPE_STREAM_VORBIS:

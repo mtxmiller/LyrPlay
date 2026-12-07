@@ -422,6 +422,15 @@ struct SettingsView: View {
                 }
             }
 
+            Picker("DSD Gain", selection: $settings.dsdGainDB) {
+                Text("0 dB").tag(0)
+                Text("+6 dB").tag(6)
+            }
+            .pickerStyle(.menu)
+            .onChange(of: settings.dsdGainDB) { _ in
+                settings.saveSettings()
+            }
+
             Toggle("Fixed Output (100%)", isOn: fixedOutputBinding)
 
             if audioPrefs.replayGainMode != nil {
@@ -442,7 +451,7 @@ struct SettingsView: View {
         } header: {
             Text("Audio")
         } footer: {
-            Text("Fixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
+            Text("With a Lossless format, DSD files (DSF, DFF) come from the server as they are and are converted to PCM on this device. They are large: about 40 MB a minute, more for DSD128. DSD Gain +6 dB plays most SACD music at the level of a CD, but loud discs can then distort; 0 dB never does. A change applies from the next track.\n\nFixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
         }
     }
 
@@ -481,12 +490,15 @@ struct SettingsView: View {
         case .nativeRate(let a), .resampled(let a): alterations = a
         }
         let source = stream.isSavedCopy ? "Saved copy · " : ""
-        let path = "\(source)\(stream.format) \(AudioPlayer.formatSampleRateKHz(stream.sampleRate)) kHz · \(stream.bitDepth)-bit → \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
+        let path = "\(source)\(stream.signalPathSource) → \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
         return VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text("Signal Path")
                 Spacer()
                 switch status {
+                case .native where stream.isConvertedDSD, .nativeRate where stream.isConvertedDSD:
+                    // DSD reaches the output as PCM, so it is never "Native".
+                    signalBadge(Text("Converted"), color: .secondary)
                 case .native:
                     signalBadge(Label("Native", systemImage: "checkmark"), color: .green)
                 case .nativeRate:

@@ -130,4 +130,16 @@ struct PlayerAudioPrefsTests {
         await drainMain()
         #expect(runner.sent.isEmpty)
     }
+
+    @Test func signalPathSourceShowsDSDAsConverted() {
+        let dsd = AudioPlayer.StreamInfo(format: "DSD", sampleRate: 88200, channels: 2, bitDepth: 16, bitrateText: nil)
+        #expect(dsd.isConvertedDSD)
+        #expect(dsd.signalPathSource == "DSD → PCM 88.2 kHz")
+        #expect(!dsd.displayString.contains("-bit"))
+
+        let flac = AudioPlayer.StreamInfo(format: "FLAC", sampleRate: 96000, channels: 2, bitDepth: 24, bitrateText: nil)
+        #expect(!flac.isConvertedDSD)
+        #expect(flac.signalPathSource == "FLAC 96 kHz · 24-bit")
+        #expect(flac.displayString.contains("24-bit"))
+    }
 }
