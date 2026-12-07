@@ -767,9 +767,8 @@ class AudioStreamDecoder {
                            "🔊 Output rate (stream %dHz): requested %dHz, preferred %.0fHz, session %.0fHz, BASS %dHz, route %{public}s/%{public}s, %dch",
                            streamRate, requested, s.preferredSampleRate, s.sampleRate, bassRate,
                            port?.portType.rawValue ?? "none", port?.portName ?? "none", s.outputNumberOfChannels)
-                    #if os(tvOS)
-                    AudioManager.shared.audioPlayer.updateOutputDeviceInfo()   // Settings → Signal Path
-                    #endif
+                    // Settings → Signal Path, and on iOS the now-playing line
+                    AudioManager.shared.audioPlayer.updateOutputDeviceInfo()
                 }
             } else {
                 os_log(.debug, log: logger, "✅ Session rate already %.0fHz (stream %dHz)", currentRate, sampleRate)

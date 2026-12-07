@@ -169,6 +169,38 @@ struct ForgottenRestartTests {
         #expect(!SlimProtoCoordinator.forgottenRestartNeedsJump(serverIndex: 0, serverTime: 0, mode: "stop", target: target))
         #expect(!SlimProtoCoordinator.forgottenRestartNeedsJump(serverIndex: nil, serverTime: 0, mode: "play", target: target))
     }
+
+    // Device log 2026-12-06 (bd 2bmd): shuffle on, 9 min offline. LMS loaded the
+    // queue again in a new order; index 8 was another artist's song there.
+    private func status(_ ids: [Any]) -> [String: Any] {
+        ["playlist_loop": ids.enumerated().map { ["playlist index": $0.offset, "id": $0.element] }]
+    }
+
+    @Test func findsThePlayedSongInAReshuffledQueue() {
+        let reshuffled = status([105, 301, 208, 107, 402])
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "402", near: 1, inStatus: reshuffled) == 4)
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "301", near: 1, inStatus: reshuffled) == 1)
+    }
+
+    @Test func aSongQueuedTwiceResolvesToThePlaceNearestOurs() {
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "7", near: 3, inStatus: status([7, 1, 2, 3, 7])) == 4)
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "7", near: 1, inStatus: status([7, 1, 2, 3, 7])) == 0)
+    }
+
+    @Test func aSongNoLongerQueuedHasNoIndex() {
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "999", near: 2, inStatus: status([1, 2, 3])) == nil)
+    }
+
+    @Test func withoutAnIdOrAQueueTheIndexStands() {
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: nil, near: 2, inStatus: status([1, 2, 3])) == 2)
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "1", near: 2, inStatus: ["mode": "play"]) == 2)
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "1", near: 2, inStatus: nil) == 2)
+    }
+
+    @Test func idsAndIndexesSentAsStringsAreRead() {
+        let asStrings: [String: Any] = ["playlist_loop": [["playlist index": "0", "id": "11"], ["playlist index": "1", "id": "12"]]]
+        #expect(SlimProtoCoordinator.queueIndex(ofTrack: "12", near: 0, inStatus: asStrings) == 1)
+    }
 }
 
 // Another controller acted while we were offline: its strm never reached us,
@@ -235,5 +267,40 @@ struct LifeboatStreamFormatTests {
         #expect(!SlimProtoCoordinator.streamFormatIsLossless("MP3"))
         #expect(!SlimProtoCoordinator.streamFormatIsLossless("AAC"))
         #expect(!SlimProtoCoordinator.streamFormatIsLossless("OGG"))
+    }
+}
+
+// Device log 2026-12-06 20:14 (bd v4bu): the STMd went into a dead link, the
+// track drained after the reconnect, and LMS stayed in "play" at 139.38s.
+struct StuckOnEndedTrackTests {
+    private func status(mode: String = "play", index: Any = 8, time: Any = 139.38, id: Any = 5501) -> [String: Any] {
+        ["mode": mode, "playlist_cur_index": index, "time": time, "playlist_loop": [["playlist index": index, "id": id]]]
+    }
+
+    @Test func playOnTheEndedTrackWithFrozenTimeIsStuck() {
+        #expect(SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501", first: status(), second: status()))
+        #expect(SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: nil, first: status(index: "8"), second: status(index: "8")))
+    }
+
+    @Test func aMovingTimeIsNotStuck() {
+        // Repeat one: LMS started the same track again.
+        #expect(!SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501",
+                                                           first: status(time: 1.0), second: status(time: 3.0)))
+    }
+
+    @Test func theNextTrackAStoppedPlayerOrAnotherSongIsNotStuck() {
+        #expect(!SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501",
+                                                           first: status(index: 9, id: 5502), second: status(index: 9, id: 5502)))
+        #expect(!SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501",
+                                                           first: status(mode: "stop"), second: status(mode: "stop")))
+        #expect(!SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501",
+                                                           first: status(id: 77), second: status(id: 77)))
+        #expect(!SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501",
+                                                           first: status(), second: status(mode: "pause")))
+    }
+
+    @Test func noAnswerIsNotStuck() {
+        #expect(!SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501", first: status(), second: nil))
+        #expect(!SlimProtoCoordinator.lmsStuckOnEndedTrack(endedIndex: 8, endedID: "5501", first: nil, second: status()))
     }
 }

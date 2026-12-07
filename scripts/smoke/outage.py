@@ -31,6 +31,8 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O13 | phase 2: last track of the playlist, 150s offline, its copy ends (repeat off) | LMS never behind what was heard, on the last track or stopped; 25s later not wrapped to track 0 |
 | O14 | phase 2: as O13 with repeat all | LMS playing: the wrap (track 0) or the end of the last track, never replaying what was heard |
 | O15 | phase 2: shuffle on, 240s offline across a boundary | LMS on the track (by id) and time continuous playback in SHUFFLED order would give (±6s) |
+| O42 | shuffle on, 330s offline (LMS forgets the player and loads the queue again in a new shuffle order) — slow, run only when named | LMS on the song the copies reached (by id, wherever it is in the new order) at the continuous time (±6s), then on in the new order |
+| O43 | one-way SlimProto link (`/uplink`) from ~35s before a song ends: the STMd is lost, LMS closes the player, it reconnects before the buffer drains | LMS playing the next track afterwards (not "play" on the ended one with its time frozen) |
 | O16 | phase 2: seek +60s, download killed 1s later, 90s offline | LMS at the seeked position + wall clock (±8s): the copy took over at the right place |
 | O17 | phase 2: as O16, killed 6s after the seek (the 3s time poll has caught up) | as O16 |
 | O18 | phase 2: 120s offline, back for 2s, 25s offline again (during the reconnect jump) | as O6 (±8s) |
@@ -219,6 +221,9 @@ def o4_dry(oracle, album_id):
 def o5_forgotten(oracle, album_id):
     # Past LMS's 300s forget time: LMS ignores the reconnect bit and restarts
     # at its saved position; we must still land where the audio stopped.
+    if LIFEBOAT:
+        # With downloaded copies the audio never stops: on to the next track.
+        return lifeboat_continuous(oracle, album_id, 320)
     s0, w0 = fresh_start(oracle, album_id), time.time()
     fault("/kill?scope=http")
     outage(320, "drop")
@@ -557,6 +562,74 @@ def o15_shuffle_offline(oracle, album_id):
             raise CheckFailed(f"LMS at track {s['index']} id {got} {s['time']:.1f}s, expected track {idx} id {ids[idx]} {t:.1f}±6s")
     finally:
         oracle.player_rpc(["playlist", "shuffle", 0])
+
+
+def o42_shuffle_forgotten(oracle, album_id):
+    # Shuffle on and more than 300s offline: LMS forgets the player and loads
+    # its queue again in a NEW shuffle order (the song it last played goes to
+    # index 0). The index we played offline is another song there, so the
+    # reconnect must find our song by id (device log 2026-12-06, bd 2bmd).
+    # From there LMS plays on in its new order.
+    oracle.player_rpc(["playlist", "shuffle", 1])
+    try:
+        s0 = fresh_start(oracle, album_id, settle=25)
+        ids = play_order_ids(oracle)
+        durations = oracle.playlist_durations()
+        w0 = time.time()
+        fault("/kill?scope=http")
+        outage(330, "drop")
+        # The song the copies play when the link comes back, in the old order.
+        w_back = time.time()
+        idx, t = expected_position(durations, s0["index"], s0["time"], w_back - w0)
+        played = ids[idx]
+        wait_back(oracle, timeout=45)
+        time.sleep(8)
+        s = watch_monotonic(oracle)
+        new_ids = play_order_ids(oracle)
+        if played not in new_ids:
+            raise CheckFailed(f"id {played} is not in LMS's queue after the outage")
+        new_idx, new_t = expected_position(oracle.playlist_durations(), new_ids.index(played), t, time.time() - w_back)
+        got = current_track_id(oracle)
+        print(f"   … offline we reached id {played} (old index {idx}) at {t:.1f}s; LMS has it at index {new_ids.index(played)} "
+              f"(queue order changed: {new_ids != ids})")
+        print(f"   … LMS at track {s['index']} (id {got}) {s['time']:.1f}s; expected track {new_idx} (id {new_ids[new_idx]}) {new_t:.1f}s")
+        if s["index"] != new_idx or got != new_ids[new_idx] or abs(s["time"] - new_t) > 6:
+            raise CheckFailed(f"LMS at track {s['index']} id {got} {s['time']:.1f}s, expected track {new_idx} "
+                              f"id {new_ids[new_idx]} {new_t:.1f}±6s")
+    finally:
+        oracle.player_rpc(["playlist", "shuffle", 0])
+
+
+def o43_track_end_notice_lost(oracle, album_id):
+    # A one-way link at the end of a song: LMS's frames still arrive, nothing
+    # we write gets there. The STMd (sent ~30s before the track ends, when the
+    # decode is done) is lost, and the frames that keep arriving make it look
+    # delivered, so it is not sent again. LMS closes the silent player, we
+    # reconnect, the buffer drains, and the STMu finds an LMS with no next
+    # track: BUFFERING, "play", time frozen. Device log 2026-12-06 20:13:54, bd v4bu.
+    oracle.player_rpc(["playlist", "shuffle", 0])
+    oracle.player_rpc(["playlist", "repeat", 0])
+    s0 = fresh_start(oracle, album_id, settle=25)
+    durations = oracle.playlist_durations()
+    end = durations[s0["index"]]
+    oracle.player_rpc(["time", f"{end - 50:.1f}"])   # a short rest of the song, as after the device's jump
+    t_seek = time.time()
+    time.sleep(3)
+    while oracle.status()["time"] < end - 35:
+        time.sleep(0.5)
+    left = end - oracle.status()["time"]
+    print(f"   … SlimProto uplink dead {left:.1f}s before the end of track {s0['index']} ({end:.0f}s)", flush=True)
+    fault("/uplink?secs=60")
+    time.sleep(left + 14)   # LMS closes us, reconnect, drain, and time for LMS (or us) to move on
+    a = oracle.status()
+    time.sleep(3)
+    b = oracle.status()
+    nudged = app_log_count("LMS never heard that track", since=t_seek)
+    print(f"   … LMS {b['mode']} at track {b['index']} {a['time']:.1f}s → {b['time']:.1f}s "
+          f"(app log 'LMS never heard that track': {nudged})")
+    if b["mode"] != "play" or b["index"] != s0["index"] + 1 or b["time"] <= a["time"] + 1:
+        raise CheckFailed(f"LMS {b['mode']} at track {b['index']} {a['time']:.1f}s → {b['time']:.1f}s after track "
+                          f"{s0['index']} ended: expected track {s0['index'] + 1} playing")
 
 
 def seek_then_cut(oracle, album_id, gap):
@@ -1850,6 +1923,8 @@ SCENARIOS = [
     ("O13", "end of playlist offline", o13_end_of_playlist_offline),
     ("O14", "repeat all, end offline", o14_repeat_all_offline),
     ("O15", "shuffle, boundary offline", o15_shuffle_offline),
+    ("O42", "shuffle, 330s, forgotten", o42_shuffle_forgotten),   # slow: only when asked for
+    ("O43", "track-end notice lost", o43_track_end_notice_lost),
     ("O16", "seek 1s before the cut", o16_seek_1s_before_cut),
     ("O17", "seek 6s before the cut", o17_seek_6s_before_cut),
     ("O18", "flap during the jump", o18_flap_during_jump),

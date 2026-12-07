@@ -34,6 +34,12 @@ Control (plain HTTP GET, e.g. with curl):
                         an outage that ends with after=resume this delivers
                         the requests the outage held, late, into a link that
                         still can't answer (rig O39).
+    /uplink?secs=N      For N seconds nothing the player writes on the SlimProto
+                        connections open now reaches LMS (the bytes are
+                        dropped); LMS's frames still reach the player. A
+                        one-way link: the player sees a live server while LMS
+                        hears nothing and, after its own timeout, closes the
+                        connection. New connections are not affected (rig O43).
     /shape?kbps=N       Cap each web/stream connection's download to N kbit/s
                         (0 = no cap). On a LAN, LMS sends a whole track in a
                         second and it sits in socket buffers; a mobile link
@@ -96,6 +102,7 @@ class Conn:
         self.frozen = False      # caught by the current outage (dropped at its end if after=drop)
         self.stranded = False    # swallowed by /strand: nothing forwarded or answered until reset
         self.first_line = ""
+        self.uplink_dead_until = 0.0   # /uplink: the player's bytes are dropped until then
 
     def describe(self):
         return {"id": self.id, "kind": self.kind, "peer": f"{self.peer[0]}:{self.peer[1]}",
@@ -143,6 +150,8 @@ class Proxy:
                 if not data:
                     break
                 await self.gate(conn)   # an outage that began during the read holds the data
+                if up and time.time() < conn.uplink_dead_until:
+                    continue
                 if up:
                     conn.up_bytes += len(data)
                     if not conn.first_line and conn.kind == "http":
@@ -277,6 +286,12 @@ class Proxy:
             elif url.path == "/oneway":
                 self.oneway_until = time.time() + float(q.get("secs", "30"))
                 log(f"ONEWAY {q.get('secs', '30')}s: web responses dropped")
+            elif url.path == "/uplink":
+                until = time.time() + float(q.get("secs", "30"))
+                hit = [c for c in self.conns.values() if c.kind == "slim"]
+                for c in hit:
+                    c.uplink_dead_until = until
+                log(f"UPLINK dead {q.get('secs', '30')}s on SlimProto {[c.id for c in hit]}")
             elif url.path == "/shape":
                 self.kbps = max(0, int(q.get("kbps", "0")))
                 log(f"SHAPE http download cap {self.kbps} kbit/s" if self.kbps else "SHAPE off")
@@ -284,7 +299,7 @@ class Proxy:
                 since = float(q.get("since", "0"))
                 body = {"now": round(time.time(), 3), "requests": [r for r in self.requests if r["t"] >= since]}
             elif url.path != "/status":
-                raise ValueError("paths: /outage /kill /end /strand /oneway /shape /status /requests")
+                raise ValueError("paths: /outage /kill /end /strand /oneway /uplink /shape /status /requests")
             o = self.outage
             if url.path != "/requests":
                 body = {"kbps": self.kbps,

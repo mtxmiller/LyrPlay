@@ -228,6 +228,8 @@ class SlimProtoCoordinator: ObservableObject {
     /// the new stream waiting forever (bd 6lvg, captured in the outage rig).
     private var lastConnectedAt: Date?
     private var lastServerStreamStartAt: Date?
+    /// When the last STMd went out. A strm after it is LMS's answer: the next song.
+    private var decodeEndSentAt: Date?
     /// When our own silent recovery sent its jump (main thread). The stream LMS
     /// starts right after is that jump's, not LMS restarting a playing client.
     private var silentRecoveryJumpSentAt: Date?
@@ -247,6 +249,10 @@ class SlimProtoCoordinator: ObservableObject {
     private var reconnectTarget: RecoveryTarget?
     /// reconnectTarget is where downloaded copies took us: any track, not just LMS's.
     private var reconnectTargetFromLifeboat = false
+    /// The song at reconnectTarget's index when the HELO went out (id, duration).
+    /// A forgotten player's queue is loaded again, and with shuffle on its
+    /// order is new: the index alone is then another song (bd 2bmd).
+    private var reconnectTargetTrack: (id: String, duration: Double)?
     /// LMS's forgotten-player restart was muted (it would play the wrong place).
     private var lifeboatRestartMuted = false
     /// Downloaded copies of the queue (ride out network loss, phase 2).
@@ -1864,6 +1870,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
             hasTimestamp: true,
             index: UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
             position: getCurrentTimeForSaving()) : nil
+        reconnectTargetTrack = reconnectTarget.flatMap { lifeboat.track(at: $0.index) }.map { ($0.id, $0.duration) }
         os_log(.info, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
                reconnect ? "reconnect - LMS keeps the session" : "fresh",
                String(describing: pendingRecoveryTrigger), audioManager.getPlayerState(),
@@ -2941,6 +2948,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             return
         }
         let timestamp = Date()
+        decodeEndSentAt = timestamp
         os_log(.error, log: logger, "✅✅✅ TRACK DECODE COMPLETE - sending STMd to server")
         os_log(.error, log: logger, "📊 Timestamp: %{public}s", timestamp.description)
         os_log(.error, log: logger, "📊 This means: All track data decoded, boundary marked, audio still playing from buffer")
@@ -2999,6 +3007,14 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         }
         os_log(.info, log: logger, "🏁 Playback complete (output drained) - sending STMu to server")
         sendPlaybackEvent("STMu")
+        // An STMd lost on a one-way link is not sent again (LMS's frames kept
+        // arriving, so it looked delivered): LMS then has no next track (bd v4bu).
+        // A strm since the STMd is the next song on its way, however slowly.
+        if linkUsable, (lastServerStreamStartAt ?? .distantPast) < (decodeEndSentAt ?? .distantPast),
+           let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int {
+            let track = lifeboat.track(at: index)
+            confirmLMSMovedOn(fromIndex: index, id: track?.id, duration: track?.duration)
+        }
         // Nothing is left to play out: the next strm starts fresh. Queued
         // "gaplessly" onto a drained push stream its boundary never fires, so
         // no STMs goes out and LMS stays on the old track (rig O22).
@@ -4607,6 +4623,7 @@ extension SlimProtoCoordinator {
             // of the track would leave LMS in "play" with nothing playing (rig O13).
             os_log(.info, log: logger, "🔁 Reconnected after the track ended and drained offline - leaving it to LMS")
             endOutageHold(reason: "track ended offline - LMS decides")
+            confirmLMSMovedOn(fromIndex: index, id: lifeboat.track(at: index)?.id, duration: duration)
             return
         }
         if !shouldPlay {
@@ -4702,6 +4719,88 @@ extension SlimProtoCoordinator {
         }
     }
 
+    /// How much of the queue to read when looking for a song by its id.
+    static let queueLookupLimit = 2000
+
+    /// Where the song we played is in LMS's queue now. LMS loads a forgotten
+    /// player's queue again, and with shuffle on the order is new.
+    /// - Returns: `index` when there is nothing to check with (no id, no
+    ///   queue in the reply); the place nearest to `index` when the song is
+    ///   in the queue; nil when it is not in the queue any more.
+    static func queueIndex(ofTrack id: String?, near index: Int, inStatus result: [String: Any]?) -> Int? {
+        guard let id = id, let loop = result?["playlist_loop"] as? [[String: Any]] else { return index }
+        let found = loop.compactMap { item -> Int? in
+            guard "\(item["id"] ?? "")" == id else { return nil }
+            return playlistIndex(fromStatus: ["playlist_cur_index": item["playlist index"] as Any])
+        }
+        return found.min { abs($0 - index) < abs($1 - index) }
+    }
+
+    /// LMS still says "play" on the track that ended, and its time stands
+    /// still: it never got the STMd (sent into a link that was already dead),
+    /// so it has no next track and waits in BUFFERING for good.
+    static func lmsStuckOnEndedTrack(endedIndex: Int, endedID: String?, first: [String: Any]?, second: [String: Any]?) -> Bool {
+        for status in [first, second] {
+            guard status?["mode"] as? String == "play", playlistIndex(fromStatus: status) == endedIndex else { return false }
+            if let endedID = endedID, let current = (status?["playlist_loop"] as? [[String: Any]])?.first?["id"] {
+                guard "\(current)" == endedID else { return false }
+            }
+        }
+        guard let t1 = first?["time"] as? Double, let t2 = second?["time"] as? Double else { return false }
+        return abs(t2 - t1) < 0.5
+    }
+
+    /// After "the track ended offline - LMS decides": check that LMS did
+    /// decide. The STMd can be lost when the link dies between the end of the
+    /// download and the end of the audio (device log 2026-12-06 20:13:54, bd
+    /// v4bu); LMS then answers our STMu with BUFFERING and never moves.
+    private func confirmLMSMovedOn(fromIndex index: Int, id: String?, duration: Double?) {
+        let connection = lastConnectedAt
+        let generation = recoveryGeneration
+        let asked = Date()
+        let status: [String: Any] = ["id": 1, "method": "slim.request",
+                                     "params": [settings.playerMACAddress, ["status", "-", 1, "tags:"]]]
+        // Still the same connection, nothing else recovering, no stream from LMS.
+        let stillOurs: () -> Bool = { [weak self] in
+            guard let self = self else { return false }
+            return self.lastConnectedAt == connection && self.recoveryGeneration == generation
+                && !self.isRecoveryInProgress && (self.lastServerStreamStartAt ?? .distantPast) < asked
+                && self.audioManager.getPlayerState() != "Playing" && self.audioManager.getPlayerState() != "Paused"
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self = self, stillOurs() else { return }
+            self.sendJSONRPCCommandDirect(status) { [weak self] first in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    guard let self = self, stillOurs() else { return }
+                    self.sendJSONRPCCommandDirect(status) { [weak self] second in
+                        DispatchQueue.main.async {
+                            guard let self = self, stillOurs() else { return }
+                            let result = second["result"] as? [String: Any]
+                            guard Self.lmsStuckOnEndedTrack(endedIndex: index, endedID: id,
+                                                            first: first["result"] as? [String: Any], second: result) else { return }
+                            // Past the end either way: the next track, the wrap, or the stop.
+                            let duration = duration ?? (result?["duration"] as? Double) ?? 1
+                            guard let next = Self.settledJumpTarget(
+                                index: index, position: duration, duration: duration,
+                                playlistTracks: Self.playlistTracks(fromStatus: result),
+                                repeatMode: Self.playlistRepeat(fromStatus: result)) else {
+                                os_log(.default, log: self.logger, "🔁 LMS never heard that track %d ended, and it was the last one - stopping it", index)
+                                self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
+                                                               "params": [self.settings.playerMACAddress, ["stop"]]]) { _ in }
+                                return
+                            }
+                            os_log(.default, log: self.logger, "🔁 LMS never heard that track %d ended (still in play, time not moving) - starting track %d",
+                                   index, next.index)
+                            self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [self.settings.playerMACAddress, [
+                                "playlist", "jump", next.index, 1, 0, ["timeOffset": next.position]
+                            ]]]) { _ in }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// LMS restarted a forgotten player (after 300s it ignores the reconnect
     /// bit: resumeOnPower(1) jumps to the position it saved when we dropped).
     /// The audio played on from our buffer after that, so the restart is
@@ -4742,36 +4841,57 @@ extension SlimProtoCoordinator {
     }
 
     private func correctForgottenRestart() {
-        guard let target = reconnectTarget else { liftLifeboatRestartMute(); return }
+        guard let saved = reconnectTarget else { liftLifeboatRestartMute(); return }
         reconnectTarget = nil
-        if lifeboatPausedLocally {
-            // Paused on the phone while offline: land paused at our place (the
-            // silent recovery mutes, jumps and pauses; it owns the mute now).
-            os_log(.info, log: logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
-                   target.index, target.position)
-            lifeboatRestartMuted = false
-            UserDefaults.standard.set(target.index, forKey: "lyrplay_recovery_index")
-            UserDefaults.standard.set(target.position, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
-            // LMS's restart says "play": still land paused (review H5).
-            performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
-            return
-        }
+        let played = reconnectTargetTrack
         let anyTrack = reconnectTargetFromLifeboat
+        let pausedOffline = lifeboatPausedLocally
         // Muted: no need to let the restart run long (it only has to be playing).
-        DispatchQueue.main.asyncAfter(deadline: .now() + (lifeboatRestartMuted ? 1.5 : 3.0)) { [weak self] in
+        // Paused offline: nothing to wait for, the silent recovery lands paused.
+        let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : 3.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self else { return }
             let statusCommand: [String: Any] = [
                 "id": 1, "method": "slim.request",
-                "params": [self.settings.playerMACAddress, ["status", "-", 1]]
+                "params": [self.settings.playerMACAddress, ["status", 0, Self.queueLookupLimit, "tags:"]]
             ]
             self.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
-                    guard let result = response["result"] as? [String: Any] else { self.liftLifeboatRestartMute(); return }
-                    let time = (result["time"] as? Double) ?? 0
-                    let mode = result["mode"] as? String
+                    let result = response["result"] as? [String: Any]
+                    if result == nil && !pausedOffline { self.liftLifeboatRestartMute(); return }
+                    let time = (result?["time"] as? Double) ?? 0
+                    let mode = result?["mode"] as? String
                     let index = Self.playlistIndex(fromStatus: result)
+                    // The queue was loaded again: our song by its id, not by its old index.
+                    guard let targetIndex = Self.queueIndex(ofTrack: played?.id, near: saved.index, inStatus: result) else {
+                        os_log(.default, log: self.logger, "🔁 LMS forgot us and the track we played is no longer in its queue - following the server")
+                        if pausedOffline {
+                            self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
+                                                           "params": [self.settings.playerMACAddress, ["pause", 1]]]) { _ in }
+                        }
+                        self.liftLifeboatRestartMute(after: pausedOffline ? 1.0 : 0)
+                        self.abandonLifeboat(stopLocal: false)
+                        return
+                    }
+                    if targetIndex != saved.index {
+                        os_log(.default, log: self.logger, "🔁 LMS forgot us and loaded its queue again: the track we played moved %d → %d",
+                               saved.index, targetIndex)
+                    }
+                    let target = RecoveryTarget(index: targetIndex, position: saved.position)
+                    if pausedOffline {
+                        // Paused on the phone while offline: land paused at our place (the
+                        // silent recovery mutes, jumps and pauses; it owns the mute now).
+                        os_log(.info, log: self.logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
+                               target.index, target.position)
+                        self.lifeboatRestartMuted = false
+                        UserDefaults.standard.set(target.index, forKey: "lyrplay_recovery_index")
+                        UserDefaults.standard.set(target.position, forKey: "lyrplay_recovery_position")
+                        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+                        // LMS's restart says "play": still land paused (review H5).
+                        self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
+                        return
+                    }
                     guard Self.forgottenRestartNeedsJump(serverIndex: index, serverTime: time, mode: mode,
                                                          target: target, anyTrack: anyTrack) else {
                         self.liftLifeboatRestartMute()
@@ -4784,7 +4904,7 @@ extension SlimProtoCoordinator {
                     // with nothing playing, rig O21).
                     guard let settled = Self.settledJumpTarget(
                         index: target.index, position: target.position,
-                        duration: self.lifeboat.track(at: target.index)?.duration,
+                        duration: played?.duration ?? self.lifeboat.track(at: saved.index)?.duration,
                         playlistTracks: Self.playlistTracks(fromStatus: result),
                         repeatMode: Self.playlistRepeat(fromStatus: result)) else {
                         os_log(.info, log: self.logger, "🔁 LMS forgot us and restarted at %.1f, but the playlist had ended - stopping it", time)
