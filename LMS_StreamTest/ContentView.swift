@@ -358,6 +358,11 @@ struct ContentView: View {
         .onReceive(audioManager.audioPlayer.$currentStreamInfo) { _ in
             pushStreamInfoToWebView()
         }
+        // The line shows the output rate, and a USB DAC changes rate after the
+        // stream info is set: push again when the output info changes.
+        .onReceive(audioManager.audioPlayer.$currentOutputInfo) { _ in
+            pushStreamInfoToWebView()
+        }
         .onReceive(offlinePoll) { _ in
             let status = isAppInBackground ? nil : slimProtoCoordinator.offlinePlaybackStatus
             if status != offlineStatus { offlineStatus = status }
