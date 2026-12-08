@@ -14,6 +14,8 @@
 		6B853AF22FA981AD00A05440 /* bassflac.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 6B853AF02FA981AD00A05440 /* bassflac.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		6B853AF42FA981CE00A05440 /* bassopus.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6B853AF32FA981CE00A05440 /* bassopus.xcframework */; };
 		6B853AF52FA981CE00A05440 /* bassopus.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 6B853AF32FA981CE00A05440 /* bassopus.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		6B853AF72FA981D800A05440 /* bassdsd.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6B853AF62FA981D800A05440 /* bassdsd.xcframework */; };
+		6B853AF82FA981D800A05440 /* bassdsd.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 6B853AF62FA981D800A05440 /* bassdsd.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		6BB0C1EC2E34559500D673F7 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 6BB0C1EB2E34559500D673F7 /* PrivacyInfo.xcprivacy */; };
 		6BF8457B2DEB86CA00C2BB2A /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6BF8457A2DEB86CA00C2BB2A /* AVFoundation.framework */; };
 		6BF8457D2DEB86D000C2BB2A /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6BF8457C2DEB86D000C2BB2A /* WebKit.framework */; };
@@ -65,6 +67,7 @@
 				6B853AF22FA981AD00A05440 /* bassflac.xcframework in Embed Frameworks */,
 				6B853AEE2FA981A400A05440 /* bass.xcframework in Embed Frameworks */,
 				6B853AF52FA981CE00A05440 /* bassopus.xcframework in Embed Frameworks */,
+				6B853AF82FA981D800A05440 /* bassdsd.xcframework in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -90,6 +93,7 @@
 		6B853AEC2FA981A400A05440 /* bass.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = bass.xcframework; path = Frameworks/bass.xcframework; sourceTree = "<group>"; };
 		6B853AF02FA981AD00A05440 /* bassflac.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = bassflac.xcframework; path = Frameworks/bassflac.xcframework; sourceTree = "<group>"; };
 		6B853AF32FA981CE00A05440 /* bassopus.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = bassopus.xcframework; path = Frameworks/bassopus.xcframework; sourceTree = "<group>"; };
+		6B853AF62FA981D800A05440 /* bassdsd.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = bassdsd.xcframework; path = Frameworks/bassdsd.xcframework; sourceTree = "<group>"; };
 		6B9C4D4E2DEB81F500D22FD6 /* LMS_StreamTest.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LMS_StreamTest.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B9C4D5E2DEB81F600D22FD6 /* LMS_StreamTestTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LMS_StreamTestTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B9C4D682DEB81F600D22FD6 /* LMS_StreamTestUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LMS_StreamTestUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -198,6 +202,7 @@
 				6B853AED2FA981A400A05440 /* bass.xcframework in Frameworks */,
 				FCDC5ABFF1B3339BF610D8BD /* Pods_LMS_StreamTest_tvOS.framework in Frameworks */,
 				6B853AF42FA981CE00A05440 /* bassopus.xcframework in Frameworks */,
+				6B853AF72FA981D800A05440 /* bassdsd.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -298,6 +303,7 @@
 		6BF845792DEB86CA00C2BB2A /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
+				6B853AF62FA981D800A05440 /* bassdsd.xcframework */,
 				6B853AF32FA981CE00A05440 /* bassopus.xcframework */,
 				6B853AF02FA981AD00A05440 /* bassflac.xcframework */,
 				6B853AEC2FA981A400A05440 /* bass.xcframework */,

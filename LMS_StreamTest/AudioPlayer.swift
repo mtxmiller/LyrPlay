@@ -251,16 +251,13 @@ class AudioPlayer: NSObject, ObservableObject {
             os_log(.error, log: logger, "❌ Failed to load BASSOPUS plugin: %d", BASS_ErrorGetCode())
         }
 
-        #if os(iOS)
-        // DSD (DSF, DFF) is converted to PCM by BASSDSD. iOS only: un4seen has
-        // no tvOS build, and Apple TV output stops at 48 kHz (bd xysc).
+        // DSD (DSF, DFF) is converted to PCM by BASSDSD.
         let dsdPlugin = BASS_PluginLoad("bassdsd", 0)
         if dsdPlugin != 0 {
             os_log(.info, log: logger, "✅ BASSDSD plugin loaded: handle=%d", dsdPlugin)
         } else {
             os_log(.error, log: logger, "❌ Failed to load BASSDSD plugin: %d", BASS_ErrorGetCode())
         }
-        #endif
 
         // Don't ask for ICY (Shoutcast) metadata. LMS answers the request with
         // an `icy-name` header holding its localised welcome string, and sizes

@@ -41,11 +41,7 @@ struct AudioFormatPresetTests {
     @Test func onlyTheLosslessPresetsAdvertiseDSD() {
         for preset in Self.presets {
             let codes = preset.capabilities.split(separator: ",").map(String.init)
-            #if os(iOS)
             let expected = preset == .flac || preset == .wavSeekable
-            #else
-            let expected = false
-            #endif
             #expect(codes.contains("dsf") == expected, "\(preset.displayName)")
             #expect(codes.contains("dff") == expected, "\(preset.displayName)")
         }

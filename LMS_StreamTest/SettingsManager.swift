@@ -206,10 +206,10 @@ class SettingsManager: ObservableObject {
             }
         }
 
-        /// The DSD file types, listed by the lossless presets on iOS. LMS sends
+        /// The DSD file types, listed by the lossless presets. LMS sends
         /// a dsf or dff file as it is only to a player that lists that type
         /// (stock LMS has no other rule for DSD), and BASSDSD converts it to
-        /// PCM in the app. Not on tvOS: there is no BASSDSD for it (bd xysc).
+        /// PCM in the app.
         /// Last in the list, so a server rule that makes DSD out of PCM (the
         /// DSDPlayer plugin has such rules) is never picked before FLAC or WAV.
         ///
@@ -217,11 +217,7 @@ class SettingsManager: ObservableObject {
         /// the start, but after a seek LMS sends a rebuilt MP4 that the
         /// decoder ends early (simulator, 2026-12-05). Without `alc` LMS
         /// converts ALAC to the preset's first format it has a rule for.
-        #if os(iOS)
         static let dsdCodes = ",dsf,dff"
-        #else
-        static let dsdCodes = ""
-        #endif
 
         var capabilities: String {
             switch self {

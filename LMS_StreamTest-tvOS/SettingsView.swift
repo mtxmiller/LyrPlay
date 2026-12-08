@@ -218,9 +218,13 @@ private struct AudioSettingsView: View {
         }
         let matches = abs(stream.sampleRate - output.outputSampleRate) < 100 && output.mixSampleRate == nil
         let source = stream.isSavedCopy ? String(localized: "Saved copy") + " · " : ""
+        // DSD reaches the output as PCM, so it is never "native".
+        let status = !matches ? String(localized: "Signal Path: resampled")
+            : stream.isConvertedDSD ? String(localized: "Signal Path: converted")
+            : String(localized: "Signal Path: native rate")
         var lines = [
-            matches ? String(localized: "Signal Path: native rate") : String(localized: "Signal Path: resampled"),
-            "\(source)\(stream.format) \(AudioPlayer.formatSampleRateKHz(stream.sampleRate)) kHz · \(stream.bitDepth)-bit",
+            status,
+            "\(source)\(stream.signalPathSource)",
             "→ \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
         ]
         if let mix = output.mixSampleRate {
