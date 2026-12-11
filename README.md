@@ -24,13 +24,16 @@ A Squeezebox player that turns your iPhone, iPad or Apple TV into a high-quality
 - **Player Synchronization** - Sync playback across multiple LMS players
 - **HTTP Authentication** - Support for password-protected LMS servers
 - **HTTPS** *(1.7.9)* - Works with HTTPS-only setups such as a reverse proxy in front of LMS (contributed by [@magicus](https://github.com/magicus))
+- **DSD Playback** *(1.8.2, Apple TV 1.1)* - DSF and DFF files play with the Lossless (FLAC) or Lossless (WAV) format setting. LyrPlay converts them to PCM (88.2 kHz) on the device. On iPhone and iPad, Settings → Audio → DSD Gain adds 6 dB for quiet SACD music
 - **Native Sample Rate Output for USB DACs** - Switches the DAC to each track's sample rate (no resampling). For an unaltered signal, turn on Fixed Output and set ReplayGain to Off in Settings → Audio, and control volume on your DAC
-- **Apple TV App** - Native tvOS player with library browsing, search and a visualizer, in the same App Store listing as the iOS app
+- **Apple TV App** - Native tvOS player with library browsing, search and a visualizer, in the same App Store listing as the iOS app. From 1.1 it can also control your other players and connect to servers with a password
 - **Premium Icon Pack** - 11 alternate app icons available as optional in-app purchase
 
 ## Audio Format Support
 
 - **FLAC, MP3, AAC, M4A, Opus, OGG Vorbis, WAV** - All formats supported with native BASS codecs
+- **DSD (DSF, DFF)** - Converted to PCM in the app with the lossless format settings. With Opus, Ogg Vorbis or MP3 the server converts DSD files; this needs MobileTranscode 1.5.7 or later
+- **ALAC** - Converted by the server: to FLAC with the Lossless (FLAC) setting, and to WAV, Opus or Ogg with MobileTranscode 1.5.6 or later
 - **Gapless Playback** - Supported across all formats using push stream architecture
 - **Maximum Bitrate Selection for Transcoding** - Adjustable in App Settings
 
@@ -69,6 +72,7 @@ LyrPlay can play MP3/AAC/WAV and FLAC without additional plugins, but the Mobile
 - **Opus 256kbps** - Bandwidth efficient modern codec with working seek/scrub support
 - **Lower Data Usage** - Smaller file sizes for mobile streaming
 - **Full Seeking** - For manual seek and auto position recovery on App-open
+- **DSD and ALAC Libraries** - With MobileTranscode **1.5.7 or later**, DSD and ALAC files play on the Opus, Ogg Vorbis and MP3 settings too. DSD conversion is heavy work for the server; see the plugin's README
 - **Small Offline Copies** - With MobileTranscode **1.4 or later**, songs saved by Keep Playing Offline download in the stream's format (Opus or Ogg) instead of full-size FLAC
 
 ### NOTE — Opus Tools (required for Opus transcoding):
@@ -98,7 +102,7 @@ Built with:
 - **BASS audio library** for streaming playback with gapless support - [Un4Seen](https://www.un4seen.com)
 - **CocoaAsyncSocket** for SlimProto communication (via CocoaPods)
 - **WebKit** for Material web interface integration
-- **BASS integration** via Swift bridging header (libbass, libbassmix, libbassflac, libbassopus)
+- **BASS integration** via Swift bridging header (libbass, libbassmix, libbassflac, libbassopus, libbassdsd)
 
 ## Support
 
