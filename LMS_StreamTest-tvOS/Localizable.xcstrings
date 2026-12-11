@@ -1396,6 +1396,16 @@
         }
       }
     },
+    "Signal Path: converted" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signalweg: konvertiert"
+          }
+        }
+      }
+    },
     "Signal Path: resampled" : {
       "localizations" : {
         "de" : {

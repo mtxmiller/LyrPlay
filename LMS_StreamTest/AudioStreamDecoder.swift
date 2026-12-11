@@ -1193,7 +1193,6 @@ class AudioStreamDecoder {
         // then waits on the response; a gapless next-track open has the
         // current track's buffered tail to spare. Thread-scoped so the legacy
         // main-thread URL path keeps the 5s default.
-        #if os(iOS)
         if format == "DSD" {
             // BASS_CONFIG_DSD_FREQ (bassdsd.h): the PCM rate DSD is converted to.
             // The iOS default is 44100. Set per track so a changed Max Sample Rate applies.
@@ -1204,7 +1203,6 @@ class AudioStreamDecoder {
             os_log(.info, log: logger, "🎵 DSD → PCM at %d Hz, gain %d dB",
                    Int(BASS_GetConfig(0x10800)), Int(BASS_GetConfig(0x10801)))
         }
-        #endif
         let createError: Int32
         decoderIsLocalFile = Self.localFilePath(url) != nil
         if let localPath = Self.localFilePath(url) {
