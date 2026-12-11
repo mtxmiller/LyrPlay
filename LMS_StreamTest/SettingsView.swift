@@ -451,7 +451,7 @@ struct SettingsView: View {
         } header: {
             Text("Audio")
         } footer: {
-            Text("With a Lossless format, DSD files (DSF, DFF) come from the server as they are and are converted to PCM on this device. They are large: about 40 MB a minute, more for DSD128. DSD Gain +6 dB plays most SACD music at the level of a CD, but loud discs can then distort; 0 dB never does. A change applies from the next track.\n\nFixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
+            Text("DSD Gain +6 dB plays most SACD music at the level of a CD, but loud discs can then distort.\n\nFixed Output turns off software volume, for a DAC or amp with its own volume control. With ReplayGain also Off, audio is sent unaltered.")
         }
     }
 
@@ -1821,7 +1821,7 @@ struct AudioFormatConfigView: View {
     var body: some View {
         Form {
             Section(header: Text("Audio Format Selection"),
-                   footer: Text("Changes require reconnection to take effect. Higher quality formats may use more bandwidth.")) {
+                   footer: Text("Changes require reconnection to take effect. Higher quality formats may use more bandwidth.\n\nWith a Lossless format, DSD files (DSF, DFF) come from the server as they are and are converted to PCM on this device. They are large: about 40 MB a minute, more for DSD128.")) {
 
                 ForEach(SettingsManager.AudioFormat.allCases, id: \.self) { format in
                     Button(action: {
