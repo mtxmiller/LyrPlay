@@ -299,7 +299,7 @@ class SettingsManager: ObservableObject {
     }
 
     /// Default audio format for first-run users: lossless-first (FLAC →
-    /// flc,ops,ogg,alc,aac,mp3) on both platforms. FLAC advertises native lossless
+    /// flc,ops,ogg,aac,mp3,dsf,dff) on both platforms. FLAC advertises native lossless
     /// with lossy fallbacks, so the server only transcodes when it actually needs
     /// to — a fresh install plays lossless instead of silently transcoding
     /// everything to MP3. Users who want the bandwidth-conservative path can still
