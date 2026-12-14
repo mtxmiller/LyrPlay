@@ -1356,7 +1356,8 @@ struct WebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.allowsBackForwardNavigationGestures = true
+        // Leave edge swipes to Material. WebKit can reveal an older page behind Home.
+        webView.allowsBackForwardNavigationGestures = false
         
         // Set background color to match LMS skin - CRITICAL: Set BEFORE loading
         webView.backgroundColor = UIColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1.0)
