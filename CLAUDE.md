@@ -34,7 +34,7 @@ For the CLI build → install → launch loop on a connected iPhone, see the wik
 Unit test targets exist on both platforms (Swift Testing + XCTest). Run them before claiming a change works:
 
 ```bash
-# tvOS — -only-testing keeps it to the unit suite (the UI runner also loads since 2026-10-23, bd 39m fixed)
+# tvOS — -only-testing keeps the run to the unit suite (the UI test runner loads too)
 xcodebuild test -workspace LMS_StreamTest.xcworkspace -scheme LMS_StreamTest-tvOS \
   -destination 'platform=tvOS Simulator,name=Apple TV 4K (3rd generation)' \
   -parallel-testing-enabled NO -only-testing:LMS_StreamTest-tvOSTests
@@ -75,7 +75,7 @@ This project uses [bd (beads)](https://github.com/steveyegge/beads) for issue tr
 
 ## Critical Rules
 
-1. **NO ASSUMPTIONS** — Verify everything against the code and reference repos. Use adversarial review when making changes to critical systems (audio pipeline, SlimProto, recovery).
+1. **Check claims against the code and reference repos** — before stating how something behaves, read the Swift source or the squeezelite/slimserver reference (see Reference Sources). Use adversarial review when making changes to critical systems (audio pipeline, SlimProto, recovery).
 2. **Never manually manage AVAudioSession** — BASS handles all session lifecycle via `BASS_CONFIG_IOS_SESSION`. Manual management causes silent audio failures and conflicts.
 3. **Never add an Intents Extension for Siri** — INPlayMediaIntent is handled in the main app via `SiriMediaHandler` in AppDelegate. This is an App Store validation constraint.
 4. **Never simplify playlist jump recovery to a simple seek** — Playlist jump is atomic (track index + time offset). Simple seek breaks when the playlist position has changed during backgrounding. Always use noplay=0 (start playing), then pause in callback if needed — noplay=1 breaks position recovery after server timeout.
@@ -96,7 +96,8 @@ This project uses [bd (beads)](https://github.com/steveyegge/beads) for issue tr
 - `ContentView.swift` — Main SwiftUI view with Material WebView
 
 ### Audio Pipeline
-- `AudioPlayer.swift` — BASS integration, push stream logic, gapless transitions
+- `AudioPlayer.swift` — BASS integration, gapless transitions
+- `AudioStreamDecoder.swift` — BASS push stream (created with `STREAMPROC_PUSH`, fed with `BASS_StreamPutData`)
 - `AudioManager.swift` — Singleton coordinating audio components
 - `PlaybackSessionController.swift` — Interruptions, remote commands, CarPlay/lock screen commands, position saving
 
@@ -110,7 +111,7 @@ This project uses [bd (beads)](https://github.com/steveyegge/beads) for issue tr
 2. **JSON-RPC (HTTP)**: Metadata queries, playlist operations, browse commands — stateless requests. Don't mix these up.
 
 ### Push Stream Data Flow (Gapless)
-Network data → `SlimProtoCommandHandler` → `AudioPlayer.pushStreamProc` (BASS push stream buffer) → BASS pulls and decodes → sync callback fires at track boundary → next track loads. Write position tracking drives boundary detection.
+Network data → `SlimProtoCommandHandler` → the push stream in `AudioStreamDecoder.swift` (BASS push stream buffer) → BASS pulls and decodes → sync callback fires at track boundary → next track loads. Write position tracking drives boundary detection.
 
 ### Playlist Jump Recovery
 Atomic track+position recovery via JSON-RPC `playlist jump` with `timeOffset`. Used for all reconnection scenarios (lock screen, CarPlay, backgrounding). Position saved to UserDefaults on pause, route change, disconnect, and backgrounding. See `performPlaylistRecovery()` in `SlimProtoCoordinator.swift`.
@@ -151,19 +152,19 @@ We're building a Swift squeezelite. Always consult these when implementing or de
 
 ## Current Work
 
-For open work and what's in flight: run `bd ready` for the issue queue and read the latest `Releases/v1.7.X.md` in the wiki for the in-progress release's scope and status. Don't rely on a hardcoded "current work" list here — it rots.
+For open work and what's in flight: run `bd ready` for the issue queue and read the newest `Releases/v<version>.md` in the wiki for the in-progress release's scope and status. Don't rely on a hardcoded "current work" list here — it rots.
 
 ## Deep Documentation
 
 **Read the matching `Architecture/*.md` BEFORE grepping Swift source for any debug or design task in an architecture-touching area.** It gives you the trigger taxonomy, gating logic, and flow diagrams without having to reconstruct them.
 
-The wiki is an Obsidian vault at `wiki/` in the main checkout. It is gitignored (private notes, never commit it), so it does not exist in worktrees — use the main checkout's absolute path there. Architecture topics: Audio Pipeline, CarPlay, Gapless Playback, Position Recovery, SlimProto Protocol, Material WebView Injection, Server Failover, Reconnection.
+The wiki is an Obsidian vault at `wiki/` in the main checkout. It is gitignored (private notes, never commit it), so it does not exist in worktrees — use the main checkout's absolute path there. Architecture topics include Audio Pipeline, CarPlay, Gapless Playback, Position Recovery, SlimProto Protocol, Material WebView Injection, Server Failover, HTTPS & Connections, tvOS Target.
 
 Also: `Releases/` for shipped-feature changelogs, `Decisions/` for architectural decision records.
 
 ## Skill routing
 
-Skills are available for common workflows (e.g. `investigate` for bugs, `code-review` for reviews, `cut-build` for TestFlight builds). Use one when it clearly fits the request — don't force a skill onto a quick question or a simple push.
+Skills are available for common workflows (e.g. `code-review` for reviews, `cut-build` for TestFlight builds). Use one when it clearly fits the request — don't force a skill onto a quick question or a simple push.
 
 # Coding
 
