@@ -4394,6 +4394,39 @@ extension SlimProtoCoordinator {
         let playlistTracks: Int?
     }
 
+    /// A `duration` from a status playlist_loop entry. LMS sends a number for
+    /// library tracks but a string for some remote sources ("227" from Radio
+    /// Paradise, "0" from a plain radio stream), so accept both.
+    static func durationValue(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let string = value as? String { return Double(string) }
+        return nil
+    }
+
+    /// Title, artist and album lines for the lock screen, Control Center, CarPlay
+    /// and tvOS Now Playing, from one `status` playlist_loop entry. A missing
+    /// artist or album stays empty rather than a placeholder. For internet radio
+    /// with no album, LMS sends the station name as `remote_title` (tag N). It
+    /// sends it only for a remote stream with no duration (Slim/Control/Queries.pm,
+    /// tag N), so no remote/duration check is needed here; the request carries no
+    /// `x` tag, so `remote` never arrives. The station fills the album line unless
+    /// it repeats the title, matching LMS's own now-playing text. An empty album
+    /// or station is treated as absent.
+    static func nowPlayingText(from track: [String: Any]) -> (title: String, artist: String, album: String) {
+        let title = track["title"] as? String ?? track["track"] as? String ?? "LyrPlay"
+        let artist = track["artist"] as? String ?? track["albumartist"] as? String ?? ""
+        var album = track["album"] as? String ?? ""
+
+        if album.isEmpty,
+           let station = track["remote_title"] as? String,
+           !station.isEmpty,
+           station != title {
+            album = station
+        }
+
+        return (title, artist, album)
+    }
+
     // SIMPLIFIED: parseTrackMetadata method using Material skin approach
     private func parseTrackMetadata(data: Data, seq: Int) {
         do {
@@ -4403,12 +4436,10 @@ extension SlimProtoCoordinator {
                let firstTrack = loop.first {
 
                 // SIMPLIFIED: Use Material skin's straightforward metadata approach
-                let trackTitle = firstTrack["title"] as? String ?? firstTrack["track"] as? String ?? "LyrPlay"
-                let trackArtist = firstTrack["artist"] as? String ?? firstTrack["albumartist"] as? String ?? "Unknown Artist"
-                let trackAlbum = firstTrack["album"] as? String ?? firstTrack["remote_title"] as? String ?? "Lyrion Music Server"
+                let (trackTitle, trackArtist, trackAlbum) = Self.nowPlayingText(from: firstTrack)
 
                 // CRITICAL FIX: Only update duration if server explicitly provides it (Material skin approach)
-                let serverDuration = firstTrack["duration"] as? Double
+                let serverDuration = Self.durationValue(firstTrack["duration"])
 
                 // LMS-reported bitrate (the `r` tag — a pretty string like
                 // "850kbps"). Authoritative; BASS's own bitrate is unreliable
