@@ -4397,14 +4397,26 @@ extension SlimProtoCoordinator {
     /// Title, artist and album lines for the lock screen, Control Center, CarPlay
     /// and tvOS Now Playing, from one `status` playlist_loop entry. A missing
     /// artist or album stays empty rather than a placeholder. For internet radio
-    /// with no album, LMS sends the station name as `remote_title` (tag N); it
-    /// fills the album line unless it repeats the title, the same rule LMS's own
-    /// now-playing text uses (Slim/Control/Queries.pm, `remote_title ne $title`).
+    /// with no album, LMS sends the station name as `remote_title` (tag N). Use
+    /// it only for remote sources with no duration and only if it differs from
+    /// the title, matching LMS's now-playing text (Slim/Control/Queries.pm).
+    /// A missing duration is treated as zero; an empty album is treated as absent.
     static func nowPlayingText(from track: [String: Any]) -> (title: String, artist: String, album: String) {
         let title = track["title"] as? String ?? track["track"] as? String ?? "LyrPlay"
         let artist = track["artist"] as? String ?? track["albumartist"] as? String ?? ""
-        let station = (track["remote_title"] as? String).flatMap { $0 == title ? nil : $0 }
-        let album = track["album"] as? String ?? station ?? ""
+        var album = track["album"] as? String ?? ""
+        let isRemote = (track["remote"] as? Int) == 1
+        let hasNoDuration = (track["duration"] as? Double ?? 0) == 0
+
+        if album.isEmpty,
+           isRemote,
+           hasNoDuration,
+           let station = track["remote_title"] as? String,
+           !station.isEmpty,
+           station != title {
+            album = station
+        }
+
         return (title, artist, album)
     }
 
