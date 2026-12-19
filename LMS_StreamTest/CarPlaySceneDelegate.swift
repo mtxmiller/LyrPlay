@@ -667,7 +667,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             for (index, trackData) in tracksToShow.enumerated() {
                 let title = trackData["title"] as? String ?? "Unknown Track"
                 let artist = trackData["artist"] as? String
-                let duration = trackData["duration"] as? Double
+                let duration = SlimProtoCoordinator.durationValue(trackData["duration"])
                 let playlistIndex = trackData["playlist index"] as? Int
                 let isCurrentTrack = (index == 0)
 

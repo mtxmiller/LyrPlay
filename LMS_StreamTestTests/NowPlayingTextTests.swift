@@ -67,3 +67,31 @@ final class NowPlayingTextTests: XCTestCase {
         XCTAssertEqual(text(["track": "T"]).title, "T")
     }
 }
+
+/// `duration` in a status playlist_loop entry: a number for library tracks, a
+/// string for some remote sources (bd wma2; Radio Paradise and SomaFM on lms-test).
+final class DurationValueTests: XCTestCase {
+    func testNumber() {
+        XCTAssertEqual(SlimProtoCoordinator.durationValue(228.893), 228.893)
+        XCTAssertEqual(SlimProtoCoordinator.durationValue(227), 227)
+    }
+
+    func testStringFromRemoteSource() {
+        XCTAssertEqual(SlimProtoCoordinator.durationValue("227"), 227)
+        XCTAssertEqual(SlimProtoCoordinator.durationValue("0"), 0)
+    }
+
+    func testFromParsedJSON() throws {
+        let json = #"{"a": 228.893, "b": "227", "c": 312}"#.data(using: .utf8)!
+        let d = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        XCTAssertEqual(SlimProtoCoordinator.durationValue(d["a"]), 228.893)
+        XCTAssertEqual(SlimProtoCoordinator.durationValue(d["b"]), 227)
+        XCTAssertEqual(SlimProtoCoordinator.durationValue(d["c"]), 312)
+    }
+
+    func testMissingOrJunk() {
+        XCTAssertNil(SlimProtoCoordinator.durationValue(nil))
+        XCTAssertNil(SlimProtoCoordinator.durationValue(""))
+        XCTAssertNil(SlimProtoCoordinator.durationValue("n/a"))
+    }
+}
