@@ -4394,6 +4394,20 @@ extension SlimProtoCoordinator {
         let playlistTracks: Int?
     }
 
+    /// Title, artist and album lines for the lock screen, Control Center, CarPlay
+    /// and tvOS Now Playing, from one `status` playlist_loop entry. A missing
+    /// artist or album stays empty rather than a placeholder. For internet radio
+    /// with no album, LMS sends the station name as `remote_title` (tag N); it
+    /// fills the album line unless it repeats the title, the same rule LMS's own
+    /// now-playing text uses (Slim/Control/Queries.pm, `remote_title ne $title`).
+    static func nowPlayingText(from track: [String: Any]) -> (title: String, artist: String, album: String) {
+        let title = track["title"] as? String ?? track["track"] as? String ?? "LyrPlay"
+        let artist = track["artist"] as? String ?? track["albumartist"] as? String ?? ""
+        let station = (track["remote_title"] as? String).flatMap { $0 == title ? nil : $0 }
+        let album = track["album"] as? String ?? station ?? ""
+        return (title, artist, album)
+    }
+
     // SIMPLIFIED: parseTrackMetadata method using Material skin approach
     private func parseTrackMetadata(data: Data, seq: Int) {
         do {
@@ -4403,9 +4417,7 @@ extension SlimProtoCoordinator {
                let firstTrack = loop.first {
 
                 // SIMPLIFIED: Use Material skin's straightforward metadata approach
-                let trackTitle = firstTrack["title"] as? String ?? firstTrack["track"] as? String ?? "LyrPlay"
-                let trackArtist = firstTrack["artist"] as? String ?? firstTrack["albumartist"] as? String ?? ""
-                let trackAlbum = firstTrack["album"] as? String ?? ""
+                let (trackTitle, trackArtist, trackAlbum) = Self.nowPlayingText(from: firstTrack)
 
                 // CRITICAL FIX: Only update duration if server explicitly provides it (Material skin approach)
                 let serverDuration = firstTrack["duration"] as? Double
