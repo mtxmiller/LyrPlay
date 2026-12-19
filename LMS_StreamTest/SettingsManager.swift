@@ -923,6 +923,16 @@ class SettingsManager: ObservableObject {
         automaticFailoverEnabled = true
         currentActiveServer = .primary  // Reset to primary server
 
+        // Forget both logins. saveSettings() deletes a Keychain item whose
+        // username is empty, unless the item couldn't be read at launch (phone
+        // locked); a reset is explicit, so delete it either way.
+        serverUsername = ""
+        serverPassword = ""
+        backupServerUsername = ""
+        backupServerPassword = ""
+        primaryCredentialsUnreadable = false
+        backupCredentialsUnreadable = false
+
         // Reset CBass buffer settings to conservative defaults
         flacBufferSeconds = 15
         networkBufferKB = 512
