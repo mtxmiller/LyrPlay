@@ -4404,8 +4404,8 @@ extension SlimProtoCoordinator {
 
                 // SIMPLIFIED: Use Material skin's straightforward metadata approach
                 let trackTitle = firstTrack["title"] as? String ?? firstTrack["track"] as? String ?? "LyrPlay"
-                let trackArtist = firstTrack["artist"] as? String ?? firstTrack["albumartist"] as? String ?? "Unknown Artist"
-                let trackAlbum = firstTrack["album"] as? String ?? firstTrack["remote_title"] as? String ?? "Lyrion Music Server"
+                let trackArtist = firstTrack["artist"] as? String ?? firstTrack["albumartist"] as? String ?? ""
+                let trackAlbum = firstTrack["album"] as? String ?? ""
 
                 // CRITICAL FIX: Only update duration if server explicitly provides it (Material skin approach)
                 let serverDuration = firstTrack["duration"] as? Double
