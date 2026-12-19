@@ -4394,6 +4394,15 @@ extension SlimProtoCoordinator {
         let playlistTracks: Int?
     }
 
+    /// A `duration` from a status playlist_loop entry. LMS sends a number for
+    /// library tracks but a string for some remote sources ("227" from Radio
+    /// Paradise, "0" from a plain radio stream), so accept both.
+    static func durationValue(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let string = value as? String { return Double(string) }
+        return nil
+    }
+
     /// Title, artist and album lines for the lock screen, Control Center, CarPlay
     /// and tvOS Now Playing, from one `status` playlist_loop entry. A missing
     /// artist or album stays empty rather than a placeholder. For internet radio
@@ -4430,7 +4439,7 @@ extension SlimProtoCoordinator {
                 let (trackTitle, trackArtist, trackAlbum) = Self.nowPlayingText(from: firstTrack)
 
                 // CRITICAL FIX: Only update duration if server explicitly provides it (Material skin approach)
-                let serverDuration = firstTrack["duration"] as? Double
+                let serverDuration = Self.durationValue(firstTrack["duration"])
 
                 // LMS-reported bitrate (the `r` tag — a pretty string like
                 // "850kbps"). Authoritative; BASS's own bitrate is unreliable
