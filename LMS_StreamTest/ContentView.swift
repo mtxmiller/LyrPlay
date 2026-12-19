@@ -1174,9 +1174,12 @@ struct ContentView: View {
                     hasHandledError = true
                     hasConnectionError = true
                     
-                    // Auto-show settings after 10 seconds
+                    // Auto-show settings after 10 seconds, but not while the app
+                    // is in the background: the user would come back to Settings
+                    // instead of the error. The Check Settings button stays.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) {
-                        if self.loadError != nil && !self.showingSettings && !self.showingOfflinePlayer {
+                        if self.loadError != nil && !self.showingSettings && !self.showingOfflinePlayer
+                            && !self.isAppInBackground {
                             self.showingSettings = true
                         }
                     }
