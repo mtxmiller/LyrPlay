@@ -33,6 +33,9 @@ class ServerDiscoveryManager: ObservableObject {
     /// Start LMS server discovery
     func startDiscovery() {
         guard !isDiscovering else { return }
+
+        // The list is about to be replaced: drop a check of a row from it.
+        cancelValidation()
         
         os_log(.info, log: logger, "🔍 Starting LMS server discovery")
         

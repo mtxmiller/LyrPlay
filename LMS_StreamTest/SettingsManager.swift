@@ -145,6 +145,9 @@ class SettingsManager: ObservableObject {
     /// write or delete it: the empty fields mean "unknown", not "none".
     private var primaryCredentialsUnreadable = false
     private var backupCredentialsUnreadable = false
+    /// Slots whose item couldn't be read while the slot had no saved host:
+    /// an orphan, deleted at the next read whatever host is saved by then.
+    private var unreadOrphans: Set<KeychainManager.ServerKey> = []
     /// Where the server logins are stored. Tests put in a Keychain with its
     /// own service name.
     var keychain = KeychainManager.shared
@@ -238,9 +241,10 @@ class SettingsManager: ObservableObject {
     // MARK: - UserDefaults Keys
     private enum Keys {
         static let serverHost = "ServerHost"
-        /// Which server ("host:webPort") the stored login belongs to. Not secret.
-        static let serverLoginEndpoint = "ServerLoginEndpoint"
-        static let backupServerLoginEndpoint = "BackupServerLoginEndpoint"
+        /// A Keychain login that must go but couldn't be deleted yet: it is
+        /// not loaded and the delete is tried again at the next read.
+        static let serverLoginDiscardPending = "ServerLoginDiscardPending"
+        static let backupServerLoginDiscardPending = "BackupServerLoginDiscardPending"
         static let serverWebPort = "ServerWebPort"
         static let serverWebUseHTTPS = "ServerWebUseHTTPS"
         static let serverAllowSelfSignedCert = "ServerAllowSelfSignedCert"
@@ -502,10 +506,11 @@ class SettingsManager: ObservableObject {
         backupServerPassword = ""
         primaryCredentialsUnreadable = false
         backupCredentialsUnreadable = false
+        unreadOrphans = []
 
         // Load credentials from Keychain
         switch storedLogin(for: .primary) {
-        case let .found(username, password):
+        case let .found(username, password, _):
             serverUsername = username
             serverPassword = password
             os_log(.info, log: logger, "✅ Loaded primary server credentials from Keychain (username: %{public}s)", username)
@@ -524,15 +529,17 @@ class SettingsManager: ObservableObject {
            let seededUser = UserDefaults.standard.string(forKey: "ServerUsername"), !seededUser.isEmpty {
             serverUsername = seededUser
             serverPassword = UserDefaults.standard.string(forKey: "ServerPassword") ?? ""
-            let seeded = keychain.save(username: serverUsername, password: serverPassword, for: .primary)
-            recordLoginEndpoint(for: .primary, after: .save, succeeded: seeded)
+            if keychain.save(username: serverUsername, password: serverPassword, for: .primary,
+                             endpoint: currentLoginEndpoint(for: .primary)) {
+                setDiscardPending(false, for: .primary)
+            }
             UserDefaults.standard.removeObject(forKey: "ServerUsername")
             UserDefaults.standard.removeObject(forKey: "ServerPassword")
             os_log(.info, log: logger, "🛠️ Primary server credentials seeded from defaults (user: %{public}s)", seededUser)
         }
 
         switch storedLogin(for: .backup) {
-        case let .found(username, password):
+        case let .found(username, password, _):
             backupServerUsername = username
             backupServerPassword = password
             os_log(.info, log: logger, "✅ Loaded backup server credentials from Keychain (username: %{public}s)", username)
@@ -622,8 +629,13 @@ class SettingsManager: ObservableObject {
         saveSettings()
     }
 
-    /// iOS Settings › Advanced edits the primary server's ports (shown from
-    /// `serverWebPort` / `serverSlimProtoPort`, not the active server's).
+    /// The ports iOS Settings › Advanced shows and edits: the primary
+    /// server's, also while the backup is the active one (bd 92bz.13).
+    var advancedPorts: (webPort: Int, slimProtoPort: Int) {
+        (serverWebPort, serverSlimProtoPort)
+    }
+
+    /// Saves what iOS Settings › Advanced edits (see `advancedPorts`).
     func saveAdvancedSettings(webPort: Int, slimProtoPort: Int, connectionTimeout: TimeInterval) {
         // Another web port on the same host is another server (bd 92bz.13).
         applyLoginCarry(for: .primary, newHost: serverHost, newWebPort: webPort)
@@ -637,31 +649,19 @@ class SettingsManager: ObservableObject {
 
     enum StoredLoginUse: Equatable { case use, adopt, discard }
 
-    /// What to do with a Keychain login found at launch. The endpoint it was
-    /// saved for is recorded next to it; an item recorded for another server
-    /// (its delete failed, or the host came from a launch argument) is not
-    /// loaded. No record = saved by a version before the record existed: it
-    /// is adopted for the current server, so an upgrade loses no login.
-    static func storedLoginUse(recordedEndpoint: String?, host: String, webPort: Int) -> StoredLoginUse {
-        guard let recordedEndpoint else { return .adopt }
-        return recordedEndpoint == loginEndpoint(host: host, webPort: webPort) ? .use : .discard
-    }
-
-    /// The endpoint record after a Keychain write. It only follows a write
-    /// that succeeded: after a failed delete the old record stays, and the
-    /// leftover item is ignored at the next launch.
-    static func loginEndpointRecord(after write: CredentialWrite, succeeded: Bool,
-                                    recorded: String?, endpoint: String) -> String? {
-        guard succeeded else { return recorded }
-        switch write {
-        case .save: return endpoint
-        case .delete: return nil
-        case .keep: return recorded
-        }
-    }
-
-    private func loginEndpointKey(for server: ServerType) -> String {
-        server == .primary ? Keys.serverLoginEndpoint : Keys.backupServerLoginEndpoint
+    /// What to do with a Keychain login that was read. The server it was
+    /// saved for is stored on the item itself (`itemEndpoint`).
+    /// - A slot without a saved host has no login: an item for it is an
+    ///   orphan (the Keychain outlives a reinstall) and is never used.
+    /// - An item whose delete failed earlier (`discardPending`) is not used.
+    /// - An item saved for another server is not used.
+    /// - An item with no endpoint was written by a version that did not
+    ///   record it: it is adopted for the current server, so an upgrade (or
+    ///   a downgrade and back) loses no login.
+    static func storedLoginUse(itemEndpoint: String?, host: String, webPort: Int, discardPending: Bool) -> StoredLoginUse {
+        if discardPending || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .discard }
+        guard let itemEndpoint else { return .adopt }
+        return itemEndpoint == loginEndpoint(host: host, webPort: webPort) ? .use : .discard
     }
 
     private func currentLoginEndpoint(for server: ServerType) -> String {
@@ -670,41 +670,58 @@ class SettingsManager: ObservableObject {
             : Self.loginEndpoint(host: backupServerHost, webPort: backupServerWebPort)
     }
 
-    private func recordLoginEndpoint(for server: ServerType, after write: CredentialWrite, succeeded: Bool) {
-        let key = loginEndpointKey(for: server)
-        let record = Self.loginEndpointRecord(after: write, succeeded: succeeded,
-                                              recorded: UserDefaults.standard.string(forKey: key),
-                                              endpoint: currentLoginEndpoint(for: server))
-        if let record {
-            UserDefaults.standard.set(record, forKey: key)
+    private func setDiscardPending(_ pending: Bool, for server: ServerType) {
+        let key = server == .primary ? Keys.serverLoginDiscardPending : Keys.backupServerLoginDiscardPending
+        if pending {
+            UserDefaults.standard.set(true, forKey: key)
         } else {
             UserDefaults.standard.removeObject(forKey: key)
+            unreadOrphans.remove(server == .primary ? .primary : .backup)
         }
     }
 
-    /// Reads one slot's login from the Keychain, unless it was saved for a
-    /// different server than the slot's current host + web port.
+    /// Reads one slot's login from the Keychain. Returns `.notFound` for an
+    /// item that is not this slot's current server's login (see
+    /// `storedLoginUse`) and tries to delete it. Used at launch and at the
+    /// read after unlock, so neither can bring such an item into memory.
     private func storedLogin(for server: ServerType) -> KeychainManager.LoadResult {
         let slot: KeychainManager.ServerKey = server == .primary ? .primary : .backup
-        let key = loginEndpointKey(for: server)
-        let result = keychain.loadResult(for: slot)
-        if case .notFound = result {
-            UserDefaults.standard.removeObject(forKey: key)
-            return result
-        }
         let host = server == .primary ? serverHost : backupServerHost
         let webPort = server == .primary ? serverWebPort : backupServerWebPort
-        switch Self.storedLoginUse(recordedEndpoint: UserDefaults.standard.string(forKey: key), host: host, webPort: webPort) {
+        let pending = unreadOrphans.contains(slot) || UserDefaults.standard.bool(
+            forKey: server == .primary ? Keys.serverLoginDiscardPending : Keys.backupServerLoginDiscardPending)
+
+        let result = keychain.loadResult(for: slot)
+        let use: StoredLoginUse
+        switch result {
+        case .notFound:
+            setDiscardPending(false, for: server)
+            return result
+        case let .found(_, _, endpoint):
+            use = Self.storedLoginUse(itemEndpoint: endpoint, host: host, webPort: webPort, discardPending: pending)
+        case .unavailable:
+            // Can't see which server it belongs to yet. With a saved host it
+            // is "not known yet" (GH #146) and checked when it can be read.
+            // Without one it is an orphan whatever it holds: left alone
+            // while unreadable, deleted at the next read.
+            use = Self.storedLoginUse(itemEndpoint: currentLoginEndpoint(for: server), host: host, webPort: webPort,
+                                      discardPending: pending)
+        }
+
+        switch use {
         case .use:
             return result
         case .adopt:
-            UserDefaults.standard.set(currentLoginEndpoint(for: server), forKey: key)
+            keychain.setEndpoint(currentLoginEndpoint(for: server), for: slot)
             return result
         case .discard:
-            os_log(.default, log: logger, "🔐 Stored %{public}s login belongs to another server - not loaded", slot.rawValue)
-            if keychain.delete(for: slot) {
-                UserDefaults.standard.removeObject(forKey: key)
+            os_log(.default, log: logger, "🔐 Stored %{public}s login is not for this server - not loaded", slot.rawValue)
+            if case .unavailable = result {
+                unreadOrphans.insert(slot)
+                return result
             }
+            // Remembered until the delete works, so a later host can't adopt it.
+            setDiscardPending(!keychain.delete(for: slot), for: server)
             return .notFound
         }
     }
@@ -714,7 +731,7 @@ class SettingsManager: ObservableObject {
     func reloadUnreadableCredentials() {
         if primaryCredentialsUnreadable && serverUsername.isEmpty {
             switch storedLogin(for: .primary) {
-            case let .found(username, password):
+            case let .found(username, password, _):
                 serverUsername = username
                 serverPassword = password
                 primaryCredentialsUnreadable = false
@@ -728,7 +745,7 @@ class SettingsManager: ObservableObject {
         }
         if backupCredentialsUnreadable && backupServerUsername.isEmpty {
             switch storedLogin(for: .backup) {
-            case let .found(username, password):
+            case let .found(username, password, _):
                 backupServerUsername = username
                 backupServerPassword = password
                 backupCredentialsUnreadable = false
@@ -794,16 +811,19 @@ class SettingsManager: ObservableObject {
         // mean "not known yet": leave the stored item alone (GH #146).
         switch Self.credentialWrite(username: serverUsername, unreadable: primaryCredentialsUnreadable) {
         case .save:
-            let saved = keychain.save(username: serverUsername, password: serverPassword, for: .primary)
-            if saved { primaryCredentialsUnreadable = false }
-            recordLoginEndpoint(for: .primary, after: .save, succeeded: saved)
+            // The login and the server it belongs to go in one Keychain write.
+            if keychain.save(username: serverUsername, password: serverPassword, for: .primary,
+                             endpoint: currentLoginEndpoint(for: .primary)) {
+                primaryCredentialsUnreadable = false
+                setDiscardPending(false, for: .primary)
+            }
         case .delete:
             let deleted = keychain.delete(for: .primary)
-            recordLoginEndpoint(for: .primary, after: .delete, succeeded: deleted)
+            setDiscardPending(!deleted, for: .primary)
             if deleted {
                 os_log(.debug, log: logger, "Deleted primary server credentials (empty username)")
             } else {
-                os_log(.error, log: logger, "❌ Primary server credentials couldn't be deleted - ignored at the next launch if the server changed")
+                os_log(.error, log: logger, "❌ Primary server credentials couldn't be deleted - not loaded again, delete retried at the next launch")
             }
         case .keep:
             os_log(.default, log: logger, "🔒 Primary server credentials not read yet - left as stored")
@@ -811,16 +831,18 @@ class SettingsManager: ObservableObject {
 
         switch Self.credentialWrite(username: backupServerUsername, unreadable: backupCredentialsUnreadable) {
         case .save:
-            let saved = keychain.save(username: backupServerUsername, password: backupServerPassword, for: .backup)
-            if saved { backupCredentialsUnreadable = false }
-            recordLoginEndpoint(for: .backup, after: .save, succeeded: saved)
+            if keychain.save(username: backupServerUsername, password: backupServerPassword, for: .backup,
+                             endpoint: currentLoginEndpoint(for: .backup)) {
+                backupCredentialsUnreadable = false
+                setDiscardPending(false, for: .backup)
+            }
         case .delete:
             let deleted = keychain.delete(for: .backup)
-            recordLoginEndpoint(for: .backup, after: .delete, succeeded: deleted)
+            setDiscardPending(!deleted, for: .backup)
             if deleted {
                 os_log(.debug, log: logger, "Deleted backup server credentials (empty username)")
             } else {
-                os_log(.error, log: logger, "❌ Backup server credentials couldn't be deleted - ignored at the next launch if the server changed")
+                os_log(.error, log: logger, "❌ Backup server credentials couldn't be deleted - not loaded again, delete retried at the next launch")
             }
         case .keep:
             os_log(.default, log: logger, "🔒 Backup server credentials not read yet - left as stored")

@@ -334,9 +334,10 @@ private struct ServerStep: View {
         host = settings.serverHost
         webPort = String(settings.serverWebPort)
         slimProtoPort = String(settings.serverSlimProtoPort)
-        // A login without a saved server belongs to nothing shown here.
-        username = settings.serverHost.isEmpty ? "" : settings.serverUsername
-        password = settings.serverHost.isEmpty ? "" : settings.serverPassword
+        let login = ServerLoginFields.prefill(savedHost: settings.serverHost, username: settings.serverUsername,
+                                              password: settings.serverPassword)
+        username = login.username
+        password = login.password
         loginStash = nil
         useHTTPS = settings.serverWebUseHTTPS
         allowSelfSignedCert = settings.serverAllowSelfSignedCert

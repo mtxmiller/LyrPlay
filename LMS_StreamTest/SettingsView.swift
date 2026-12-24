@@ -761,6 +761,14 @@ struct ServerLoginFields: Equatable {
 
     var isEmpty: Bool { username.isEmpty && password.isEmpty }
 
+    /// What an editor shows when it opens: the slot's saved login, or
+    /// nothing when the slot has no saved server (a login without a server
+    /// belongs to nothing the form shows).
+    static func prefill(savedHost: String, username: String, password: String) -> ServerLoginFields {
+        savedHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? ServerLoginFields() : ServerLoginFields(username: username, password: password)
+    }
+
     /// Call when the form's host or web port changes. `stash` is nil while
     /// the form shows the saved server, and holds the fields set aside while
     /// it shows a different one. Going back to the saved server brings them
@@ -890,8 +898,10 @@ struct ServerConfigView: View {
         }
         .onAppear {
             serverHost = settings.serverHost
-            serverUsername = settings.serverUsername
-            serverPassword = settings.serverPassword
+            let login = ServerLoginFields.prefill(savedHost: settings.serverHost, username: settings.serverUsername,
+                                                  password: settings.serverPassword)
+            serverUsername = login.username
+            serverPassword = login.password
             loginStash = nil
             webUseHTTPS = settings.serverWebUseHTTPS
             allowSelfSignedCert = settings.serverAllowSelfSignedCert
@@ -1130,10 +1140,9 @@ struct AdvancedConfigView: View {
     }
     
     private func loadCurrentSettings() {
-        // This screen saves to the primary server, so it shows the primary's
-        // ports, also while the backup is the active one (bd 92bz.13).
-        webPort = String(settings.serverWebPort)
-        slimProtoPort = String(settings.serverSlimProtoPort)
+        let ports = settings.advancedPorts
+        webPort = String(ports.webPort)
+        slimProtoPort = String(ports.slimProtoPort)
         connectionTimeout = settings.connectionTimeout
     }
     
@@ -1693,8 +1702,10 @@ struct BackupServerConfigView: View {
         backupHost = settings.backupServerHost
         backupWebPort = String(settings.backupServerWebPort)
         backupSlimPort = String(settings.backupServerSlimProtoPort)
-        backupUsername = settings.backupServerUsername
-        backupPassword = settings.backupServerPassword
+        let login = ServerLoginFields.prefill(savedHost: settings.backupServerHost, username: settings.backupServerUsername,
+                                              password: settings.backupServerPassword)
+        backupUsername = login.username
+        backupPassword = login.password
         loginStash = nil
         backupWebUseHTTPS = settings.backupServerWebUseHTTPS
         backupAllowSelfSignedCert = settings.backupServerAllowSelfSignedCert

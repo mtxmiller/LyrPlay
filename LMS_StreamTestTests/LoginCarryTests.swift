@@ -36,49 +36,50 @@ struct LoginCarryTests {
     }
 
     /// GH #146: empty fields after a locked launch, same server: the edit
-    /// keeps the login, the save leaves the Keychain item alone, and the
-    /// record of which server it belongs to stays.
+    /// keeps the login and the save leaves the Keychain item alone.
     @Test func unreadableKeychainOnTheSameServerIsLeftAlone() {
         #expect(carry(to: "nas.local", 9000) == .keep)
         #expect(SettingsManager.credentialWrite(username: "", unreadable: true) == .keep)
-        #expect(SettingsManager.loginEndpointRecord(after: .keep, succeeded: true,
-                                                    recorded: "nas.local:9000", endpoint: "nas.local:9000") == "nas.local:9000")
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "nas.local", webPort: 9000) == .use)
     }
 }
 
-/// bd 92bz.13: the Keychain login is bound to the server it was saved for.
+/// bd 92bz.13: the Keychain login is bound to the server it was saved for
+/// (the endpoint is stored on the Keychain item).
 struct StoredLoginBindingTests {
 
-    @Test func loginRecordedForThisServerIsUsed() {
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "NAS.local ", webPort: 9000) == .use)
+    private func use(_ endpoint: String?, host: String = "nas.local", port: Int = 9000,
+                     pending: Bool = false) -> SettingsManager.StoredLoginUse {
+        SettingsManager.storedLoginUse(itemEndpoint: endpoint, host: host, webPort: port, discardPending: pending)
     }
 
-    @Test func loginRecordedForAnotherServerIsDiscarded() {
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "192.168.1.8", webPort: 9000) == .discard)
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "nas.local", webPort: 9010) == .discard)
+    @Test func loginSavedForThisServerIsUsed() {
+        #expect(use("nas.local:9000", host: "NAS.local ") == .use)
     }
 
-    /// Upgrade: a login saved before the record existed is kept.
-    @Test func loginWithoutARecordIsAdopted() {
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: nil, host: "nas.local", webPort: 9000) == .adopt)
+    @Test func loginSavedForAnotherServerIsDiscarded() {
+        #expect(use("nas.local:9000", host: "192.168.1.8") == .discard)
+        #expect(use("nas.local:9000", port: 9010) == .discard)
     }
 
-    @Test func recordFollowsASuccessfulSaveOrDelete() {
-        #expect(SettingsManager.loginEndpointRecord(after: .save, succeeded: true, recorded: "a:9000", endpoint: "b:9000") == "b:9000")
-        #expect(SettingsManager.loginEndpointRecord(after: .delete, succeeded: true, recorded: "a:9000", endpoint: "b:9000") == nil)
+    /// Upgrade, or an item rewritten by an older build: no endpoint on it.
+    @Test func loginWithoutAnEndpointIsAdopted() {
+        #expect(use(nil) == .adopt)
     }
 
-    /// A failed delete leaves the old server's item in the Keychain: the
-    /// record still names the old server, so the next launch discards it.
-    @Test func failedDeleteKeepsTheOldRecordAndTheItemIsDiscardedAtLaunch() {
-        let record = SettingsManager.loginEndpointRecord(after: .delete, succeeded: false, recorded: "a:9000", endpoint: "b:9000")
-        #expect(record == "a:9000")
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: record, host: "b", webPort: 9000) == .discard)
+    /// A slot without a saved host has no login: whatever the Keychain
+    /// holds for it is an orphan (reinstall), with or without an endpoint.
+    @Test func slotWithoutAHostNeverGetsALogin() {
+        #expect(use(nil, host: "") == .discard)
+        #expect(use(nil, host: "  ") == .discard)
+        #expect(use(":9000", host: "") == .discard)
+        #expect(use("nas.local:9000", host: "") == .discard)
     }
 
-    @Test func failedSaveKeepsTheOldRecord() {
-        #expect(SettingsManager.loginEndpointRecord(after: .save, succeeded: false, recorded: "a:9000", endpoint: "b:9000") == "a:9000")
+    /// An item whose delete failed is not used, also when it has no
+    /// endpoint or is for the server saved now.
+    @Test func loginWithAPendingDeleteIsDiscarded() {
+        #expect(use(nil, pending: true) == .discard)
+        #expect(use("nas.local:9000", pending: true) == .discard)
     }
 }
 
@@ -196,6 +197,12 @@ struct ServerLoginFieldsTests {
         let next = change(typed, nil, to: "nas.local", savedHost: "")
         #expect(next.fields == typed)
         #expect(next.stash == nil)
+    }
+
+    @Test func editorIsPrefilledOnlyForASavedServer() {
+        #expect(ServerLoginFields.prefill(savedHost: "nas.local", username: "eric", password: "old-secret") == saved)
+        #expect(ServerLoginFields.prefill(savedHost: "", username: "eric", password: "old-secret").isEmpty)
+        #expect(ServerLoginFields.prefill(savedHost: "  ", username: "eric", password: "old-secret").isEmpty)
     }
 }
 
@@ -369,10 +376,9 @@ final class LoginCarryKeychainTests: XCTestCase {
         settings.currentActiveServer = .backup
         XCTAssertNotEqual(settings.activeServerWebPort, settings.serverWebPort, "precondition: different ports")
 
-        // What AdvancedConfigView loads and saves back unchanged.
-        let shownWebPort = settings.serverWebPort
-        let shownSlimPort = settings.serverSlimProtoPort
-        settings.saveAdvancedSettings(webPort: shownWebPort, slimProtoPort: shownSlimPort, connectionTimeout: 20)
+        // AdvancedConfigView loads `advancedPorts` and saves them back unchanged.
+        let shown = settings.advancedPorts
+        settings.saveAdvancedSettings(webPort: shown.webPort, slimProtoPort: shown.slimProtoPort, connectionTimeout: 20)
 
         XCTAssertEqual(settings.connectionTimeout, 20)
         XCTAssertEqual(settings.serverHost, serverA)
@@ -392,6 +398,16 @@ final class LoginCarryKeychainTests: XCTestCase {
 
     // MARK: Login bound to its server
 
+    private func endpoint(of slot: KeychainManager.ServerKey) -> String? {
+        if case let .found(_, _, endpoint) = keychain.loadResult(for: slot) { return endpoint }
+        return nil
+    }
+
+    func testTheServerIsStoredOnTheKeychainItem() {
+        XCTAssertEqual(endpoint(of: .primary), "\(serverA):9000")
+        XCTAssertEqual(endpoint(of: .backup), "192.0.2.20:9002")
+    }
+
     /// The Keychain delete fails when the server changes: after a relaunch
     /// the leftover item must not become the new server's login.
     func testFailedDeleteThenRelaunchDoesNotGiveTheOldLoginToTheNewServer() {
@@ -409,6 +425,23 @@ final class LoginCarryKeychainTests: XCTestCase {
         XCTAssertNil(keychain.load(for: .primary))
     }
 
+    /// Same, for an item from an older version (no server stored on it):
+    /// it must not be adopted for the new server after the failed delete.
+    func testFailedDeleteOfALegacyItemThenRelaunchDoesNotAdoptIt() {
+        keychain.delete(for: .primary)
+        keychain.save(username: "carry-test-user", password: "carry-test-pass", for: .primary)   // no endpoint
+        keychain.failDeletes = true
+        settings.selectDiscoveredServer(host: serverB, webPort: 9000)
+
+        settings.loadStoredLogins()
+        XCTAssertEqual(settings.serverUsername, "")
+
+        keychain.failDeletes = false
+        settings.loadStoredLogins()
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertNil(keychain.load(for: .primary))
+    }
+
     /// A host that changed without going through the editors (launch
     /// argument, `defaults write`) does not get the stored login either.
     func testHostChangedOutsideTheEditorsDoesNotGetTheStoredLogin() {
@@ -420,20 +453,36 @@ final class LoginCarryKeychainTests: XCTestCase {
         XCTAssertNil(keychain.load(for: .primary))
     }
 
-    /// Upgrade from a version without the endpoint record: the login stays.
+    /// Upgrade from a version that stored no server on the item: the login
+    /// stays and the item gets the current server.
     func testUpgradeWithAnExistingLoginKeepsIt() {
-        UserDefaults.standard.removeObject(forKey: "ServerLoginEndpoint")
-        UserDefaults.standard.removeObject(forKey: "BackupServerLoginEndpoint")
+        for slot in [KeychainManager.ServerKey.primary, .backup] { keychain.delete(for: slot) }
+        keychain.save(username: "carry-test-user", password: "carry-test-pass", for: .primary)
+        keychain.save(username: "carry-test-backup-user", password: "carry-test-backup-pass", for: .backup)
+        XCTAssertNil(endpoint(of: .primary), "precondition: legacy item")
 
         settings.loadStoredLogins()
 
         XCTAssertEqual(settings.serverUsername, "carry-test-user")
         XCTAssertEqual(settings.serverPassword, "carry-test-pass")
         XCTAssertEqual(settings.backupServerUsername, "carry-test-backup-user")
-        XCTAssertEqual(UserDefaults.standard.string(forKey: "ServerLoginEndpoint"), "\(serverA):9000")
+        XCTAssertEqual(endpoint(of: .primary), "\(serverA):9000")
 
         settings.loadStoredLogins()   // and at every later launch
         XCTAssertEqual(settings.serverUsername, "carry-test-user")
+    }
+
+    /// TestFlight downgrade: an older build deletes and re-adds the item
+    /// (no server on it). Back on this build it is adopted, not deleted.
+    func testItemRewrittenByAnOlderBuildIsAdopted() {
+        keychain.delete(for: .primary)
+        keychain.save(username: "older-build-user", password: "older-build-pass", for: .primary)
+
+        settings.loadStoredLogins()
+
+        XCTAssertEqual(settings.serverUsername, "older-build-user")
+        XCTAssertEqual(keychain.load(for: .primary)?.password, "older-build-pass")
+        XCTAssertEqual(endpoint(of: .primary), "\(serverA):9000")
     }
 
     /// GH #146: a locked launch can't read the login. A save on the same
@@ -470,4 +519,169 @@ final class LoginCarryKeychainTests: XCTestCase {
         XCTAssertEqual(settings.serverUsername, "")
         XCTAssertNil(keychain.load(for: .primary))
     }
+
+    // MARK: Orphaned login (slot without a saved host)
+
+    /// The Keychain outlived a reinstall: it holds a login for the old
+    /// server, the slot has no host. Runs the whole path for one slot:
+    /// not loaded → editor not prefilled → Test Connection to a newly typed
+    /// address sends no Authorization header → Save stores only what the
+    /// user typed (nothing).
+    @MainActor   // settings are published to the running app's views
+    private func runOrphanScenario(_ server: SettingsManager.ServerType, withEndpoint: Bool) async {
+        let slot: KeychainManager.ServerKey = server == .primary ? .primary : .backup
+        keychain.delete(for: slot)
+        keychain.save(username: "orphan-user", password: "orphan-pass", for: slot,
+                      endpoint: withEndpoint ? "192.0.2.99:9000" : nil)
+        if server == .primary { settings.serverHost = "" } else { settings.backupServerHost = "" }
+
+        settings.loadStoredLogins()   // launch after the reinstall
+
+        let savedUsername = server == .primary ? settings.serverUsername : settings.backupServerUsername
+        let savedPassword = server == .primary ? settings.serverPassword : settings.backupServerPassword
+        XCTAssertEqual(savedUsername, "", "an orphan is not loaded")
+        XCTAssertEqual(savedPassword, "")
+        XCTAssertNil(keychain.load(for: slot), "and is deleted")
+
+        // The editor opens and the user types server B.
+        let savedHost = server == .primary ? settings.serverHost : settings.backupServerHost
+        var fields = ServerLoginFields.prefill(savedHost: savedHost, username: savedUsername, password: savedPassword)
+        XCTAssertTrue(fields.isEmpty, "the editor is not prefilled")
+        fields = ServerLoginFields.endpointChanged(fields: fields, stash: nil, savedHost: savedHost, savedWebPort: 9000,
+                                                   host: HeaderCapture.host, webPort: 9000).fields
+
+        // Test Connection, as the editors call it.
+        HeaderCapture.reset()
+        _ = await settings.testConnection(
+            host: HeaderCapture.host, webPort: 9000, slimProtoPort: 3483, webUseHTTPS: false, allowSelfSignedCert: false,
+            authHeader: SettingsManager.generateAuthHeader(username: fields.username, password: fields.password))
+        XCTAssertEqual(HeaderCapture.requests, 1, "precondition: the test request was captured")
+        XCTAssertNil(HeaderCapture.authorization, "no login goes to the newly typed address")
+
+        // Save, as the editors do.
+        settings.applyLoginCarry(for: server, newHost: HeaderCapture.host, newWebPort: 9000)
+        if server == .primary {
+            settings.serverHost = HeaderCapture.host
+            settings.serverWebPort = 9000
+            settings.serverUsername = fields.username
+            settings.serverPassword = fields.password
+        } else {
+            settings.backupServerHost = HeaderCapture.host
+            settings.backupServerWebPort = 9000
+            settings.backupServerUsername = fields.username
+            settings.backupServerPassword = fields.password
+        }
+        settings.saveSettings()
+        XCTAssertNil(keychain.load(for: slot), "Save stores only what the user typed")
+
+        settings.loadStoredLogins()   // and nothing comes back at the next launch
+        XCTAssertEqual(server == .primary ? settings.serverUsername : settings.backupServerUsername, "")
+    }
+
+    @MainActor   // settings are published to the running app's views
+    func testOrphanedBackupLoginNeverReachesANewServer() async {
+        URLProtocol.registerClass(HeaderCapture.self)
+        defer { URLProtocol.unregisterClass(HeaderCapture.self) }
+        await runOrphanScenario(.backup, withEndpoint: false)
+        await runOrphanScenario(.backup, withEndpoint: true)
+        XCTAssertEqual(keychain.load(for: .primary)?.username, "carry-test-user", "the other slot is untouched")
+    }
+
+    @MainActor   // settings are published to the running app's views
+    func testOrphanedPrimaryLoginNeverReachesANewServer() async {
+        URLProtocol.registerClass(HeaderCapture.self)
+        defer { URLProtocol.unregisterClass(HeaderCapture.self) }
+        await runOrphanScenario(.primary, withEndpoint: false)
+        await runOrphanScenario(.primary, withEndpoint: true)
+        XCTAssertEqual(keychain.load(for: .backup)?.username, "carry-test-backup-user", "the other slot is untouched")
+    }
+
+    /// Control for the two tests above: a typed login does reach the capture.
+    @MainActor   // settings are published to the running app's views
+    func testConnectionTestSendsATypedLogin() async {
+        URLProtocol.registerClass(HeaderCapture.self)
+        defer { URLProtocol.unregisterClass(HeaderCapture.self) }
+        HeaderCapture.reset()
+        _ = await settings.testConnection(
+            host: HeaderCapture.host, webPort: 9000, slimProtoPort: 3483, webUseHTTPS: false, allowSelfSignedCert: false,
+            authHeader: SettingsManager.generateAuthHeader(username: "typed", password: "pw"))
+        XCTAssertEqual(HeaderCapture.authorization, "Basic " + Data("typed:pw".utf8).base64EncodedString())
+    }
+
+    /// The orphan can't be deleted (Keychain error): still not loaded, and
+    /// not adopted once a host is saved for the slot.
+    func testOrphanThatCannotBeDeletedIsNotAdoptedForTheNextHost() {
+        keychain.delete(for: .backup)
+        keychain.save(username: "orphan-user", password: "orphan-pass", for: .backup)   // legacy, no endpoint
+        settings.backupServerHost = ""
+        keychain.failDeletes = true
+
+        settings.loadStoredLogins()
+        XCTAssertEqual(settings.backupServerUsername, "")
+
+        // Host B saved without a login; the delete keeps failing.
+        settings.applyLoginCarry(for: .backup, newHost: serverB, newWebPort: 9002)
+        settings.backupServerHost = serverB
+        settings.saveSettings()
+        settings.loadStoredLogins()   // relaunch
+        XCTAssertEqual(settings.backupServerUsername, "")
+
+        keychain.failDeletes = false
+        settings.loadStoredLogins()
+        XCTAssertEqual(settings.backupServerUsername, "")
+        XCTAssertNil(keychain.load(for: .backup))
+    }
+
+    /// The orphan can't be read at launch (locked): it is left alone
+    /// (GH #146), and after unlock it is deleted, not adopted for a host
+    /// that was written meanwhile.
+    func testUnreadableOrphanIsNotAdoptedAfterUnlock() {
+        keychain.delete(for: .backup)
+        keychain.save(username: "orphan-user", password: "orphan-pass", for: .backup)   // legacy, no endpoint
+        settings.backupServerHost = ""
+        keychain.unreadable = true
+
+        settings.loadStoredLogins()
+        settings.saveSettings()
+        keychain.unreadable = false
+        XCTAssertNotNil(keychain.load(for: .backup), "left alone while unreadable")
+
+        keychain.unreadable = true
+        settings.backupServerHost = serverB   // written without the editors (as tvOS commit does)
+        settings.saveSettings()
+        keychain.unreadable = false
+        settings.reloadUnreadableCredentials()   // unlock
+
+        XCTAssertEqual(settings.backupServerUsername, "")
+        XCTAssertNil(keychain.load(for: .backup))
+    }
+}
+
+/// Answers requests to one documentation address with HTTP 500 (so
+/// `testConnection` stops after the web check) and keeps their
+/// Authorization header.
+private final class HeaderCapture: URLProtocol {
+    static let host = "192.0.2.50"
+    private static let lock = NSLock()
+    private static var _requests = 0
+    private static var _authorization: String?
+
+    static var requests: Int { lock.lock(); defer { lock.unlock() }; return _requests }
+    static var authorization: String? { lock.lock(); defer { lock.unlock() }; return _authorization }
+    static func reset() { lock.lock(); _requests = 0; _authorization = nil; lock.unlock() }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == host }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self._requests += 1
+        Self._authorization = request.value(forHTTPHeaderField: "Authorization")
+        Self.lock.unlock()
+        let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

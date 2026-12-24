@@ -34,9 +34,12 @@ class KeychainManager {
     ///   - username: Username for LMS server
     ///   - password: Password for LMS server
     ///   - serverKey: Which server (primary or backup)
+    ///   - endpoint: The server ("host:webPort") the login belongs to, stored
+    ///     on the same item (comment attribute) so both change in one write.
+    ///     nil leaves the attribute as it is.
     /// - Returns: True if saved successfully
     @discardableResult
-    func save(username: String, password: String, for serverKey: ServerKey) -> Bool {
+    func save(username: String, password: String, for serverKey: ServerKey, endpoint: String? = nil) -> Bool {
         // Don't save empty credentials
         guard !username.isEmpty else {
             os_log(.debug, log: logger, "Skipping save - empty username for %{public}s", serverKey.rawValue)
@@ -63,10 +66,13 @@ class KeychainManager {
             kSecAttrAccount as String: serverKey.rawValue,
             kSecAttrService as String: service
         ]
-        let attributes: [String: Any] = [
+        var attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: Self.accessibility
         ]
+        if let endpoint {
+            attributes[kSecAttrComment as String] = endpoint
+        }
 
         // Update in place; add only when there is none. (Delete-then-add lost
         // the item whenever the add failed, e.g. on a locked phone.)
@@ -93,7 +99,9 @@ class KeychainManager {
     static let accessibility = kSecAttrAccessibleAfterFirstUnlock
 
     enum LoadResult {
-        case found(username: String, password: String)
+        /// `endpoint`: the server the login was saved for; nil on an item
+        /// written by a version that did not record it.
+        case found(username: String, password: String, endpoint: String?)
         case notFound
         /// The item may exist but can't be read now (device locked, or another
         /// Keychain error): the caller must not treat this as "no credentials".
@@ -104,7 +112,7 @@ class KeychainManager {
     /// - Parameter serverKey: Which server (primary or backup)
     /// - Returns: Tuple of (username, password) or nil if not found or unreadable
     func load(for serverKey: ServerKey) -> (username: String, password: String)? {
-        if case let .found(username, password) = loadResult(for: serverKey) {
+        if case let .found(username, password, _) = loadResult(for: serverKey) {
             return (username: username, password: password)
         }
         return nil
@@ -163,7 +171,23 @@ class KeychainManager {
 
         os_log(.info, log: logger, "✅ Credentials loaded for %{public}s (username: %{public}s)",
                serverKey.rawValue, username)
-        return .found(username: username, password: password)
+        let endpoint = (item[kSecAttrComment as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return .found(username: username, password: password, endpoint: endpoint)
+    }
+
+    /// Records on an existing item which server its login belongs to.
+    @discardableResult
+    func setEndpoint(_ endpoint: String, for serverKey: ServerKey) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: serverKey.rawValue,
+            kSecAttrService as String: service
+        ]
+        let status = SecItemUpdate(query as CFDictionary, [kSecAttrComment as String: endpoint] as CFDictionary)
+        if status != errSecSuccess {
+            os_log(.error, log: logger, "❌ Couldn't record the server for %{public}s: %d", serverKey.rawValue, status)
+        }
+        return status == errSecSuccess
     }
 
     /// Delete credentials from Keychain

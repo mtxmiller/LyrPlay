@@ -34,49 +34,50 @@ struct LoginCarryTests {
     }
 
     /// GH #146: empty fields after a locked launch, same server: the edit
-    /// keeps the login, the save leaves the Keychain item alone, and the
-    /// record of which server it belongs to stays.
+    /// keeps the login and the save leaves the Keychain item alone.
     @Test func unreadableKeychainOnTheSameServerIsLeftAlone() {
         #expect(carry(to: "nas.local", 9000) == .keep)
         #expect(SettingsManager.credentialWrite(username: "", unreadable: true) == .keep)
-        #expect(SettingsManager.loginEndpointRecord(after: .keep, succeeded: true,
-                                                    recorded: "nas.local:9000", endpoint: "nas.local:9000") == "nas.local:9000")
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "nas.local", webPort: 9000) == .use)
     }
 }
 
-/// bd 92bz.13: the Keychain login is bound to the server it was saved for.
+/// bd 92bz.13: the Keychain login is bound to the server it was saved for
+/// (the endpoint is stored on the Keychain item).
 struct StoredLoginBindingTests {
 
-    @Test func loginRecordedForThisServerIsUsed() {
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "NAS.local ", webPort: 9000) == .use)
+    private func use(_ endpoint: String?, host: String = "nas.local", port: Int = 9000,
+                     pending: Bool = false) -> SettingsManager.StoredLoginUse {
+        SettingsManager.storedLoginUse(itemEndpoint: endpoint, host: host, webPort: port, discardPending: pending)
     }
 
-    @Test func loginRecordedForAnotherServerIsDiscarded() {
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "192.168.1.8", webPort: 9000) == .discard)
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "nas.local", webPort: 9010) == .discard)
+    @Test func loginSavedForThisServerIsUsed() {
+        #expect(use("nas.local:9000", host: "NAS.local ") == .use)
     }
 
-    /// Upgrade: a login saved before the record existed is kept.
-    @Test func loginWithoutARecordIsAdopted() {
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: nil, host: "nas.local", webPort: 9000) == .adopt)
+    @Test func loginSavedForAnotherServerIsDiscarded() {
+        #expect(use("nas.local:9000", host: "192.168.1.8") == .discard)
+        #expect(use("nas.local:9000", port: 9010) == .discard)
     }
 
-    @Test func recordFollowsASuccessfulSaveOrDelete() {
-        #expect(SettingsManager.loginEndpointRecord(after: .save, succeeded: true, recorded: "a:9000", endpoint: "b:9000") == "b:9000")
-        #expect(SettingsManager.loginEndpointRecord(after: .delete, succeeded: true, recorded: "a:9000", endpoint: "b:9000") == nil)
+    /// Upgrade, or an item rewritten by an older build: no endpoint on it.
+    @Test func loginWithoutAnEndpointIsAdopted() {
+        #expect(use(nil) == .adopt)
     }
 
-    /// A failed delete leaves the old server's item in the Keychain: the
-    /// record still names the old server, so the next launch discards it.
-    @Test func failedDeleteKeepsTheOldRecordAndTheItemIsDiscardedAtLaunch() {
-        let record = SettingsManager.loginEndpointRecord(after: .delete, succeeded: false, recorded: "a:9000", endpoint: "b:9000")
-        #expect(record == "a:9000")
-        #expect(SettingsManager.storedLoginUse(recordedEndpoint: record, host: "b", webPort: 9000) == .discard)
+    /// A slot without a saved host has no login: whatever the Keychain
+    /// holds for it is an orphan (reinstall), with or without an endpoint.
+    @Test func slotWithoutAHostNeverGetsALogin() {
+        #expect(use(nil, host: "") == .discard)
+        #expect(use(nil, host: "  ") == .discard)
+        #expect(use(":9000", host: "") == .discard)
+        #expect(use("nas.local:9000", host: "") == .discard)
     }
 
-    @Test func failedSaveKeepsTheOldRecord() {
-        #expect(SettingsManager.loginEndpointRecord(after: .save, succeeded: false, recorded: "a:9000", endpoint: "b:9000") == "a:9000")
+    /// An item whose delete failed is not used, also when it has no
+    /// endpoint or is for the server saved now.
+    @Test func loginWithAPendingDeleteIsDiscarded() {
+        #expect(use(nil, pending: true) == .discard)
+        #expect(use("nas.local:9000", pending: true) == .discard)
     }
 }
 
