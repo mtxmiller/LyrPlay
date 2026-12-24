@@ -554,3 +554,42 @@ final class CarPlayHomeConnectionTests: XCTestCase {
         XCTAssertEqual(connection.connected(hasLoadedHome: false, homeIsForAnotherServer: true), .none)
     }
 }
+
+/// How the Home metadata replies are read: a failed request (nil) against a
+/// real, empty answer ([]). Reply shapes are what LMS sends.
+final class CarPlayHomeReplyTests: XCTestCase {
+
+    private func json(_ text: String) -> [String: Any] {
+        try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
+    }
+
+    @MainActor
+    func testAnAlbumsReplyParses() {
+        let reply = json(#"{"method":"slim.request","id":1,"result":{"count":22,"albums_loop":[{"id":23,"year":0,"artist":"AlcxProbe","album":"AlcxProbe"},{"id":"22","album":"DSDProbe","artist":"extra","artwork_track_id":"ab12"}]}}"#)
+        let albums = CarPlaySceneDelegate.homeAlbums(fromResponse: reply)
+        XCTAssertEqual(albums?.map(\.id), ["23", "22"])
+        XCTAssertEqual(albums?.map(\.name), ["AlcxProbe", "DSDProbe"])
+        XCTAssertEqual(albums?.last?.artworkTrackId, "ab12")
+    }
+
+    @MainActor
+    func testAnEmptyAnswerHasNoLoopKeyAndIsNotAFailure() {
+        // LMS: albums with no match, playlists with none.
+        XCTAssertEqual(CarPlaySceneDelegate.homeAlbums(fromResponse: json(#"{"id":1,"result":{"count":0}}"#))?.count, 0)
+        XCTAssertEqual(CarPlaySceneDelegate.loop("playlists_loop", in: json(#"{"id":1,"result":{}}"#))?.count, 0)
+    }
+
+    @MainActor
+    func testAReplyWithoutAResultIsAFailure() {
+        // What sendJSONRPCCommandDirect hands back on a network / HTTP / JSON error.
+        XCTAssertNil(CarPlaySceneDelegate.homeAlbums(fromResponse: [:]))
+        XCTAssertNil(CarPlaySceneDelegate.loop("playlists_loop", in: [:]))
+        XCTAssertNil(CarPlaySceneDelegate.loop("playlists_loop", in: json(#"{"id":1,"error":"nope"}"#)))
+    }
+
+    @MainActor
+    func testAPlaylistsReplyKeepsItsRows() {
+        let reply = json(#"{"id":1,"result":{"count":1,"playlists_loop":[{"id":5,"playlist":"Mix"}]}}"#)
+        XCTAssertEqual(CarPlaySceneDelegate.loop("playlists_loop", in: reply)?.count, 1)
+    }
+}

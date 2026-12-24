@@ -965,8 +965,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             }
 
             DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let playlistsLoop = result["playlists_loop"] as? [[String: Any]] else {
+                guard let playlistsLoop = CarPlaySceneDelegate.loop("playlists_loop", in: response) else {
                     os_log(.error, log: self.logger, "❌ Invalid playlists response format")
                     completion(nil)
                     return
@@ -3110,23 +3109,31 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { response in
             DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let albumsLoop = result["albums_loop"] as? [[String: Any]] else {
-                    completion(nil)
-                    return
-                }
-
-                let albums = albumsLoop.compactMap { albumData -> Album? in
-                    guard let id = albumData["id"] as? String ?? (albumData["id"] as? Int).map(String.init),
-                          let name = albumData["album"] as? String else {
-                        return nil
-                    }
-                    let artist = albumData["artist"] as? String ?? "Unknown Artist"
-                    let artworkTrackId = albumData["artwork_track_id"] as? String
-                    return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
-                }
-                completion(albums)
+                completion(CarPlaySceneDelegate.homeAlbums(fromResponse: response))
             }
+        }
+    }
+
+    /// The rows of a JSON-RPC list reply. nil only when the request failed
+    /// (no `result`: `sendJSONRPCCommandDirect` hands back an empty dictionary
+    /// for a network, HTTP or JSON error). LMS leaves the loop key out of an
+    /// empty answer (`{"result":{"count":0}}`, `{"result":{}}`): that is `[]`.
+    static func loop(_ key: String, in response: [String: Any]) -> [[String: Any]]? {
+        guard let result = response["result"] as? [String: Any] else { return nil }
+        return result[key] as? [[String: Any]] ?? []
+    }
+
+    /// The Home albums of an `albums` reply, without artwork. nil: the request failed.
+    static func homeAlbums(fromResponse response: [String: Any]) -> [Album]? {
+        guard let albumsLoop = loop("albums_loop", in: response) else { return nil }
+        return albumsLoop.compactMap { albumData -> Album? in
+            guard let id = albumData["id"] as? String ?? (albumData["id"] as? Int).map(String.init),
+                  let name = albumData["album"] as? String else {
+                return nil
+            }
+            let artist = albumData["artist"] as? String ?? "Unknown Artist"
+            let artworkTrackId = albumData["artwork_track_id"] as? String
+            return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
         }
     }
 
