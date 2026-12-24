@@ -5369,6 +5369,9 @@ extension SlimProtoCoordinator {
             self.sendJSONRPCCommandDirect(command) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, let result = response["result"] as? [String: Any] else { return }
+                    // Asked of `server`: after a switch its ids and indexes are not the
+                    // new server's (that connection's first status reply plans again).
+                    guard self.currentSessionServer == server else { return }
                     self.queueTimestampSeen = true
                     self.lastQueueTimestamp = Self.queueTimestamp(from: result)
                     self.updateDownloadHold()  // the plan may start a download: hold first if the stream is behind
@@ -5386,7 +5389,7 @@ extension SlimProtoCoordinator {
                                              ? upcoming[streamTrack].sourceType : nil,
                                          replayGainApplied: self.lastStreamReplayGain > 0,
                                          replayGainMode: self.serverReplayGainMode ?? (self.lastStreamReplayGain > 0 ? 1 : 0),
-                                         server: self.currentSessionServer,
+                                         server: server,
                                          lookahead: TimeInterval(self.settings.lifeboatMinutes * 60),
                                          mayDownload: { [weak self] in self?.lifeboatMayDownload ?? false },
                                          allowExpensive: self.settings.lifeboatMode == 2)

@@ -149,8 +149,12 @@ final class LifeboatCache {
     /// stopped downloaded originals, then Opus again at play; bd xfk7).
     private var flacVariant: Variant = .original
     private var queue: [Track] = []
-    private var active: URLSessionDownloadTask?
+    private var active: LifeboatDownloadTask?
     private var activeID: String?
+    /// Counts the downloads started and cancelled: a completion is the
+    /// download in flight's only while its number is still this one (the id
+    /// is not enough, another server's song can have it; bd 92bz.3).
+    private var activeToken = 0
     /// Downloads wait while the stream needs the link (SlimProtoCoordinator
     /// decides once a second, bd xrvg): the task in flight is suspended, not
     /// cancelled, and no new one starts.
@@ -158,7 +162,7 @@ final class LifeboatCache {
     /// "server|variant" the server answered 400 for (no download rule): those
     /// tracks get originals. Per launch, so installing the rule takes effect.
     private var unavailable: Set<String> = []
-    /// "id|variant" downloads that failed or came back too short: not again this launch.
+    /// "server|id|variant" downloads that failed or came back too short: not again this launch.
     private var failed: Set<String> = []
     /// Checked before each download (the network may have become metered).
     private var mayDownload: () -> Bool = { true }
@@ -191,13 +195,64 @@ final class LifeboatCache {
     }
     private static let planFileName = "plan.json"
 
-    init() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        directory = caches.appendingPathComponent("Lifeboat", isDirectory: true)
+    /// Starts one download (tests substitute it).
+    typealias StartDownload = (URLRequest, @escaping (URL?, URLResponse?, Error?) -> Void) -> LifeboatDownloadTask
+    private let startDownload: StartDownload
+    /// The server the app talks to now, as `server` names it.
+    private let connectedServer: () -> String
+    private let maxBytes: Int64
+
+    static var defaultDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Lifeboat", isDirectory: true)
+    }
+
+    init(directory: URL = LifeboatCache.defaultDirectory, maxBytes: Int64 = LifeboatCache.maxBytes,
+         connectedServer: (() -> String)? = nil, startDownload: StartDownload? = nil) {
+        self.directory = directory
+        self.maxBytes = maxBytes
+        let settings = SettingsManager.shared
+        // The same name SlimProtoCoordinator.currentSessionServer gives the plan.
+        self.connectedServer = connectedServer
+            ?? { "\(settings.activeServerHost):\(settings.activeServerSlimProtoPort)" }
+        self.startDownload = startDownload ?? { request, completion in
+            URLSession.lms.downloadTask(with: request, completionHandler: completion)
+        }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // The saved plan's variant names this launch's files until the first
         // plan resolves it (learned for the server, or guessed).
         flacVariant = loadPlan().flatMap(Variant.init(rawValue:)) ?? .original
+        removeStrays(keepingStaged: false)
+    }
+
+    /// One folder per server ("host:slimport", as `server`) for its copies
+    /// and covers: track and cover ids mean something only on their server,
+    /// two servers use the same ids for different songs (bd 92bz.3).
+    private static func folderName(for server: String?) -> String {
+        ((server ?? "").addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "") + ".server"
+    }
+    /// The folder of the plan's server.
+    private var folder: URL {
+        directory.appendingPathComponent(Self.folderName(for: server), isDirectory: true)
+    }
+
+    /// Delete what is not the plan's server's: other servers' folders (their
+    /// plan is gone), and files from before the folders, named by id alone,
+    /// which can't be said to be any server's. Downloads being checked in
+    /// (.part) stay while the app runs.
+    private func removeStrays(keepingStaged: Bool) {
+        let keep: Set<String> = [Self.planFileName, Self.folderName(for: server)]
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        where !keep.contains(name) && !(keepingStaged && name.hasSuffix(".part")) {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
+    private func cancelActive() {
+        active?.cancel()
+        active = nil
+        activeID = nil
+        activeToken += 1
     }
 
     /// What FLAC streamed as, per server ("host:slimport" → variant raw value).
@@ -299,24 +354,26 @@ final class LifeboatCache {
         self.streamFormat = streamFormat
         self.replayGainApplied = replayGainApplied
         self.replayGainMode = replayGainMode
+        if server != self.server { cancelActive() }  // the download in flight is the other server's song
         self.server = server
         savePlan()
+        removeStrays(keepingStaged: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let keep = Set(wanted.map { fileName(for: $0) } + wanted.compactMap { $0.coverID.map(artFileName) })
-            .union([Self.planFileName])
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        where !keep.contains(name) && !name.hasSuffix(".part") {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        where !keep.contains(name) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
+        var queued: Set<String> = []  // a song at two places in the queue: one download, one copy
         queue = wanted.filter { !hasFile($0) && $0.id != activeID  // not again while it downloads
-            && !failed.contains("\($0.id)|\(variant(for: $0).rawValue)") }
+            && !failed.contains("\(server ?? "")|\($0.id)|\(variant(for: $0).rawValue)")
+            && queued.insert(fileName(for: $0)).inserted }
         if mayDownload() {
             // Copies saved before their cover was (or by an older build).
             for track in wanted where hasFile(track) { downloadArtwork(for: track) }
         }
         if let activeID = activeID, !wanted.contains(where: { $0.id == activeID }) {
-            active?.cancel()
-            active = nil
-            self.activeID = nil
+            cancelActive()
         }
         os_log(.info, log: logger, "🛟 Plan: %d tracks (%.0f min), %d to download (%{public}s)",
                wanted.count, wanted.reduce(0) { $0 + $1.duration } / 60, queue.count, flacVariant.name)
@@ -330,7 +387,7 @@ final class LifeboatCache {
     /// The downloaded copy of the track at playlist `index`, if complete.
     func fileURL(forIndex index: Int) -> URL? {
         guard let track = track(at: index), hasFile(track) else { return nil }
-        return directory.appendingPathComponent(fileName(for: track))
+        return folder.appendingPathComponent(fileName(for: track))
     }
 
     /// Some song of the plan has a complete copy.
@@ -402,19 +459,20 @@ final class LifeboatCache {
     /// The saved cover of the track at playlist `index`, if downloaded.
     func artworkURL(forIndex index: Int) -> URL? {
         guard let cover = track(at: index)?.coverID else { return nil }
-        let url = directory.appendingPathComponent(artFileName(cover))
+        let url = folder.appendingPathComponent(artFileName(cover))
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     /// Space the downloaded copies take, for the settings screen.
-    static func storageUsed() -> Int64 {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = caches.appendingPathComponent("Lifeboat", isDirectory: true)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        return names.reduce(Int64(0)) { sum, name in
-            let attrs = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(name).path)
-            return sum + ((attrs?[.size] as? NSNumber)?.int64Value ?? 0)
+    /// Every server's folder counts: the cap is the phone's, not a server's.
+    static func storageUsed(in dir: URL = defaultDirectory) -> Int64 {
+        let files = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])
+        var sum: Int64 = 0
+        while let url = files?.nextObject() as? URL {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if values?.isRegularFile == true { sum += Int64(values?.fileSize ?? 0) }
         }
+        return sum
     }
 
     /// Delete all downloaded copies (the setting was turned off).
@@ -429,9 +487,7 @@ final class LifeboatCache {
     func removeAll() {
         plan = []
         currentIndex = nil
-        active?.cancel()
-        active = nil
-        activeID = nil
+        cancelActive()
         queue = []
         for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
@@ -448,11 +504,13 @@ final class LifeboatCache {
 
     /// The cover for the offline player (one per album; small next to the audio).
     private func downloadArtwork(for track: Track) {
-        guard let cover = track.coverID, !cover.isEmpty else { return }
-        let dest = directory.appendingPathComponent(artFileName(cover))
-        guard !FileManager.default.fileExists(atPath: dest.path), !artworkInFlight.contains(cover),
+        // Fetched from the connected server: only while that is the plan's.
+        guard let cover = track.coverID, !cover.isEmpty, connectedServer() == server else { return }
+        let dest = folder.appendingPathComponent(artFileName(cover))
+        let inFlight = "\(server ?? "")|\(cover)"
+        guard !FileManager.default.fileExists(atPath: dest.path), !artworkInFlight.contains(inFlight),
               let url = URL(string: settings.buildURLString(path: "/music/\(cover)/cover_600x600.jpg")) else { return }
-        artworkInFlight.insert(cover)
+        artworkInFlight.insert(inFlight)
         var request = URLRequest(url: url)
         request.allowsExpensiveNetworkAccess = allowExpensive
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
@@ -463,7 +521,7 @@ final class LifeboatCache {
             if let data = data, !data.isEmpty, (response as? HTTPURLResponse)?.statusCode == 200 {
                 try? data.write(to: dest, options: .atomic)
             }
-            DispatchQueue.main.async { self?.artworkInFlight.remove(cover) }
+            DispatchQueue.main.async { self?.artworkInFlight.remove(inFlight) }
         }.resume()
     }
 
@@ -492,7 +550,7 @@ final class LifeboatCache {
     }
 
     private func hasFile(_ track: Track) -> Bool {
-        FileManager.default.fileExists(atPath: directory.appendingPathComponent(fileName(for: track)).path)
+        FileManager.default.fileExists(atPath: folder.appendingPathComponent(fileName(for: track)).path)
     }
 
     /// Smaller than any real copy of `duration` seconds (16 kbit/s): an empty
@@ -502,13 +560,7 @@ final class LifeboatCache {
         bytes < max(16_000, Int64(duration * 2_000))
     }
 
-    private func directorySize() -> Int64 {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        return names.reduce(Int64(0)) { sum, name in
-            let attrs = try? FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(name).path)
-            return sum + ((attrs?[.size] as? NSNumber)?.int64Value ?? 0)
-        }
-    }
+    private func directorySize() -> Int64 { Self.storageUsed(in: directory) }
 
     /// What the phone would free for important data (purgeable space counts).
     private func freeSpace() -> Int64 {
@@ -523,7 +575,7 @@ final class LifeboatCache {
 
     /// Under the copies cap and leaving the phone its headroom.
     private func storageHasRoom() -> Bool {
-        directorySize() < Self.maxBytes && freeSpace() > Self.minFreeBytes
+        directorySize() < maxBytes && freeSpace() > Self.minFreeBytes
     }
 
     /// Suspend or resume the downloads (a suspended URLSession task moves no
@@ -550,6 +602,12 @@ final class LifeboatCache {
                    directorySize() / 1_048_576, freeSpace() / 1_048_576)
             return
         }
+        // The file comes from the connected server: only while that is the plan's
+        // (after a switch, until the new server's plan is here).
+        guard let usedServer = server, connectedServer() == usedServer else {
+            os_log(.info, log: logger, "🛟 Not downloading: the plan is another server's")
+            return
+        }
         let track = queue.removeFirst()
         let usedVariant = variant(for: track)
         let path = "/music/\(track.id)/download\(usedVariant.urlSuffix)"
@@ -561,39 +619,62 @@ final class LifeboatCache {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
         let started = Date()
-        let usedServer = server ?? ""
         activeID = track.id
-        let task = URLSession.lms.downloadTask(with: request) { [weak self] location, response, error in
-            // Move the file before returning: the temporary one is deleted afterwards.
-            var stored: URL?
-            var status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if let location = location, error == nil, status == 200 || status == 206, let self = self {
-                let size = ((try? FileManager.default.attributesOfItem(atPath: location.path))?[.size] as? NSNumber)?.int64Value ?? 0
-                guard !Self.isImplausiblySmall(bytes: size, duration: track.duration) else {
-                    DispatchQueue.main.async {
-                        guard self.activeID == track.id else { return }
-                        os_log(.error, log: self.logger, "🛟 Download of track %{public}s too short (%lld bytes for %.0fs) - not kept",
-                               track.id, size, track.duration)
-                        self.active = nil
-                        self.activeID = nil
-                        self.failed.insert("\(track.id)|\(usedVariant.rawValue)")
-                        self.downloadNext()
-                    }
-                    return
-                }
-                let dest = self.directory.appendingPathComponent(self.fileName(for: track.id, variant: usedVariant))
-                try? FileManager.default.removeItem(at: dest)
+        activeToken += 1
+        let token = activeToken
+        let task = startDownload(request) { [weak self] location, response, error in
+            // Keep the bytes before returning (the temporary file is deleted
+            // afterwards), under a name of their own: whether they are still
+            // wanted, and as whose copy, is decided on the main thread.
+            var staged: URL?
+            var answered = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if let location = location, error == nil, answered == 200 || answered == 206, let self = self {
+                let part = self.directory.appendingPathComponent("\(UUID().uuidString).part")
                 do {
-                    try FileManager.default.moveItem(at: location, to: dest)
-                    stored = dest
+                    try FileManager.default.moveItem(at: location, to: part)
+                    staged = part
                 } catch {
-                    status = -1
+                    answered = -1
                 }
             }
+            let status = answered
+            let stagedFile = staged
             DispatchQueue.main.async {
-                guard let self = self, self.activeID == track.id else { return }
+                // Cancelled, or another server's plan came meanwhile: not a copy of anything now.
+                guard let self = self, self.active != nil, self.activeToken == token else {
+                    if let stagedFile = stagedFile { try? FileManager.default.removeItem(at: stagedFile) }
+                    return
+                }
                 self.active = nil
                 self.activeID = nil
+                var status = status
+                var stored: URL?
+                if let stagedFile = stagedFile {
+                    defer { try? FileManager.default.removeItem(at: stagedFile) }  // gone already when it was moved
+                    let size = ((try? FileManager.default.attributesOfItem(atPath: stagedFile.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                    guard !Self.isImplausiblySmall(bytes: size, duration: track.duration) else {
+                        os_log(.error, log: self.logger, "🛟 Download of track %{public}s too short (%lld bytes for %.0fs) - not kept",
+                               track.id, size, track.duration)
+                        self.failed.insert("\(usedServer)|\(track.id)|\(usedVariant.rawValue)")
+                        self.downloadNext()
+                        return
+                    }
+                    // Into place only as a copy this server's plan still names.
+                    let name = self.fileName(for: track.id, variant: usedVariant)
+                    guard self.server == usedServer, self.plan.contains(where: { self.fileName(for: $0) == name }) else {
+                        os_log(.info, log: self.logger, "🛟 Downloaded track %{public}s is not in the plan any more - not kept", track.id)
+                        self.downloadNext()
+                        return
+                    }
+                    let dest = self.folder.appendingPathComponent(name)
+                    try? FileManager.default.removeItem(at: dest)
+                    do {
+                        try FileManager.default.moveItem(at: stagedFile, to: dest)
+                        stored = dest
+                    } catch {
+                        status = -1
+                    }
+                }
                 if let stored = stored {
                     let size = ((try? FileManager.default.attributesOfItem(atPath: stored.path))?[.size] as? NSNumber)?.int64Value ?? 0
                     os_log(.info, log: self.logger, "🛟 Downloaded track %{public}s (index %d, %.0fs) %.1f MB in %.1fs",
@@ -608,7 +689,7 @@ final class LifeboatCache {
                 } else {
                     os_log(.error, log: self.logger, "🛟 Download of track %{public}s failed (HTTP %d, %{public}s)",
                            track.id, status, error?.localizedDescription ?? "-")
-                    if status >= 400 { self.failed.insert("\(track.id)|\(usedVariant.rawValue)") }
+                    if status >= 400 { self.failed.insert("\(usedServer)|\(track.id)|\(usedVariant.rawValue)") }
                 }
                 self.downloadNext()
             }
@@ -617,3 +698,12 @@ final class LifeboatCache {
         task.resume()
     }
 }
+
+/// The part of a download task the cache drives.
+protocol LifeboatDownloadTask: AnyObject {
+    func resume()
+    func suspend()
+    func cancel()
+}
+
+extension URLSessionDownloadTask: LifeboatDownloadTask {}

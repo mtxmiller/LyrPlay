@@ -1,0 +1,247 @@
+// File: LifeboatServerScopeTests.swift
+// Saved copies belong to the server they were downloaded from (bd 92bz.3):
+// two servers use the same track ids for different songs. The real
+// LifeboatCache, with its folder in a temporary directory and the downloads
+// answered by the test.
+import Foundation
+import Testing
+@testable import LMS_StreamTest
+
+private final class ScopeRig {
+    final class FakeTask: LifeboatDownloadTask {
+        var cancelled = false
+        func resume() {}
+        func suspend() {}
+        func cancel() { cancelled = true }
+    }
+    struct Started {
+        let request: URLRequest
+        let task: FakeTask
+        let finish: (URL?, URLResponse?, Error?) -> Void
+    }
+
+    static let a = "server-a:3483"
+    static let b = "server-b:3483"
+
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("lifeboat-\(UUID().uuidString)")
+    var root: URL { base.appendingPathComponent("Lifeboat", isDirectory: true) }
+    var connected = ScopeRig.a
+    var started: [Started] = []
+
+    init() {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: base) }
+
+    /// A cache on the rig's folder: a new one is a relaunch.
+    func cache(maxBytes: Int64 = LifeboatCache.maxBytes) -> LifeboatCache {
+        LifeboatCache(directory: root, maxBytes: maxBytes, connectedServer: { [unowned self] in self.connected },
+                      startDownload: { [unowned self] request, finish in
+                          let task = FakeTask()
+                          self.started.append(Started(request: request, task: task, finish: finish))
+                          return task
+                      })
+    }
+
+    static func track(_ index: Int, id: String, title: String = "", cover: String? = nil) -> LifeboatCache.Track {
+        LifeboatCache.Track(index: index, id: id, title: title, artist: "", album: "", duration: 5, remote: false,
+                            coverID: cover)
+    }
+
+    func plan(_ cache: LifeboatCache, server: String, _ tracks: [LifeboatCache.Track], mayDownload: Bool = true) {
+        cache.update(upcoming: tracks, elapsed: 0, streamFormat: "MP3", server: server,
+                     mayDownload: { mayDownload })
+    }
+
+    /// Download number `n` comes back with `count` bytes of `byte`.
+    func finish(_ n: Int, byte: UInt8, count: Int = 20_000, status: Int = 200) async {
+        let incoming = base.appendingPathComponent("incoming-\(UUID().uuidString)")
+        try? Data(repeating: byte, count: count).write(to: incoming)
+        let response = HTTPURLResponse(url: started[n].request.url!, statusCode: status, httpVersion: nil, headerFields: nil)
+        started[n].finish(incoming, response, nil)
+        await settle()
+    }
+
+    /// The cache finishes a download on the main queue.
+    func settle() async {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
+    func bytes(_ cache: LifeboatCache, index: Int) -> Data? {
+        cache.fileURL(forIndex: index).flatMap { try? Data(contentsOf: $0) }
+    }
+
+    /// The folders in the cache's folder (one per server).
+    var serverFolders: [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+    }
+
+    var rootFileNames: Set<String> {
+        Set(((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []))
+            .subtracting(serverFolders.map(\.lastPathComponent))
+    }
+}
+
+@MainActor
+struct LifeboatServerScopeTests {
+    @Test func theSameTrackIDOnAnotherServerIsNotThisServersCopy() async {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42", title: "Song on A")])
+        await rig.finish(0, byte: 0xAA)
+        #expect(rig.bytes(cache, index: 0) == Data(repeating: 0xAA, count: 20_000))
+
+        rig.connected = ScopeRig.b
+        rig.plan(cache, server: ScopeRig.b, [ScopeRig.track(0, id: "42", title: "Song on B")])
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(cache.savedCopy(forIndex: 0) == nil)
+        #expect(!cache.hasSavedCopies)
+        // ... nor after a relaunch.
+        let relaunched = rig.cache()
+        #expect(relaunched.server == ScopeRig.b)
+        #expect(relaunched.fileURL(forIndex: 0) == nil)
+
+        // B's own download is B's copy.
+        #expect(rig.started.count == 2)
+        await rig.finish(1, byte: 0xBB)
+        #expect(rig.bytes(cache, index: 0) == Data(repeating: 0xBB, count: 20_000))
+        #expect(rig.bytes(rig.cache(), index: 0) == Data(repeating: 0xBB, count: 20_000))
+    }
+
+    @Test func aDownloadFromTheOldServerThatCompletesAfterTheSwitchIsDropped() async {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42")])
+        #expect(rig.started.count == 1)
+
+        rig.connected = ScopeRig.b
+        rig.plan(cache, server: ScopeRig.b, [ScopeRig.track(0, id: "42")])
+        #expect(rig.started[0].task.cancelled)
+        #expect(rig.started.count == 2)   // B's own download of its track 42
+
+        // A's download had its bytes already: they arrive after the switch.
+        await rig.finish(0, byte: 0xAA)
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(rig.rootFileNames == ["plan.json"])   // nothing left staged
+        #expect(!rig.started[1].task.cancelled)
+        #expect(cache.downloadSummary.pendingCount == 1)   // B's is still the one in flight
+
+        await rig.finish(1, byte: 0xBB)
+        #expect(rig.bytes(cache, index: 0) == Data(repeating: 0xBB, count: 20_000))
+        #expect(rig.started.count == 2)
+    }
+
+    @Test func aPlanForAServerWeAreNoLongerOnDownloadsNothing() {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.connected = ScopeRig.b
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42")])
+        #expect(rig.started.isEmpty)
+    }
+
+    @Test func aRelaunchKeepsThisServersCopies() async {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42"), ScopeRig.track(1, id: "43")])
+        await rig.finish(0, byte: 0xA0)
+        await rig.finish(1, byte: 0xA1)
+
+        let relaunched = rig.cache()
+        #expect(relaunched.server == ScopeRig.a)
+        #expect(rig.bytes(relaunched, index: 0) == Data(repeating: 0xA0, count: 20_000))
+        #expect(rig.bytes(relaunched, index: 1) == Data(repeating: 0xA1, count: 20_000))
+        // The same plan again downloads nothing.
+        rig.plan(relaunched, server: ScopeRig.a, [ScopeRig.track(0, id: "42"), ScopeRig.track(1, id: "43")])
+        #expect(rig.started.count == 2)
+    }
+
+    @Test func aSongQueuedTwiceIsDownloadedOnce() async {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.plan(cache, server: ScopeRig.a,
+                 [ScopeRig.track(0, id: "7"), ScopeRig.track(1, id: "8"), ScopeRig.track(2, id: "7")])
+        #expect(cache.downloadSummary.pendingCount == 2)
+        await rig.finish(0, byte: 0x07)
+        await rig.finish(1, byte: 0x08)
+        await rig.settle()
+        #expect(rig.started.count == 2)
+        #expect(cache.fileURL(forIndex: 0) != nil)
+        #expect(cache.fileURL(forIndex: 0) == cache.fileURL(forIndex: 2))
+        #expect(rig.bytes(cache, index: 1) == Data(repeating: 0x08, count: 20_000))
+        #expect(cache.downloadSummary.savedCount == 3)
+    }
+
+    @Test func theStorageCapCountsEveryServersFolder() async {
+        let rig = ScopeRig()
+        let cache = rig.cache(maxBytes: 30_000)
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "1"), ScopeRig.track(1, id: "2")])
+        await rig.finish(0, byte: 1)
+        await rig.finish(1, byte: 2)
+        #expect(LifeboatCache.storageUsed(in: rig.root) >= 40_000)
+
+        // B's songs have the same ids: A's copies are not theirs, and their
+        // bytes no longer count once they are gone.
+        rig.connected = ScopeRig.b
+        rig.plan(cache, server: ScopeRig.b,
+                 [ScopeRig.track(0, id: "1"), ScopeRig.track(1, id: "2"), ScopeRig.track(2, id: "3")])
+        #expect(rig.serverFolders.count == 1)
+        #expect(LifeboatCache.storageUsed(in: rig.root) < 30_000)
+        #expect(rig.started.count == 3)
+        await rig.finish(2, byte: 3)
+        #expect(rig.started.count == 4)
+        await rig.finish(3, byte: 4)
+        // 40 kB of copies in the server's folder: over the cap, the third waits.
+        #expect(rig.started.count == 4)
+        #expect(cache.downloadSummary.storageFull)
+        #expect(LifeboatCache.storageUsed(in: rig.root) >= 40_000)
+    }
+
+    @Test func copiesFromBeforeTheFoldersAreDiscarded() throws {
+        let rig = ScopeRig()
+        // What an older build left: files named by id alone, next to the plan.
+        let plan = #"{"tracks":[{"index":0,"id":"42","title":"","artist":"","album":"","duration":5,"remote":false,"coverID":"9"}],"streamFormat":"MP3","replayGainApplied":false,"server":"server-a:3483"}"#
+        try Data(plan.utf8).write(to: rig.root.appendingPathComponent("plan.json"))
+        for name in ["42.audio", "42.opus.audio", "9.art", "left-over.part"] {
+            try Data(repeating: 0xEE, count: 20_000).write(to: rig.root.appendingPathComponent(name))
+        }
+
+        let cache = rig.cache()
+        #expect(cache.plan.map(\.id) == ["42"])
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(cache.artworkURL(forIndex: 0) == nil)
+        #expect(rig.rootFileNames == ["plan.json"])
+        #expect(LifeboatCache.storageUsed(in: rig.root) < 20_000)
+
+        // The server's next plan downloads the song again.
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42")])
+        #expect(rig.started.count == 1)
+    }
+
+    @Test func coversBelongToTheirServerToo() throws {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42", cover: "c1")], mayDownload: false)
+        let folder = try #require(rig.serverFolders.first)
+        try Data(repeating: 0xAA, count: 100).write(to: folder.appendingPathComponent("c1.art"))
+        #expect(cache.artworkURL(forIndex: 0) != nil)
+
+        rig.connected = ScopeRig.b
+        rig.plan(cache, server: ScopeRig.b, [ScopeRig.track(0, id: "42", cover: "c1")], mayDownload: false)
+        #expect(cache.artworkURL(forIndex: 0) == nil)
+    }
+
+    @Test func aFailedDownloadOnOneServerDoesNotBlockTheOther() async {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42")])
+        await rig.finish(0, byte: 0xAA, count: 10)   // too short for 5 s: not kept, not again this launch
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "42")])
+        #expect(rig.started.count == 1)
+
+        rig.connected = ScopeRig.b
+        rig.plan(cache, server: ScopeRig.b, [ScopeRig.track(0, id: "42")])
+        #expect(rig.started.count == 2)
+    }
+}
