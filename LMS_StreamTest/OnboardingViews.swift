@@ -324,8 +324,10 @@ private struct ServerStep: View {
     }
 
     private func select(_ server: DiscoveredServer) {
-        // The login and the HTTPS settings follow the address
-        // (updateLoginForAddress), as when it is typed.
+        // The login follows the address as when it is typed
+        // (updateLoginForAddress); a picked server that is not the saved
+        // one also starts with HTTPS off.
+        login.discoveredServerPicked(host: server.host, webPort: server.port)
         host = server.host
         webPort = String(server.port)
     }
@@ -339,9 +341,9 @@ private struct ServerStep: View {
         login = ServerEditorLogin(saved: .primary(settings))
     }
 
-    /// Empties the login fields and turns HTTPS off when the address becomes
-    /// a different server than the saved one, and brings both back with the
-    /// saved address (bd 92bz.13). A web port that is not a number yet
+    /// Empties the login fields when the address becomes a different server
+    /// than the saved one, and brings the login and its HTTPS settings back
+    /// with the saved address (bd 92bz.13). A web port that is not a number yet
     /// leaves them as they are.
     private func updateLoginForAddress() {
         guard let webPortInt = Int(webPort) else { return }

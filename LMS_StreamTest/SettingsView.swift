@@ -795,7 +795,9 @@ struct ServerLoginFields: Equatable {
 /// onboarding) keep one of these, so the rules are in one place:
 /// - the login and the HTTPS settings belong to the saved server and leave
 ///   and come back together when the form's address moves away from it and
-///   back, whatever moved it (typing or a discovery tap);
+///   back, whatever moved it (typing or a discovery tap). Typing another
+///   address leaves the HTTPS toggles as they are; picking a discovered
+///   server turns them off (discovery reports the plain HTTP port);
 /// - Test Connection and Save ask `login(forHost:webPort:)`, which gives no
 ///   login when the destination is not the server the fields were filled
 ///   for (the saved server changed elsewhere while the editor was open);
@@ -819,6 +821,9 @@ struct ServerEditorLogin: Equatable {
     private struct Kept: Equatable {
         var login: ServerLoginFields
         var transport: Transport
+        /// The toggles as the form showed them right after leaving, to
+        /// tell a later change by the user.
+        var shown: Transport
     }
 
     var fields = ServerLoginFields()
@@ -848,28 +853,38 @@ struct ServerEditorLogin: Equatable {
     }
 
     /// Call when the form's host or web port changes.
-    /// Away from the saved server: login and HTTPS settings are set aside;
-    /// the login fields are emptied and HTTPS goes off (a toggle the user
-    /// changed on this form stays). Back to it: a set-aside login returns
-    /// with its HTTPS settings, so it never goes out over a weaker transport
-    /// than it was saved with; a login typed meanwhile stays, with the saved
-    /// HTTPS settings unless the user set the toggles meanwhile.
+    /// Away from the saved server: the login and the HTTPS settings are set
+    /// aside and the login fields are emptied; the toggles stay as they are
+    /// (the server may only have a new name, and HTTPS left on fails
+    /// safe). Back to it: a set-aside login returns with the HTTPS settings
+    /// it left with, so it never goes out over a weaker transport than it
+    /// was saved with; a login typed meanwhile stays, also with those
+    /// settings unless the user changed the toggles meanwhile.
     mutating func endpointChanged(host: String, webPort: Int) {
         guard saved.hasServer else { return }
         let different = !isSaved(host: host, webPort: webPort)
         if different, kept == nil {
-            kept = Kept(login: fields, transport: transport)
+            kept = Kept(login: fields, transport: transport, shown: transport)
             fields = ServerLoginFields()
-            if transport == saved.transport { transport = Transport() }
         } else if !different, let kept {
             if fields.isEmpty {
                 fields = kept.login
                 transport = kept.transport
-            } else if transport == Transport() {
+            } else if transport == kept.shown {
                 transport = kept.transport
             }
             self.kept = nil
         }
+    }
+
+    /// Call when a server found by discovery is picked, before its address
+    /// goes into the form. Discovery reports the plain HTTP port, so a
+    /// server that is not the saved one starts with HTTPS off.
+    mutating func discoveredServerPicked(host: String, webPort: Int) {
+        endpointChanged(host: host, webPort: webPort)
+        guard saved.hasServer ? !isSaved(host: host, webPort: webPort) : true else { return }
+        transport = Transport()
+        kept?.shown = transport
     }
 
     /// The login Test Connection and Save use for `host` + `webPort`, the
@@ -889,7 +904,7 @@ struct ServerEditorLogin: Equatable {
         var fresh = ServerEditorLogin(saved: newSaved)
         guard fresh.saved != saved else { return }
         let loginUntouched = kept == nil ? fields == saved.login : fields.isEmpty
-        let transportUntouched = transport == (kept == nil ? saved.transport : Transport())
+        let transportUntouched = transport == (kept?.shown ?? saved.transport)
         if let formWebPort { fresh.endpointChanged(host: formHost, webPort: formWebPort) }
         if !loginUntouched { fresh.fields = fields }
         if !transportUntouched { fresh.transport = transport }

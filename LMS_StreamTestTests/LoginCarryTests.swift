@@ -239,19 +239,45 @@ struct ServerEditorLoginTests {
 
     // MARK: B2: login and HTTPS settings travel together
 
-    @Test func leavingTheSavedServerEmptiesTheLoginAndTurnsHTTPSOff() {
+    /// Typed route: "my HTTPS server has a new name" must not turn HTTPS off.
+    @Test func typingAnotherAddressEmptiesTheLoginAndLeavesTheToggles() {
         var form = editor()
         form.endpointChanged(host: "other.example", webPort: 9000)
         #expect(form.fields.isEmpty)
-        #expect(form.transport == plain)
+        #expect(form.transport == https)
         #expect(form.savedLoginIsSetAside)
     }
 
-    /// Saved server uses HTTPS + login; pick another one; type the saved
-    /// address back: the login returns with HTTPS, not over plain HTTP.
-    @Test func comingBackRestoresTheLoginWithItsHTTPSSettings() {
+    /// Discovery route: the picked server is reported with its plain HTTP port.
+    @Test func pickingADiscoveredServerEmptiesTheLoginAndTurnsHTTPSOff() {
         var form = editor()
-        form.endpointChanged(host: "other.example", webPort: 9000)
+        form.discoveredServerPicked(host: "other.example", webPort: 9000)
+        #expect(form.fields.isEmpty)
+        #expect(form.transport == plain)
+        #expect(form.savedLoginIsSetAside)
+
+        form.endpointChanged(host: "other.example", webPort: 9000)   // the form's onChange that follows
+        #expect(form.transport == plain)
+    }
+
+    @Test func pickingTheSavedServerChangesNothing() {
+        var form = editor()
+        form.discoveredServerPicked(host: "home.example", webPort: 9000)
+        #expect(form == editor())
+    }
+
+    @Test func pickingAServerWithNoSavedOneStartsWithHTTPSOff() {
+        var form = ServerEditorLogin(saved: .init(host: "", webPort: 9000, login: .init(), transport: plain))
+        form.transport.useHTTPS = true
+        form.discoveredServerPicked(host: "other.example", webPort: 9000)
+        #expect(form.transport == plain)
+    }
+
+    /// Saved server uses HTTPS + login; pick a discovered one; type the
+    /// saved address back: the login returns with HTTPS, not over plain HTTP.
+    @Test func typingTheSavedAddressBackAfterAPickRestoresLoginAndHTTPS() {
+        var form = editor()
+        form.discoveredServerPicked(host: "other.example", webPort: 9000)
         form.endpointChanged(host: "home.example", webPort: 9001)   // still another server
         #expect(form.fields.isEmpty)
         form.endpointChanged(host: "HOME.example ", webPort: 9000)
@@ -260,42 +286,71 @@ struct ServerEditorLoginTests {
         #expect(!form.savedLoginIsSetAside)
     }
 
-    /// The set-aside login never returns with weaker settings than it was
-    /// saved with, also if the toggles were changed for the other server.
-    @Test func aRestoredLoginIgnoresTogglesSetForTheOtherServer() {
-        var form = ServerEditorLogin(saved: saved(transport: .init(useHTTPS: true, allowSelfSignedCert: false)))
-        form.endpointChanged(host: "other.example", webPort: 9000)
-        form.transport = .init(useHTTPS: true, allowSelfSignedCert: true)
-        form.endpointChanged(host: "home.example", webPort: 9000)
-        #expect(form.fields == savedLogin)
-        #expect(form.transport == .init(useHTTPS: true, allowSelfSignedCert: false))
-    }
-
-    @Test func aLoginTypedMeanwhileStaysAndGetsTheSavedHTTPSSettings() {
+    @Test func pickingTheSavedServerAgainAfterAnotherPickRestoresLoginAndHTTPS() {
         var form = editor()
-        form.endpointChanged(host: "other.example", webPort: 9000)
-        form.fields = ServerLoginFields(username: "typed", password: "new")
-        form.endpointChanged(host: "home.example", webPort: 9000)
-        #expect(form.fields == ServerLoginFields(username: "typed", password: "new"))
+        form.discoveredServerPicked(host: "other.example", webPort: 9000)
+        form.discoveredServerPicked(host: "home.example", webPort: 9000)
+        #expect(form.fields == savedLogin)
         #expect(form.transport == https)
     }
 
-    @Test func aLoginAndTogglesTypedMeanwhileBothStay() {
+    @Test func typingAwayAndBackRestoresLoginAndHTTPS() {
         var form = editor()
         form.endpointChanged(host: "other.example", webPort: 9000)
-        form.fields = ServerLoginFields(username: "typed", password: "new")
-        form.transport = .init(useHTTPS: true, allowSelfSignedCert: false)
         form.endpointChanged(host: "home.example", webPort: 9000)
-        #expect(form.fields.username == "typed")
-        #expect(form.transport == .init(useHTTPS: true, allowSelfSignedCert: false))
+        #expect(form == editor())
     }
 
-    /// A toggle the user changed on this form is kept when the address changes.
+    /// The set-aside login never returns with weaker settings than it was
+    /// saved with, also if the toggles were changed for the other server.
+    @Test func aRestoredLoginIgnoresTogglesSetForTheOtherServer() {
+        for picked in [false, true] {
+            var form = ServerEditorLogin(saved: saved(transport: .init(useHTTPS: true, allowSelfSignedCert: false)))
+            if picked { form.discoveredServerPicked(host: "other.example", webPort: 9000) }
+            else { form.endpointChanged(host: "other.example", webPort: 9000) }
+            form.transport = picked ? plain : .init(useHTTPS: true, allowSelfSignedCert: true)
+            form.transport.allowSelfSignedCert = true
+            form.endpointChanged(host: "home.example", webPort: 9000)
+            #expect(form.fields == savedLogin)
+            #expect(form.transport == .init(useHTTPS: true, allowSelfSignedCert: false))
+        }
+    }
+
+    /// A login typed for the other server stays; untouched toggles go back
+    /// to the saved server's (after a pick they were off).
+    @Test func aLoginTypedMeanwhileStaysAndGetsTheSavedHTTPSSettings() {
+        for picked in [false, true] {
+            var form = editor()
+            if picked { form.discoveredServerPicked(host: "other.example", webPort: 9000) }
+            else { form.endpointChanged(host: "other.example", webPort: 9000) }
+            form.fields = ServerLoginFields(username: "typed", password: "new")
+            form.endpointChanged(host: "home.example", webPort: 9000)
+            #expect(form.fields == ServerLoginFields(username: "typed", password: "new"))
+            #expect(form.transport == https)
+        }
+    }
+
+    @Test func aLoginAndTogglesTypedMeanwhileBothStay() {
+        for picked in [false, true] {
+            var form = editor()
+            if picked { form.discoveredServerPicked(host: "other.example", webPort: 9000) }
+            else { form.endpointChanged(host: "other.example", webPort: 9000) }
+            form.fields = ServerLoginFields(username: "typed", password: "new")
+            form.transport = .init(useHTTPS: true, allowSelfSignedCert: false)
+            form.endpointChanged(host: "home.example", webPort: 9000)
+            #expect(form.fields.username == "typed")
+            #expect(form.transport == .init(useHTTPS: true, allowSelfSignedCert: false))
+        }
+    }
+
+    /// A toggle the user changed before the address changes is kept.
     @Test func aToggleChangedBeforeLeavingIsKept() {
         var form = ServerEditorLogin(saved: saved(transport: plain))
         form.transport.useHTTPS = true
         form.endpointChanged(host: "other.example", webPort: 9000)
         #expect(form.fields.isEmpty)
+        #expect(form.transport.useHTTPS)
+        form.endpointChanged(host: "home.example", webPort: 9000)
         #expect(form.transport.useHTTPS)
     }
 
