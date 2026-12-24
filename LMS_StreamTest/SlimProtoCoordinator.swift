@@ -268,9 +268,9 @@ class SlimProtoCoordinator: ObservableObject {
     private var lifeboatUsed = false
     private var lifeboatWatchTimer: Timer?
     private var lifeboatPlanAt: Date?
-    /// Counts the queue requests for the plan (and the connections): only the
-    /// newest one's reply may become the plan.
-    private var lifeboatPlanRequest = 0
+    /// Orders the replies to the plan's queue requests and drops one asked of
+    /// another server or on another connection.
+    private var planReplyGate = StatusPollGate()
     /// Asks LMS for the queue's `playlist_timestamp` while the 3 s status
     /// poll isn't running (connected, idle), so the copies follow the queue
     /// without a stream (bd tcr5); seen/last: the first reply of a connection
@@ -1906,7 +1906,6 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         let reconnectHelo = client.lastHeloWasReconnect
         sessionServer = currentSessionServer
         queueTimestampSeen = false  // this connection's first status reply plans the copies
-        lifeboatPlanRequest += 1  // a reply still out from before this connection is no plan for it
         serverPrioritizeNative = nil  // another server, or the setting changed meanwhile
         prioritizeNativeOneShot = nil
         serverReplayGainMode = nil
@@ -5425,8 +5424,7 @@ extension SlimProtoCoordinator {
             self.prioritizeNativeOneShot = nil
             self.lifeboat.resolveFlacVariant(server: server, prioritizeNative: prioritizeNative)
             self.lifeboatPlanAt = Date()
-            self.lifeboatPlanRequest += 1
-            let request = self.lifeboatPlanRequest
+            let stamp = self.planReplyGate.stamp(server: server, connection: self.lastConnectedAt)
             let command: [String: Any] = [
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", LifeboatCache.maxTracks + 1, "tags:acdeltxuXYo"]]
@@ -5434,14 +5432,16 @@ extension SlimProtoCoordinator {
             self.sendJSONRPCCommandDirect(command) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, let result = response["result"] as? [String: Any] else { return }
-                    // Only the newest request's reply, from the server it was asked of,
-                    // and only while a plan may still run: an older reply (two requests
-                    // out of order, A → B → A), or one that arrives after the copies
-                    // took over, would delete copies in use. The next status reply plans again.
-                    guard Self.planReplyApplies(request: request, newest: self.lifeboatPlanRequest,
-                                                askedServer: server, server: self.currentSessionServer,
+                    // A reply older than the plan in place, asked of another server or on
+                    // another connection (A → B → A), or arriving after the copies took
+                    // over would delete copies in use. Nothing is re-asked here: a newer
+                    // plan is in place; or the new connection's first status reply plans
+                    // (queueTimestampSeen); or no plan may run now, as when the request
+                    // itself is skipped above, and the next stream start or queue change asks.
+                    guard Self.planReplyApplies(stamp, gate: &self.planReplyGate, server: self.currentSessionServer,
+                                                connection: self.lastConnectedAt,
                                                 live: self.connectionIsLive, copyActive: self.lifeboatActive) else {
-                        os_log(.info, log: self.logger, "🛟 Plan reply dropped (superseded, another server, or copies took over)")
+                        os_log(.info, log: self.logger, "🛟 Plan reply dropped (older than the plan, another server or connection, or copies took over)")
                         return
                     }
                     self.queueTimestampSeen = true
@@ -5470,12 +5470,14 @@ extension SlimProtoCoordinator {
         }
     }
 
-    /// A queue reply may become the plan: it answers the newest request, the
-    /// server is still the one asked, and what `scheduleLifeboatPlan` checks
-    /// before asking still holds (the link is live, no copy is decoding).
-    static func planReplyApplies(request: Int, newest: Int, askedServer: String, server: String,
-                                 live: Bool, copyActive: Bool) -> Bool {
-        request == newest && askedServer == server && live && !copyActive
+    /// A queue reply may become the plan: what `scheduleLifeboatPlan` checks
+    /// before asking still holds (the link is live, no copy is decoding), it
+    /// was asked of this server on this connection, and it is newer than the
+    /// last reply applied. Not "the newest asked": on a slow link every reply
+    /// would be superseded by the next request before it arrives.
+    static func planReplyApplies(_ stamp: StatusPollGate.Stamp, gate: inout StatusPollGate, server: String,
+                                 connection: Date?, live: Bool, copyActive: Bool) -> Bool {
+        live && !copyActive && gate.admit(stamp, server: server, connection: connection)
     }
 
     static func lifeboatTracks(fromStatus result: [String: Any]) -> [LifeboatCache.Track] {

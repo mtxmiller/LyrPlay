@@ -374,31 +374,61 @@ struct CopyOwnershipTests {
 
 /// Which queue reply may become the plan (SlimProtoCoordinator.planReplyApplies).
 struct PlanReplyTests {
-    private func applies(request: Int = 3, newest: Int = 3, asked: String = "a:3483", now: String = "a:3483",
-                         live: Bool = true, copyActive: Bool = false) -> Bool {
-        SlimProtoCoordinator.planReplyApplies(request: request, newest: newest, askedServer: asked, server: now,
+    private let a = "a:3483", b = "b:3483"
+    private let connection = Date(timeIntervalSince1970: 1_000)
+
+    private func applies(_ stamp: StatusPollGate.Stamp, _ gate: inout StatusPollGate, server: String? = nil,
+                         connection: Date? = nil, live: Bool = true, copyActive: Bool = false) -> Bool {
+        SlimProtoCoordinator.planReplyApplies(stamp, gate: &gate, server: server ?? a,
+                                              connection: connection ?? self.connection,
                                               live: live, copyActive: copyActive)
     }
 
-    @Test func theNewestRequestsReplyApplies() {
-        #expect(applies())
+    // A slow link: requests 3 s apart, each reply 4 s after its request, so
+    // every reply arrives after the next request went out. All apply, in order.
+    @Test func repliesSlowerThanTheRequestsStillApply() {
+        var gate = StatusPollGate()
+        let first = gate.stamp(server: a, connection: connection)    // t = 0
+        let second = gate.stamp(server: a, connection: connection)   // t = 3
+        let applied1 = applies(first, &gate)                         // t = 4
+        let third = gate.stamp(server: a, connection: connection)    // t = 6
+        let applied2 = applies(second, &gate)                        // t = 7
+        let applied3 = applies(third, &gate)                         // t = 10
+        #expect(applied1 && applied2 && applied3)
     }
 
-    // Two requests to the same server answered out of order; or A, B, A again
-    // with the first A reply arriving last (the server matches, the request doesn't).
-    @Test func anOlderRequestsReplyIsDropped() {
-        #expect(!applies(request: 2, newest: 3))
-        #expect(!applies(request: 1, newest: 3, asked: "a:3483", now: "a:3483"))
+    @Test func anOlderReplyAfterANewerOneIsDropped() {
+        var gate = StatusPollGate()
+        let older = gate.stamp(server: a, connection: connection)
+        let newer = gate.stamp(server: a, connection: connection)
+        let appliedNewer = applies(newer, &gate)
+        let appliedOlder = applies(older, &gate)
+        #expect(appliedNewer && !appliedOlder)
     }
 
-    @Test func aReplyFromTheServerWeLeftIsDropped() {
-        #expect(!applies(asked: "a:3483", now: "b:3483"))
+    // A, B, A again: the reply asked on the first connection to A arrives last.
+    @Test func aReplyFromAnotherServerOrConnectionIsDropped() {
+        var gate = StatusPollGate()
+        let fromA = gate.stamp(server: a, connection: connection)
+        let onB = applies(fromA, &gate, server: b, connection: connection.addingTimeInterval(10))
+        let backOnA = applies(fromA, &gate, server: a, connection: connection.addingTimeInterval(20))
+        #expect(!onB && !backOnA)
+        // The new connection's own request applies.
+        let again = gate.stamp(server: a, connection: connection.addingTimeInterval(20))
+        let appliedAgain = applies(again, &gate, connection: connection.addingTimeInterval(20))
+        #expect(appliedAgain)
     }
 
     // What is checked before asking is checked again when the reply comes: a
-    // plan made now would delete the copies that took over meanwhile.
+    // plan made now would delete the copies that took over meanwhile. Such a
+    // reply does not count as applied: a later one still does.
     @Test func aReplyAfterTheCopiesTookOverIsDropped() {
-        #expect(!applies(copyActive: true))
-        #expect(!applies(live: false))
+        var gate = StatusPollGate()
+        let first = gate.stamp(server: a, connection: connection)
+        let second = gate.stamp(server: a, connection: connection)
+        let duringCopy = applies(second, &gate, copyActive: true)
+        let notLive = applies(second, &gate, live: false)
+        let earlierAfterwards = applies(first, &gate)
+        #expect(!duringCopy && !notLive && earlierAfterwards)
     }
 }
