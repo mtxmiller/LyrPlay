@@ -1193,4 +1193,39 @@ extension String {
     var maskingURLCredentials: String {
         replacingOccurrences(of: #"://[^/@]+@"#, with: "://***:***@", options: .regularExpression)
     }
+
+    /// Log text with logins taken out, for the exported diagnostic log: URL
+    /// user:password@, Authorization (any scheme) and Cookie / Set-Cookie
+    /// values, raw and percent-encoded. A second line of defence behind
+    /// maskingURLCredentials. User-info is only looked for in the authority
+    /// (up to the first / ? or #): a password written with an unencoded / is
+    /// not a valid URL and is not caught (injectCredentialsIntoURL always
+    /// encodes it). Every pattern stops at the next / or line end, so the
+    /// time is linear in the text. bd 92bz.2
+    var scrubbingCredentials: String {
+        var text = self
+        for (pattern, template) in Self.credentialScrubs {
+            text = text.replacingOccurrences(of: pattern, with: template,
+                                             options: [.regularExpression, .caseInsensitive])
+        }
+        return text
+    }
+
+    private static let credentialScrubs: [(String, String)] = [
+        // Authorization / Cookie / Set-Cookie value: a quoted value to its closing
+        // quote, an unquoted one to the end of the line. Header, key=value and
+        // dictionary or tuple dump forms.
+        (#"\b((?:authorization|cookie)["')\]]{0,3}+[ \t]*+[:=][ \t]*+\(?+[ \t]*+)(?:"(?:[^"\\\r\n]|\\.)*+"?+|'(?:[^'\\\r\n]|\\.)*+'?+|[^\r\n&]*+)"#,
+         "$1***"),
+        // The same, percent-encoded: to the end of the word.
+        (#"((?:authorization|cookie)(?:%22|%27)?+(?:%20|\+)*+(?:%3A|%3D)(?:%20|\+)*+)[^\s&"']*+"#,
+         "$1***"),
+        // user:password@ in a URL's authority. After a colon the password may hold
+        // spaces and @ (to the last @ of the authority); host:port is not a login,
+        // nor is an IPv6 host.
+        (#"(:\\?+/\\?+/)(?!\[)(?:[^/?#@\s:"]*+:(?!\d{1,5}(?:[/?#\s"',)\]>]|$))[^/?#\r\n"]*|[^/?#@\s"]*+)@"#,
+         "$1***:***@"),
+        // The same inside a percent-encoded URL (%3A%2F%2F user %3A password %40).
+        (#"%3A%2F%2F(?:(?!%2F|%3F|%23)[^\s&"'])*%40"#, "%3A%2F%2F***%3A***%40"),
+    ]
 }

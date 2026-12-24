@@ -45,6 +45,13 @@ final class ControlledPlayer: ObservableObject {
         }
     }
 
+    /// For tests: controls `selectedID` without reading saved settings or
+    /// starting the poll timer.
+    init(testingSelectedID selectedID: String) {
+        self.selectedID = selectedID
+        self.selectedName = selectedID
+    }
+
     var isRemote: Bool { selectedID != nil }
 
     /// The player id every command, Browse and Queue request uses.
@@ -158,22 +165,31 @@ final class ControlledPlayer: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.pollInFlight = false
-                guard self.selectedID == selectedID else { return }
-                guard let result, !result.isEmpty else {
-                    self.statusFailed = true
-                    return
-                }
-                // A status that left before a command was sent can show the
-                // old state; skip it, the next poll has the new one.
-                guard generation == self.commandGeneration else { return }
-                self.statusFailed = false
-                self.apply(PlayerStatus.parse(result))
+                self.handlePollResult(result, for: selectedID, generation: generation)
             }
         }
     }
 
-    private func apply(_ new: PlayerStatus) {
-        status = new
+    /// Applies one poll reply. Internal for tests.
+    func handlePollResult(_ result: [String: Any]?, for selectedID: String, generation: Int) {
+        guard self.selectedID == selectedID else { return }
+        // Assign only on change: an equal value still publishes.
+        guard let result, !result.isEmpty else {
+            if !self.statusFailed { self.statusFailed = true }
+            return
+        }
+        // A status that left before a command was sent can show the
+        // old state; skip it, the next poll has the new one.
+        guard generation == self.commandGeneration else { return }
+        if self.statusFailed { self.statusFailed = false }
+        self.apply(PlayerStatus.parse(result))
+    }
+
+    /// Internal for tests.
+    func apply(_ new: PlayerStatus) {
+        // Assigning an equal value still publishes and redraws every
+        // observing view once a second (bd 92bz.10).
+        if new != status { status = new }
         statusAt = Date()
         loadArtworkIfNeeded(for: new)
         // Keep Screen Awake follows the controlled player.
@@ -200,9 +216,8 @@ final class ControlledPlayer: ObservableObject {
             return
         }
         Task { [weak self] in
-            let request = CachedAsyncImage<EmptyView>.request(for: url)
-            let session = CachedAsyncImage<EmptyView>.session(for: url)
-            guard let (data, _) = try? await session.data(for: request),
+            let request = ArtworkRequest(url: url)
+            guard let (data, _) = try? await request.session.data(for: request.request, delegate: request.redirectGuard),
                   let image = UIImage(data: data) else { return }
             await MainActor.run {
                 guard let self, self.artworkKey == key else { return }
