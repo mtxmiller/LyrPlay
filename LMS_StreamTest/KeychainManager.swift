@@ -12,7 +12,12 @@ class KeychainManager {
     // MARK: - Singleton
     static let shared = KeychainManager()
 
-    private init() {
+    /// Keychain service the items are stored under. Tests use their own, so
+    /// they never touch the app's real logins.
+    let service: String
+
+    init(service: String = "LyrPlay-LMS-Auth") {
+        self.service = service
         os_log(.info, log: logger, "KeychainManager initialized")
     }
 
@@ -56,7 +61,7 @@ class KeychainManager {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: serverKey.rawValue,
-            kSecAttrService as String: "LyrPlay-LMS-Auth"
+            kSecAttrService as String: service
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -114,7 +119,7 @@ class KeychainManager {
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: serverKey.rawValue,
-            kSecAttrService as String: "LyrPlay-LMS-Auth"
+            kSecAttrService as String: service
         ]
         var query = base
         query[kSecReturnData as String] = true
@@ -172,7 +177,7 @@ class KeychainManager {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: serverKey.rawValue,
-            kSecAttrService as String: "LyrPlay-LMS-Auth"
+            kSecAttrService as String: service
         ]
 
         let status = SecItemDelete(query as CFDictionary)

@@ -748,6 +748,40 @@ struct ServerSettingsView: View {
     }
 }
 
+// MARK: - Login fields of a server editor
+
+/// The username and password fields of a server editor (Server Config,
+/// Backup Server, onboarding). A login belongs to one host + web port
+/// (bd 92bz.13): when the form's address becomes a different server than the
+/// saved one, the fields are emptied, so Save and Test Connection only ever
+/// send what the user typed for the address shown.
+struct ServerLoginFields: Equatable {
+    var username = ""
+    var password = ""
+
+    var isEmpty: Bool { username.isEmpty && password.isEmpty }
+
+    /// Call when the form's host or web port changes. `stash` is nil while
+    /// the form shows the saved server, and holds the fields set aside while
+    /// it shows a different one. Going back to the saved server brings them
+    /// back, unless the user typed a login meanwhile. With no saved server
+    /// there is no old login to protect, and nothing is touched.
+    static func endpointChanged(fields: ServerLoginFields, stash: ServerLoginFields?,
+                                savedHost: String, savedWebPort: Int,
+                                host: String, webPort: Int) -> (fields: ServerLoginFields, stash: ServerLoginFields?) {
+        guard !savedHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (fields, stash) }
+        let different = SettingsManager.loginCarry(savedHost: savedHost, savedWebPort: savedWebPort,
+                                                   newHost: host, newWebPort: webPort) == .forget
+        if different, stash == nil {
+            return (ServerLoginFields(), fields)
+        }
+        if !different, let stash {
+            return (fields.isEmpty ? stash : fields, nil)
+        }
+        return (fields, stash)
+    }
+}
+
 // MARK: - Server Configuration View
 struct ServerConfigView: View {
     @StateObject private var settings = SettingsManager.shared
@@ -761,6 +795,8 @@ struct ServerConfigView: View {
     @State private var validationErrors: [String] = []
     @State private var showingConnectionTest = false
     @State private var hasChanges = false
+    /// The login set aside while the address is a different server.
+    @State private var loginStash: ServerLoginFields?
     
     var body: some View {
         Form {
@@ -769,7 +805,10 @@ struct ServerConfigView: View {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
-                    .onChange(of: serverHost) { _ in hasChanges = true }
+                    .onChange(of: serverHost) { _ in
+                        hasChanges = true
+                        updateLoginForAddress()
+                    }
 
                 Text("Enter the IP address or hostname of your LMS server. You can find this in your LMS web interface under Settings → Network.")
                     .font(.caption)
@@ -793,8 +832,8 @@ struct ServerConfigView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                if loginStaysWithOldServer {
-                    Text("This login was saved for \(settings.serverHost). It is not used for a different server: enter it again if the new server needs it.")
+                if let loginStash, !loginStash.username.isEmpty {
+                    Text("Different server: enter its login. The login saved for \(settings.serverHost) is not used for it.")
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
@@ -853,13 +892,14 @@ struct ServerConfigView: View {
             serverHost = settings.serverHost
             serverUsername = settings.serverUsername
             serverPassword = settings.serverPassword
+            loginStash = nil
             webUseHTTPS = settings.serverWebUseHTTPS
             allowSelfSignedCert = settings.serverAllowSelfSignedCert
         }
         .onReceive(settings.$serverPassword) { password in
             // Credentials read after a locked launch (GH #146): an untouched
             // form must not save its stale empty fields over them.
-            guard !hasChanges, serverUsername.isEmpty, !settings.serverUsername.isEmpty else { return }
+            guard !hasChanges, loginStash == nil, serverUsername.isEmpty, !settings.serverUsername.isEmpty else { return }
             serverUsername = settings.serverUsername
             serverPassword = password
             DispatchQueue.main.async { hasChanges = false }
@@ -890,21 +930,17 @@ struct ServerConfigView: View {
         showingConnectionTest = true
     }
 
-    private var trimmedUsername: String {
-        serverUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var loginEdited: Bool {
-        trimmedUsername != settings.serverUsername || serverPassword != settings.serverPassword
-    }
-
-    /// The saved login is still in the fields but the address is another
-    /// server: Save will not carry it over (bd 92bz.13).
-    private var loginStaysWithOldServer: Bool {
-        !settings.serverUsername.isEmpty && SettingsManager.loginCarry(
+    /// Empties the login fields when the typed address is a different
+    /// server than the saved one (bd 92bz.13). This screen edits the host
+    /// only; the web port is the saved one.
+    private func updateLoginForAddress() {
+        let next = ServerLoginFields.endpointChanged(
+            fields: ServerLoginFields(username: serverUsername, password: serverPassword), stash: loginStash,
             savedHost: settings.serverHost, savedWebPort: settings.serverWebPort,
-            newHost: serverHost, newWebPort: settings.serverWebPort,
-            loginEdited: loginEdited) == .forget
+            host: serverHost, webPort: settings.serverWebPort)
+        serverUsername = next.fields.username
+        serverPassword = next.fields.password
+        loginStash = next.stash
     }
     
     private func saveSettings() {
@@ -923,15 +959,12 @@ struct ServerConfigView: View {
 
         // ServerConfigView always edits the primary server. Backup is edited
         // via BackupServerConfigView — keeps the mapping one row → one field.
-        // A login untouched in this edit stays with the server it was saved
-        // for; it is not sent to a different address (bd 92bz.13).
-        let username = trimmedUsername
-        if settings.applyLoginCarry(for: .primary, newHost: trimmedHost, newWebPort: settings.serverWebPort,
-                                    loginEdited: loginEdited) == .keep {
-            settings.serverUsername = username
-            settings.serverPassword = serverPassword
-        }
+        // For a different server the fields hold only what the user typed
+        // for it (updateLoginForAddress); the old login is forgotten.
+        settings.applyLoginCarry(for: .primary, newHost: trimmedHost, newWebPort: settings.serverWebPort)
         settings.serverHost = trimmedHost
+        settings.serverUsername = serverUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.serverPassword = serverPassword
         settings.serverWebUseHTTPS = webUseHTTPS
         settings.serverAllowSelfSignedCert = webUseHTTPS ? allowSelfSignedCert : false
 
@@ -1042,7 +1075,7 @@ struct AdvancedConfigView: View {
                         .onChange(of: slimProtoPort) { _ in hasChanges = true }
                 }
                 
-                Text("Only change these if your LMS server uses non-standard ports.")
+                Text("Only change these if your LMS server uses non-standard ports. These are the primary server's ports. A different web port is a different server: changing it forgets the saved username and password.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -1097,8 +1130,10 @@ struct AdvancedConfigView: View {
     }
     
     private func loadCurrentSettings() {
-        webPort = String(settings.activeServerWebPort)
-        slimProtoPort = String(settings.activeServerSlimProtoPort)
+        // This screen saves to the primary server, so it shows the primary's
+        // ports, also while the backup is the active one (bd 92bz.13).
+        webPort = String(settings.serverWebPort)
+        slimProtoPort = String(settings.serverSlimProtoPort)
         connectionTimeout = settings.connectionTimeout
     }
     
@@ -1120,12 +1155,7 @@ struct AdvancedConfigView: View {
             return
         }
         
-        // Another web port on the same host is another server (bd 92bz.13).
-        settings.applyLoginCarry(for: .primary, newHost: settings.serverHost, newWebPort: webPortInt)
-        settings.serverWebPort = webPortInt
-        settings.serverSlimProtoPort = slimPortInt
-        settings.connectionTimeout = connectionTimeout
-        settings.saveSettings()
+        settings.saveAdvancedSettings(webPort: webPortInt, slimProtoPort: slimPortInt, connectionTimeout: connectionTimeout)
         hasChanges = false
         
         presentationMode.wrappedValue.dismiss()
@@ -1497,6 +1527,8 @@ struct BackupServerConfigView: View {
     @State private var hasChanges = false
     @State private var validationErrors: [String] = []
     @State private var showingConnectionTest = false
+    /// The login set aside while the address is a different server.
+    @State private var loginStash: ServerLoginFields?
 
     private var webPortInt: Int? { Int(backupWebPort) }
     private var slimPortInt: Int? { Int(backupSlimPort) }
@@ -1512,7 +1544,10 @@ struct BackupServerConfigView: View {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
-                    .onChange(of: backupHost) { _ in hasChanges = true }
+                    .onChange(of: backupHost) { _ in
+                        hasChanges = true
+                        updateLoginForAddress()
+                    }
                 
                 Text("Enter the IP address or hostname of your backup LMS server.")
                     .font(.caption)
@@ -1527,7 +1562,10 @@ struct BackupServerConfigView: View {
                         .textFieldStyle(RoundedBorderTextFieldStyle())
                         .keyboardType(.numberPad)
                         .frame(width: 80)
-                        .onChange(of: backupWebPort) { _ in hasChanges = true }
+                        .onChange(of: backupWebPort) { _ in
+                            hasChanges = true
+                            updateLoginForAddress()
+                        }
                 }
 
                 HStack {
@@ -1557,6 +1595,12 @@ struct BackupServerConfigView: View {
                 Text("Leave blank if your backup server doesn't require authentication.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                if let loginStash, !loginStash.username.isEmpty {
+                    Text("Different server: enter its login. The login saved for \(settings.backupServerHost) is not used for it.")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
 
                 if !backupUsername.isEmpty {
                     Button("Clear Credentials") {
@@ -1613,7 +1657,7 @@ struct BackupServerConfigView: View {
         }
         .onReceive(settings.$backupServerPassword) { password in
             // As in ServerConfigView: credentials read after a locked launch (GH #146).
-            guard !hasChanges, backupUsername.isEmpty, !settings.backupServerUsername.isEmpty else { return }
+            guard !hasChanges, loginStash == nil, backupUsername.isEmpty, !settings.backupServerUsername.isEmpty else { return }
             backupUsername = settings.backupServerUsername
             backupPassword = password
             DispatchQueue.main.async { hasChanges = false }
@@ -1651,8 +1695,22 @@ struct BackupServerConfigView: View {
         backupSlimPort = String(settings.backupServerSlimProtoPort)
         backupUsername = settings.backupServerUsername
         backupPassword = settings.backupServerPassword
+        loginStash = nil
         backupWebUseHTTPS = settings.backupServerWebUseHTTPS
         backupAllowSelfSignedCert = settings.backupServerAllowSelfSignedCert
+    }
+
+    /// As ServerConfigView.updateLoginForAddress, for host and web port. A
+    /// web port that is not a number yet leaves the fields as they are.
+    private func updateLoginForAddress() {
+        guard let webPortInt else { return }
+        let next = ServerLoginFields.endpointChanged(
+            fields: ServerLoginFields(username: backupUsername, password: backupPassword), stash: loginStash,
+            savedHost: settings.backupServerHost, savedWebPort: settings.backupServerWebPort,
+            host: backupHost, webPort: webPortInt)
+        backupUsername = next.fields.username
+        backupPassword = next.fields.password
+        loginStash = next.stash
     }
     
     private func saveSettings() {
@@ -1676,16 +1734,12 @@ struct BackupServerConfigView: View {
         }
         
         // See ServerConfigView.validateAndSave (bd 92bz.13).
-        let username = backupUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        let loginEdited = username != settings.backupServerUsername || backupPassword != settings.backupServerPassword
-        if settings.applyLoginCarry(for: .backup, newHost: trimmedHost, newWebPort: webPortInt,
-                                    loginEdited: loginEdited) == .keep {
-            settings.backupServerUsername = username
-            settings.backupServerPassword = backupPassword
-        }
+        settings.applyLoginCarry(for: .backup, newHost: trimmedHost, newWebPort: webPortInt)
         settings.backupServerHost = trimmedHost
         settings.backupServerWebPort = webPortInt
         settings.backupServerSlimProtoPort = slimPortInt
+        settings.backupServerUsername = backupUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.backupServerPassword = backupPassword
         settings.backupServerWebUseHTTPS = backupWebUseHTTPS
         settings.backupServerAllowSelfSignedCert = backupAllowSelfSignedCert
         settings.saveSettings()
@@ -1756,6 +1810,9 @@ struct ServerDiscoverySettingsView: View {
                             ServerDiscoveryRow(server: server) {
                                 selectServer(server)
                             }
+                            // One selection at a time: a slow reply for an
+                            // earlier tap must not overwrite a newer one.
+                            .disabled(discoveryManager.validatingServerID != nil)
                         }
                     }
                     .padding(.top)
@@ -1812,13 +1869,9 @@ struct ServerDiscoverySettingsView: View {
                 return
             }
 
-            // Save to settings. The stored login stays only when this is the
-            // server it was saved for (bd 92bz.13).
-            settings.applyLoginCarry(for: .primary, newHost: server.host, newWebPort: server.port)
-            settings.serverHost = server.host
-            settings.serverWebPort = server.port
-            settings.serverSlimProtoPort = 3483
-            settings.saveSettings()
+            // Save to settings. The stored login and HTTPS settings stay only
+            // when this is the server they were saved for (bd 92bz.13).
+            settings.selectDiscoveredServer(host: server.host, webPort: server.port)
 
             if validation == .needsSignIn && settings.serverUsername.isEmpty {
                 // Password-protected server and no login for it: lead the

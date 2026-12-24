@@ -20,6 +20,10 @@ class ServerDiscoveryManager: ObservableObject {
     // MARK: - Published State
     @Published var isDiscovering = false
     @Published var discoveredServers: [DiscoveredServer] = []
+    /// The server `validateServer` is checking now. A reply for any other
+    /// server (an earlier tap, or after `cancelValidation`) is dropped.
+    @Published private(set) var validatingServerID: UUID?
+    private var validationTask: URLSessionDataTask?
     
     // MARK: - Configuration
     private let logger = OSLog(subsystem: "com.lmsstream", category: "ServerDiscovery")
@@ -52,9 +56,17 @@ class ServerDiscoveryManager: ObservableObject {
     
     /// Stop discovery
     func stopDiscovery() {
+        cancelValidation()
         DispatchQueue.main.async {
             self.isDiscovering = false
         }
+    }
+
+    /// Drops a pending `validateServer`: its completion is not called. Main thread.
+    func cancelValidation() {
+        validationTask?.cancel()
+        validationTask = nil
+        validatingServerID = nil
     }
     
     enum ServerValidation: Equatable {
@@ -80,8 +92,11 @@ class ServerDiscoveryManager: ObservableObject {
         return .lms
     }
 
-    /// Validate a server is actually LMS
+    /// Validate a server is actually LMS. Call on the main thread. One check
+    /// at a time: a new call, `cancelValidation` or `stopDiscovery` drops the
+    /// pending one without calling its completion.
     func validateServer(_ server: DiscoveredServer, completion: @escaping (ServerValidation) -> Void) {
+        cancelValidation()
         guard let url = URL(string: "http://\(server.host):\(server.port)/jsonrpc.js") else {
             completion(.notLMS)
             return
@@ -104,13 +119,19 @@ class ServerDiscoveryManager: ObservableObject {
         request.httpBody = jsonData
         request.timeoutInterval = 3.0
         
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        validatingServerID = server.id
+        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             let statusCode = error == nil ? (response as? HTTPURLResponse)?.statusCode : nil
             let validation = Self.classifyValidation(statusCode: statusCode, data: data)
             DispatchQueue.main.async {
+                guard let self, self.validatingServerID == server.id else { return }
+                self.validatingServerID = nil
+                self.validationTask = nil
                 completion(validation)
             }
-        }.resume()
+        }
+        validationTask = task
+        task.resume()
     }
     
     // MARK: - Private Discovery Implementation

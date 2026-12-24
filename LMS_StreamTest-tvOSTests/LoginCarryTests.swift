@@ -6,9 +6,8 @@ import Foundation
 /// must not be sent to another one.
 struct LoginCarryTests {
 
-    private func carry(to host: String, _ port: Int, loginEdited: Bool = false) -> SettingsManager.LoginCarry {
-        SettingsManager.loginCarry(savedHost: "nas.local", savedWebPort: 9000,
-                                   newHost: host, newWebPort: port, loginEdited: loginEdited)
+    private func carry(to host: String, _ port: Int) -> SettingsManager.LoginCarry {
+        SettingsManager.loginCarry(savedHost: "nas.local", savedWebPort: 9000, newHost: host, newWebPort: port)
     }
 
     @Test func sameServerKeepsTheLogin() {
@@ -28,22 +27,56 @@ struct LoginCarryTests {
         #expect(carry(to: " nas.local ", 9000) == .keep)
     }
 
-    @Test func aLoginTypedInTheSameEditIsKept() {
-        #expect(carry(to: "192.168.1.8", 9000, loginEdited: true) == .keep)
-        #expect(carry(to: "nas.local", 9010, loginEdited: true) == .keep)
-    }
-
     @Test func firstServerAfterResetForgetsALeftoverLogin() {
         // No saved server (fresh install, the Keychain survived a reinstall).
         #expect(SettingsManager.loginCarry(savedHost: "", savedWebPort: 9000,
-                                           newHost: "nas.local", newWebPort: 9000, loginEdited: false) == .forget)
+                                           newHost: "nas.local", newWebPort: 9000) == .forget)
     }
 
     /// GH #146: empty fields after a locked launch, same server: the edit
-    /// keeps the login, and the save then leaves the Keychain item alone.
+    /// keeps the login, the save leaves the Keychain item alone, and the
+    /// record of which server it belongs to stays.
     @Test func unreadableKeychainOnTheSameServerIsLeftAlone() {
         #expect(carry(to: "nas.local", 9000) == .keep)
         #expect(SettingsManager.credentialWrite(username: "", unreadable: true) == .keep)
+        #expect(SettingsManager.loginEndpointRecord(after: .keep, succeeded: true,
+                                                    recorded: "nas.local:9000", endpoint: "nas.local:9000") == "nas.local:9000")
+        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "nas.local", webPort: 9000) == .use)
+    }
+}
+
+/// bd 92bz.13: the Keychain login is bound to the server it was saved for.
+struct StoredLoginBindingTests {
+
+    @Test func loginRecordedForThisServerIsUsed() {
+        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "NAS.local ", webPort: 9000) == .use)
+    }
+
+    @Test func loginRecordedForAnotherServerIsDiscarded() {
+        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "192.168.1.8", webPort: 9000) == .discard)
+        #expect(SettingsManager.storedLoginUse(recordedEndpoint: "nas.local:9000", host: "nas.local", webPort: 9010) == .discard)
+    }
+
+    /// Upgrade: a login saved before the record existed is kept.
+    @Test func loginWithoutARecordIsAdopted() {
+        #expect(SettingsManager.storedLoginUse(recordedEndpoint: nil, host: "nas.local", webPort: 9000) == .adopt)
+    }
+
+    @Test func recordFollowsASuccessfulSaveOrDelete() {
+        #expect(SettingsManager.loginEndpointRecord(after: .save, succeeded: true, recorded: "a:9000", endpoint: "b:9000") == "b:9000")
+        #expect(SettingsManager.loginEndpointRecord(after: .delete, succeeded: true, recorded: "a:9000", endpoint: "b:9000") == nil)
+    }
+
+    /// A failed delete leaves the old server's item in the Keychain: the
+    /// record still names the old server, so the next launch discards it.
+    @Test func failedDeleteKeepsTheOldRecordAndTheItemIsDiscardedAtLaunch() {
+        let record = SettingsManager.loginEndpointRecord(after: .delete, succeeded: false, recorded: "a:9000", endpoint: "b:9000")
+        #expect(record == "a:9000")
+        #expect(SettingsManager.storedLoginUse(recordedEndpoint: record, host: "b", webPort: 9000) == .discard)
+    }
+
+    @Test func failedSaveKeepsTheOldRecord() {
+        #expect(SettingsManager.loginEndpointRecord(after: .save, succeeded: false, recorded: "a:9000", endpoint: "b:9000") == "a:9000")
     }
 }
 
