@@ -174,13 +174,9 @@ private struct ServerStep: View {
     @State private var host = ""
     @State private var webPort = "9000"
     @State private var slimProtoPort = "3483"
-    @State private var username = ""
-    @State private var password = ""
-    @State private var useHTTPS = false
-    @State private var allowSelfSignedCert = false
+    /// Login fields and HTTPS toggles, with the saved server they are for.
+    @State private var login = ServerEditorLogin()
     @State private var errors: [String] = []
-    /// The login set aside while the address is a different server.
-    @State private var loginStash: ServerLoginFields?
 
     var body: some View {
         Form {
@@ -202,28 +198,28 @@ private struct ServerStep: View {
             }
 
             Section {
-                TextField("Username", text: $username)
+                TextField("Username", text: $login.fields.username)
                     .textContentType(.username)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
                     .accessibilityIdentifier("onboarding.username")
-                SecureField("Password", text: $password)
+                SecureField("Password", text: $login.fields.password)
                     .textContentType(.password)
                     .accessibilityIdentifier("onboarding.password")
             } header: {
                 Text("Password")
             } footer: {
-                if let loginStash, !loginStash.username.isEmpty {
-                    Text("Different server: enter its login. The login saved for \(settings.serverHost) is not used for it.")
+                if login.savedLoginIsSetAside {
+                    Text("Different server: enter its login. The login saved for \(login.saved.host) is not used for it.")
                 } else {
                     Text("Only if your server asks for a username and password. Most servers do not.")
                 }
             }
 
             Section {
-                Toggle("Use HTTPS", isOn: $useHTTPS)
-                Toggle("Allow Self-Signed Certificate", isOn: $allowSelfSignedCert)
-                    .disabled(!useHTTPS)
+                Toggle("Use HTTPS", isOn: $login.transport.useHTTPS)
+                Toggle("Allow Self-Signed Certificate", isOn: $login.transport.allowSelfSignedCert)
+                    .disabled(!login.transport.useHTTPS)
             } header: {
                 Text("HTTPS")
             } footer: {
@@ -254,6 +250,10 @@ private struct ServerStep: View {
         .dismissesKeyboardOnScroll()
         .onChange(of: host) { _ in updateLoginForAddress() }
         .onChange(of: webPort) { _ in updateLoginForAddress() }
+        .onReceive(settings.objectWillChange) { _ in
+            // As in ServerConfigView: the saved server changed elsewhere.
+            DispatchQueue.main.async { syncWithSavedServer() }
+        }
         .onAppear {
             load()
             discovery.startDiscovery()
@@ -324,16 +324,8 @@ private struct ServerStep: View {
     }
 
     private func select(_ server: DiscoveredServer) {
-        // Discovery reports the plain HTTP port: a different server starts
-        // without the saved server's HTTPS settings (bd 92bz.13).
-        if !SettingsManager.isSameServer(host: server.host, webPort: server.port,
-                                         asHost: settings.serverHost, webPort: settings.serverWebPort) {
-            useHTTPS = false
-            allowSelfSignedCert = false
-        } else {
-            useHTTPS = settings.serverWebUseHTTPS
-            allowSelfSignedCert = settings.serverAllowSelfSignedCert
-        }
+        // The login and the HTTPS settings follow the address
+        // (updateLoginForAddress), as when it is typed.
         host = server.host
         webPort = String(server.port)
     }
@@ -344,27 +336,22 @@ private struct ServerStep: View {
         host = settings.serverHost
         webPort = String(settings.serverWebPort)
         slimProtoPort = String(settings.serverSlimProtoPort)
-        let login = ServerLoginFields.prefill(savedHost: settings.serverHost, username: settings.serverUsername,
-                                              password: settings.serverPassword)
-        username = login.username
-        password = login.password
-        loginStash = nil
-        useHTTPS = settings.serverWebUseHTTPS
-        allowSelfSignedCert = settings.serverAllowSelfSignedCert
+        login = ServerEditorLogin(saved: .primary(settings))
     }
 
-    /// Empties the login fields when the address becomes a different server
-    /// than the saved one (bd 92bz.13). A web port that is not a number yet
-    /// leaves the fields as they are.
+    /// Empties the login fields and turns HTTPS off when the address becomes
+    /// a different server than the saved one, and brings both back with the
+    /// saved address (bd 92bz.13). A web port that is not a number yet
+    /// leaves them as they are.
     private func updateLoginForAddress() {
         guard let webPortInt = Int(webPort) else { return }
-        let next = ServerLoginFields.endpointChanged(
-            fields: ServerLoginFields(username: username, password: password), stash: loginStash,
-            savedHost: settings.serverHost, savedWebPort: settings.serverWebPort,
-            host: host, webPort: webPortInt)
-        username = next.fields.username
-        password = next.fields.password
-        loginStash = next.stash
+        login.endpointChanged(host: host, webPort: webPortInt)
+    }
+
+    private func syncWithSavedServer() {
+        var next = login
+        next.savedChanged(to: .primary(settings), formHost: host, formWebPort: Int(webPort))
+        if next != login { login = next }
     }
 
     private func validateAndContinue() {
@@ -386,14 +373,15 @@ private struct ServerStep: View {
 
         // For a different server the fields hold only what the user typed
         // for it (updateLoginForAddress); the old login is forgotten.
+        let fields = login.login(forHost: trimmedHost, webPort: webPortInt)
         settings.applyLoginCarry(for: .primary, newHost: trimmedHost, newWebPort: webPortInt)
         settings.serverHost = trimmedHost
         settings.serverWebPort = webPortInt
         settings.serverSlimProtoPort = slimPortInt
-        settings.serverUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.serverPassword = password
-        settings.serverWebUseHTTPS = useHTTPS
-        settings.serverAllowSelfSignedCert = useHTTPS ? allowSelfSignedCert : false
+        settings.serverUsername = fields.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.serverPassword = fields.password
+        settings.serverWebUseHTTPS = login.transport.useHTTPS
+        settings.serverAllowSelfSignedCert = login.transport.useHTTPS ? login.transport.allowSelfSignedCert : false
         settings.saveSettings()   // credentials go to the Keychain
 
         onNext()

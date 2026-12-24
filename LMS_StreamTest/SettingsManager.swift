@@ -481,7 +481,6 @@ class SettingsManager: ObservableObject {
         // Load CBass-specific buffer settings
         flacBufferSeconds = UserDefaults.standard.object(forKey: Keys.flacBufferSeconds) as? Int ?? 15
         networkBufferKB = UserDefaults.standard.object(forKey: Keys.networkBufferKB) as? Int ?? 512
-        isConfigured = UserDefaults.standard.bool(forKey: Keys.isConfigured)
         showFallbackSettingsButton = UserDefaults.standard.object(forKey: Keys.showFallbackSettingsButton) as? Bool ?? true
         backupServerHost = UserDefaults.standard.string(forKey: Keys.backupServerHost) ?? ""
         backupServerWebPort = UserDefaults.standard.object(forKey: Keys.backupServerWebPort) as? Int ?? 9000
@@ -527,6 +526,11 @@ class SettingsManager: ObservableObject {
         }
 
         loadStoredLogins()
+
+        // Published last: ContentView connects when this turns true, and
+        // must find the servers and logins already loaded (this load runs
+        // again when a store unreadable at launch becomes readable).
+        isConfigured = UserDefaults.standard.bool(forKey: Keys.isConfigured)
 
         os_log(.info, log: logger, "Settings loaded - Host: %{public}s, Player: %{public}s, Configured: %{public}s, Format: %{public}s, AppOpenRecovery: %{public}s",
                serverHost, playerName, isConfigured ? "YES" : "NO", audioFormat.displayName, enableAppOpenRecovery ? "ON" : "OFF")

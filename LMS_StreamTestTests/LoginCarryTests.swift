@@ -217,6 +217,181 @@ struct ServerLoginFieldsTests {
     }
 }
 
+/// The login + HTTPS part of the three server editors.
+struct ServerEditorLoginTests {
+
+    private let https = ServerEditorLogin.Transport(useHTTPS: true, allowSelfSignedCert: true)
+    private let plain = ServerEditorLogin.Transport()
+    private let savedLogin = ServerLoginFields(username: "eric", password: "old-secret")
+
+    private func saved(webPort: Int = 9000, login: ServerLoginFields? = nil,
+                       transport: ServerEditorLogin.Transport? = nil) -> ServerEditorLogin.Saved {
+        .init(host: "home.example", webPort: webPort, login: login ?? savedLogin, transport: transport ?? https)
+    }
+
+    private func editor() -> ServerEditorLogin { ServerEditorLogin(saved: saved()) }
+
+    @Test func opensWithTheSavedLoginAndTransport() {
+        #expect(editor().fields == savedLogin)
+        #expect(editor().transport == https)
+        #expect(!editor().savedLoginIsSetAside)
+    }
+
+    // MARK: B2: login and HTTPS settings travel together
+
+    @Test func leavingTheSavedServerEmptiesTheLoginAndTurnsHTTPSOff() {
+        var form = editor()
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        #expect(form.fields.isEmpty)
+        #expect(form.transport == plain)
+        #expect(form.savedLoginIsSetAside)
+    }
+
+    /// Saved server uses HTTPS + login; pick another one; type the saved
+    /// address back: the login returns with HTTPS, not over plain HTTP.
+    @Test func comingBackRestoresTheLoginWithItsHTTPSSettings() {
+        var form = editor()
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        form.endpointChanged(host: "home.example", webPort: 9001)   // still another server
+        #expect(form.fields.isEmpty)
+        form.endpointChanged(host: "HOME.example ", webPort: 9000)
+        #expect(form.fields == savedLogin)
+        #expect(form.transport == https)
+        #expect(!form.savedLoginIsSetAside)
+    }
+
+    /// The set-aside login never returns with weaker settings than it was
+    /// saved with, also if the toggles were changed for the other server.
+    @Test func aRestoredLoginIgnoresTogglesSetForTheOtherServer() {
+        var form = ServerEditorLogin(saved: saved(transport: .init(useHTTPS: true, allowSelfSignedCert: false)))
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        form.transport = .init(useHTTPS: true, allowSelfSignedCert: true)
+        form.endpointChanged(host: "home.example", webPort: 9000)
+        #expect(form.fields == savedLogin)
+        #expect(form.transport == .init(useHTTPS: true, allowSelfSignedCert: false))
+    }
+
+    @Test func aLoginTypedMeanwhileStaysAndGetsTheSavedHTTPSSettings() {
+        var form = editor()
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        form.fields = ServerLoginFields(username: "typed", password: "new")
+        form.endpointChanged(host: "home.example", webPort: 9000)
+        #expect(form.fields == ServerLoginFields(username: "typed", password: "new"))
+        #expect(form.transport == https)
+    }
+
+    @Test func aLoginAndTogglesTypedMeanwhileBothStay() {
+        var form = editor()
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        form.fields = ServerLoginFields(username: "typed", password: "new")
+        form.transport = .init(useHTTPS: true, allowSelfSignedCert: false)
+        form.endpointChanged(host: "home.example", webPort: 9000)
+        #expect(form.fields.username == "typed")
+        #expect(form.transport == .init(useHTTPS: true, allowSelfSignedCert: false))
+    }
+
+    /// A toggle the user changed on this form is kept when the address changes.
+    @Test func aToggleChangedBeforeLeavingIsKept() {
+        var form = ServerEditorLogin(saved: saved(transport: plain))
+        form.transport.useHTTPS = true
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        #expect(form.fields.isEmpty)
+        #expect(form.transport.useHTTPS)
+    }
+
+    @Test func withoutASavedServerNothingMoves() {
+        var form = ServerEditorLogin(saved: .init(host: "", webPort: 9000, login: savedLogin, transport: plain))
+        #expect(form.fields.isEmpty, "a login without a server is not prefilled")
+        form.fields = ServerLoginFields(username: "typed", password: "new")
+        form.transport.useHTTPS = true
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        #expect(form.fields.username == "typed")
+        #expect(form.transport.useHTTPS)
+        #expect(form.login(forHost: "other.example", webPort: 9000).username == "typed")
+    }
+
+    // MARK: B1: the saved server changes under an open editor
+
+    @Test func theLoginIsUsedForTheServerItWasFilledInFor() {
+        #expect(editor().login(forHost: "home.example", webPort: 9000) == savedLogin)
+    }
+
+    /// The web port was changed elsewhere and the editor did not notice.
+    @Test func aPrefilledLoginIsNotUsedForAnotherDestination() {
+        #expect(editor().login(forHost: "home.example", webPort: 9001).isEmpty)
+        #expect(editor().login(forHost: "other.example", webPort: 9000).isEmpty)
+    }
+
+    @Test func aLoginTypedForTheDestinationIsUsed() {
+        var form = editor()
+        form.fields = ServerLoginFields(username: "typed", password: "new")
+        #expect(form.login(forHost: "home.example", webPort: 9001).username == "typed")
+
+        form = editor()
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        form.fields = ServerLoginFields(username: "typed", password: "new")
+        #expect(form.login(forHost: "other.example", webPort: 9000).username == "typed")
+    }
+
+    /// Advanced (or another window) moved the saved server to another web
+    /// port and the manager forgot the login: the editor's prefilled fields
+    /// are emptied.
+    @Test func anUntouchedEditorFollowsAChangedSavedServer() {
+        var form = editor()
+        form.savedChanged(to: saved(webPort: 9001, login: ServerLoginFields(), transport: https),
+                          formHost: "home.example", formWebPort: 9001)
+        #expect(form.fields.isEmpty)
+        #expect(!form.savedLoginIsSetAside)
+        #expect(form.login(forHost: "home.example", webPort: 9001).isEmpty)
+    }
+
+    /// The saved server became another one with its own login while the
+    /// form still shows the old address: that login is not shown for it.
+    @Test func aNewSavedLoginIsNotShownForTheOldAddress() {
+        var form = editor()
+        let other = ServerEditorLogin.Saved(host: "other.example", webPort: 9000,
+                                            login: ServerLoginFields(username: "bob", password: "pw"), transport: plain)
+        form.savedChanged(to: other, formHost: "home.example", formWebPort: 9000)
+        #expect(form.fields.isEmpty)
+        #expect(form.savedLoginIsSetAside)
+        #expect(form.login(forHost: "home.example", webPort: 9000).isEmpty)
+
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        #expect(form.fields.username == "bob")
+    }
+
+    @Test func whatTheUserTypedSurvivesAChangedSavedServer() {
+        var form = editor()
+        form.fields = ServerLoginFields(username: "typed", password: "new")
+        form.transport = .init(useHTTPS: true, allowSelfSignedCert: false)
+        form.savedChanged(to: saved(webPort: 9001, login: ServerLoginFields(), transport: plain),
+                          formHost: "home.example", formWebPort: 9001)
+        #expect(form.fields.username == "typed")
+        #expect(form.transport == .init(useHTTPS: true, allowSelfSignedCert: false))
+    }
+
+    /// GH #146: the login is read after a locked launch while the editor
+    /// is open and untouched.
+    @Test func aLoginReadAfterUnlockFillsAnUntouchedEditor() {
+        var form = ServerEditorLogin(saved: saved(login: ServerLoginFields()))
+        form.savedChanged(to: saved(), formHost: "home.example", formWebPort: 9000)
+        #expect(form.fields == savedLogin)
+
+        var typed = ServerEditorLogin(saved: saved(login: ServerLoginFields()))
+        typed.fields = ServerLoginFields(username: "typed", password: "new")
+        typed.savedChanged(to: saved(), formHost: "home.example", formWebPort: 9000)
+        #expect(typed.fields.username == "typed")
+    }
+
+    @Test func anUnchangedSavedServerChangesNothing() {
+        var form = editor()
+        form.endpointChanged(host: "other.example", webPort: 9000)
+        let before = form
+        form.savedChanged(to: saved(), formHost: "other.example", formWebPort: 9000)
+        #expect(form == before)
+    }
+}
+
 /// A Keychain under its own service name, so these tests never touch the
 /// app's real logins. Can fail deletes and reads like a locked phone.
 private final class TestKeychain: KeychainManager {
@@ -419,6 +594,56 @@ final class LoginCarryKeychainTests: XCTestCase {
 
         XCTAssertNil(keychain.load(for: .backup))
         XCTAssertEqual(keychain.load(for: .primary)?.username, "carry-test-user")
+    }
+
+    // MARK: Saved server changed under an open editor
+
+    /// Server Config is open with the login prefilled; the web port is
+    /// changed elsewhere (Advanced in another window). Test Connection goes
+    /// to the new port and Save binds to it: neither may use the old login.
+    @MainActor   // settings are published to the running app's views
+    func testEditorOpenWhileTheWebPortChangesSendsAndSavesNoLogin() async {
+        URLProtocol.registerClass(HeaderCapture.self)
+        defer { URLProtocol.unregisterClass(HeaderCapture.self) }
+        settings.applyLoginCarry(for: .primary, newHost: HeaderCapture.host, newWebPort: 9000)
+        settings.serverHost = HeaderCapture.host
+        settings.serverUsername = "carry-test-user"
+        settings.serverPassword = "carry-test-pass"
+        settings.saveSettings()
+
+        // The editor opens (ServerConfigView.onAppear) and stays as it is.
+        let editor = ServerEditorLogin(saved: .primary(settings))
+        let typedHost = settings.serverHost
+        XCTAssertEqual(editor.fields.username, "carry-test-user", "precondition: prefilled")
+
+        // Control: on the unchanged server the prefilled login is sent.
+        func testConnectionAsTheEditorDoes() async {
+            let webPort = settings.serverWebPort
+            let fields = editor.login(forHost: typedHost, webPort: webPort)
+            HeaderCapture.reset()
+            _ = await settings.testConnection(
+                host: typedHost, webPort: webPort, slimProtoPort: settings.serverSlimProtoPort,
+                webUseHTTPS: editor.transport.useHTTPS, allowSelfSignedCert: false,
+                authHeader: SettingsManager.generateAuthHeader(username: fields.username, password: fields.password))
+        }
+        await testConnectionAsTheEditorDoes()
+        XCTAssertNotNil(HeaderCapture.authorization, "control: same server, login sent")
+
+        settings.saveAdvancedSettings(webPort: 9001, slimProtoPort: 3483, connectionTimeout: 10)   // elsewhere
+
+        await testConnectionAsTheEditorDoes()
+        XCTAssertEqual(HeaderCapture.requests, 1, "precondition: the test request was captured")
+        XCTAssertNil(HeaderCapture.authorization, "the old login does not go to the new port")
+
+        // Save, as ServerConfigView.validateAndSave does.
+        let fields = editor.login(forHost: typedHost, webPort: settings.serverWebPort)
+        settings.applyLoginCarry(for: .primary, newHost: typedHost, newWebPort: settings.serverWebPort)
+        settings.serverHost = typedHost
+        settings.serverUsername = fields.username
+        settings.serverPassword = fields.password
+        settings.saveSettings()
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertNil(keychain.load(for: .primary), "the old login is not bound to the new port")
     }
 
     // MARK: Advanced Settings
