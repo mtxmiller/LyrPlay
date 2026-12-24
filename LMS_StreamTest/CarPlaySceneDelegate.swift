@@ -24,6 +24,15 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private var cachedRandomReleases: [Album] = []
     private var cachedPlaylists: [Playlist] = []
 
+    // One Home load at a time may touch the caches and the template (bd 92bz.9).
+    private var homeRefresh = CarPlayHomeRefresh()
+    private var homeRefreshStartTime: CFAbsoluteTime = 0
+    /// Thumbnails already asked for by the current load ("part-albumID").
+    private var homeArtworkRequested: Set<String> = []
+    /// The image rows on Home now; thumbnails are set on these in place.
+    private weak var homeNewMusicRow: CPListImageRowItem?
+    private weak var homeRandomReleasesRow: CPListImageRowItem?
+
     // Connection observer for event-driven data loading
     private var connectionObserver: NSObjectProtocol?
     private var hasLoadedData = false
@@ -202,6 +211,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         sessionConfiguration = nil
         refreshableLists = []
         hasLoadedData = false
+        homeRefresh.invalidate()  // replies still on their way belong to this session
         os_log(.info, log: logger, "  ✅ Interface controller cleared")
         os_log(.info, log: logger, "🚗 CARPLAY DISCONNECTED")
     }
@@ -1558,84 +1568,117 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         return CPListTemplate(title: "LyrPlay", sections: [section])
     }
 
-    /// Two-phase home data loading:
-    /// Fetch metadata + artwork together, then show template once (fully loaded).
-    /// With 200x200 thumbnails this completes in ~1s on LAN — no placeholder flash.
+    /// Home data loading (bd 92bz.9): rows are shown as soon as the three
+    /// metadata replies are in, thumbnails are set on the rows as they arrive.
+    /// Main thread only. `CarPlayHomeRefresh` decides what each reply may do;
+    /// a reply for an older load touches neither the caches nor the template.
     private func refreshHomeTemplateData() {
-        let fetchStartTime = CFAbsoluteTimeGetCurrent()
-        os_log(.info, log: logger, "🔄 Fetching metadata + artwork for CarPlay home")
+        let refreshID = homeRefresh.begin()
+        homeRefreshStartTime = CFAbsoluteTimeGetCurrent()
+        homeArtworkRequested = []
+        os_log(.info, log: logger, "🔄 Fetching metadata for CarPlay home (load %d)", refreshID)
 
-        let metadataGroup = DispatchGroup()
-
-        // Fetch metadata (fast JSON-RPC)
-        metadataGroup.enter()
+        // Fetch metadata (fast JSON-RPC). Completions arrive on main.
         fetchAlbumMetadata(sort: "new") { [weak self] albums in
-            self?.cachedNewMusic = albums
-            metadataGroup.leave()
+            self?.homeMetadataArrived(.newMusic, isEmpty: albums.isEmpty, refreshID: refreshID) {
+                self?.cachedNewMusic = albums
+            }
         }
 
-        metadataGroup.enter()
         fetchAlbumMetadata(sort: "random") { [weak self] albums in
-            self?.cachedRandomReleases = albums
-            metadataGroup.leave()
+            self?.homeMetadataArrived(.randomReleases, isEmpty: albums.isEmpty, refreshID: refreshID) {
+                self?.cachedRandomReleases = albums
+            }
         }
 
-        metadataGroup.enter()
         fetchPlaylists { [weak self] playlists in
-            self?.cachedPlaylists = playlists
-            metadataGroup.leave()
+            self?.homeMetadataArrived(.playlists, isEmpty: playlists.isEmpty, refreshID: refreshID) {
+                self?.cachedPlaylists = playlists
+            }
         }
 
-        DispatchQueue.global().async { [weak self] in
-            let metaResult = metadataGroup.wait(timeout: .now() + 5.0)
-
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
             guard let self = self else { return }
+            let haveContent = !(self.cachedNewMusic.isEmpty && self.cachedRandomReleases.isEmpty && self.cachedPlaylists.isEmpty)
+            let action = self.homeRefresh.metadataDeadlinePassed(id: refreshID, haveContent: haveContent)
+            if action == .showError {
+                os_log(.error, log: self.logger, "⚠️ Metadata fetch timed out - showing error")
+            } else if action == .showRows {
+                os_log(.info, log: self.logger, "⚠️ Metadata fetch timed out - showing what we have")
+            }
+            self.applyHomeRefreshAction(action, refreshID: refreshID)
+        }
+    }
 
-            if metaResult == .timedOut {
-                DispatchQueue.main.async {
-                    if self.cachedNewMusic.isEmpty && self.cachedRandomReleases.isEmpty && self.cachedPlaylists.isEmpty {
-                        os_log(.error, log: self.logger, "⚠️ Metadata fetch timed out - showing error")
-                        self.showConnectionError()
-                        return
-                    }
+    private func homeMetadataArrived(_ part: CarPlayHomeRefresh.Part, isEmpty: Bool, refreshID: Int, store: () -> Void) {
+        let action = homeRefresh.metadataArrived(part, isEmpty: isEmpty, id: refreshID)
+        guard action != .ignore else { return }
+        store()
+        applyHomeRefreshAction(action, refreshID: refreshID)
+    }
+
+    private func applyHomeRefreshAction(_ action: CarPlayHomeRefresh.Action, refreshID: Int) {
+        switch action {
+        case .ignore, .store:
+            break
+        case .showRows:
+            os_log(.info, log: logger, "✅ Home rows shown %.3fs after the load started",
+                   CFAbsoluteTimeGetCurrent() - homeRefreshStartTime)
+            updateHomeTemplateWithData()
+            loadHomeArtwork(refreshID: refreshID)
+        case .showError:
+            showConnectionError()
+        }
+    }
+
+    /// Fetches the thumbnails the shown rows still lack (200x200, ~1s on LAN).
+    private func loadHomeArtwork(refreshID: Int) {
+        let settings = SettingsManager.shared
+        let rows: [(CarPlayHomeRefresh.Part, [Album])] = [(.newMusic, cachedNewMusic), (.randomReleases, cachedRandomReleases)]
+        for (part, albums) in rows {
+            for (index, album) in albums.enumerated() where album.artwork == nil {
+                guard homeArtworkRequested.insert("\(part)-\(album.id)").inserted else { continue }
+                loadSingleArtwork(album: album, settings: settings) { [weak self] image in
+                    guard let image = image else { return }
+                    self?.homeThumbnailArrived(image, part: part, index: index, album: album, refreshID: refreshID)
                 }
             }
+        }
+    }
 
-            // Now load all artwork (200x200 thumbnails, ~1s on LAN)
-            let artworkGroup = DispatchGroup()
-            let settings = SettingsManager.shared
+    private func homeThumbnailArrived(_ image: UIImage, part: CarPlayHomeRefresh.Part, index: Int, album: Album, refreshID: Int) {
+        let albums = part == .newMusic ? cachedNewMusic : cachedRandomReleases
+        guard index < albums.count, albums[index].id == album.id else { return }
+        let action = homeRefresh.thumbnailArrived(for: part, id: refreshID)
+        guard action != .ignore else { return }
 
-            for (index, album) in self.cachedNewMusic.enumerated() {
-                artworkGroup.enter()
-                self.loadSingleArtwork(album: album, settings: settings) { [weak self] image in
-                    if let self = self, let image = image, index < self.cachedNewMusic.count {
-                        self.cachedNewMusic[index] = Album(id: album.id, name: album.name, artist: album.artist, artworkTrackId: album.artworkTrackId, artwork: image)
-                    }
-                    artworkGroup.leave()
-                }
+        let withArtwork = Album(id: album.id, name: album.name, artist: album.artist, artworkTrackId: album.artworkTrackId, artwork: image)
+        if part == .newMusic {
+            cachedNewMusic[index] = withArtwork
+        } else {
+            cachedRandomReleases[index] = withArtwork
+        }
+
+        // Thumbnails that land close together share one update per row.
+        if action == .storeAndScheduleUpdate {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.updateHomeRowImages(refreshID: refreshID)
             }
+        }
+    }
 
-            for (index, album) in self.cachedRandomReleases.enumerated() {
-                artworkGroup.enter()
-                self.loadSingleArtwork(album: album, settings: settings) { [weak self] image in
-                    if let self = self, let image = image, index < self.cachedRandomReleases.count {
-                        self.cachedRandomReleases[index] = Album(id: album.id, name: album.name, artist: album.artist, artworkTrackId: album.artworkTrackId, artwork: image)
-                    }
-                    artworkGroup.leave()
-                }
-            }
-
-            let artResult = artworkGroup.wait(timeout: .now() + 6.0)
-
-            DispatchQueue.main.async {
-                let elapsed = CFAbsoluteTimeGetCurrent() - fetchStartTime
-                if artResult == .timedOut {
-                    os_log(.info, log: self.logger, "🎨 Artwork timed out after %.3fs - showing what we have", elapsed)
-                } else {
-                    os_log(.info, log: self.logger, "✅ Metadata + artwork loaded in %.3fs", elapsed)
-                }
-                self.updateHomeTemplateWithData()
-            }
+    /// Sets the thumbnails on the rows already on screen (no section rebuild).
+    private func updateHomeRowImages(refreshID: Int) {
+        let parts = homeRefresh.takeRowsNeedingImages(id: refreshID)
+        if parts.contains(.newMusic) {
+            homeNewMusicRow?.update(albumGridImages(cachedNewMusic))
+        }
+        if parts.contains(.randomReleases) {
+            homeRandomReleasesRow?.update(albumGridImages(cachedRandomReleases))
+        }
+        if !parts.isEmpty {
+            os_log(.info, log: logger, "🎨 Home thumbnails updated %.3fs after the load started",
+                   CFAbsoluteTimeGetCurrent() - homeRefreshStartTime)
         }
     }
 
@@ -1660,12 +1703,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         items.append(resumeItem)
 
         // Add New Music row if we have albums
-        if let newMusicRow = buildAlbumImageRow(cachedNewMusic, title: "New Music") {
+        let newMusicRow = buildAlbumImageRow(cachedNewMusic, title: "New Music")
+        homeNewMusicRow = newMusicRow
+        if let newMusicRow = newMusicRow {
             items.append(newMusicRow)
         }
 
         // Add Random Releases row if we have albums
-        if let randomRow = buildAlbumImageRow(cachedRandomReleases, title: "Random Releases") {
+        let randomRow = buildAlbumImageRow(cachedRandomReleases, title: "Random Releases")
+        homeRandomReleasesRow = randomRow
+        if let randomRow = randomRow {
             items.append(randomRow)
         }
 
@@ -1873,20 +1920,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func buildAlbumImageRow(_ albums: [Album], title: String) -> CPListImageRowItem? {
         guard !albums.isEmpty else { return nil }
 
-        // Create grid images (up to 6 items for CPListImageRowItem)
-        // Render each image into a new bitmap context to ensure unique UIImage instances
-        let gridImages = albums.prefix(6).map { album -> UIImage in
-            if let artwork = album.artwork {
-                // Render into a new graphics context to create a fresh UIImage
-                let renderer = UIGraphicsImageRenderer(size: artwork.size)
-                return renderer.image { context in
-                    artwork.draw(at: .zero)
-                }
-            }
-            return createPlaceholderImage()
-        }
-
-        let imageRowItem = CPListImageRowItem(text: title, images: gridImages)
+        let imageRowItem = CPListImageRowItem(text: title, images: albumGridImages(albums))
 
         // Set up tap handler for each image
         imageRowItem.listImageRowHandler = { [weak self] (item: CPListImageRowItem, index: Int, completion: @escaping () -> Void) in
@@ -1909,6 +1943,22 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         return imageRowItem
+    }
+
+    /// The images of an album row: artwork where loaded, a placeholder otherwise.
+    private func albumGridImages(_ albums: [Album]) -> [UIImage] {
+        // Create grid images (up to 6 items for CPListImageRowItem)
+        // Render each image into a new bitmap context to ensure unique UIImage instances
+        return albums.prefix(6).map { album -> UIImage in
+            if let artwork = album.artwork {
+                // Render into a new graphics context to create a fresh UIImage
+                let renderer = UIGraphicsImageRenderer(size: artwork.size)
+                return renderer.image { context in
+                    artwork.draw(at: .zero)
+                }
+            }
+            return createPlaceholderImage()
+        }
     }
 
     private func buildPlaylistImageRow(_ playlists: [Playlist]) -> CPListImageRowItem? {
