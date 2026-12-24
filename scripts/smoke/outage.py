@@ -72,6 +72,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | C4 | slow link (bd xrvg), `-Lifeboat 2`, saved copies cleared first: three times the song's bitrate until a copy download starts (held until the queue is 25s ahead), then half of it for 40s, then uncapped | the app holds the downloads once the queue drains (app log), no new download starts meanwhile; released within 30s of the cap lifting and the suspended copy completes within 60s |
 """
 import glob
+import hashlib
 import json
 import re
 import shutil
@@ -1113,8 +1114,16 @@ APP_SERVER = f"{smoke.LMS_HOST}:{os.environ.get('LYRPLAY_APP_SLIM_PORT', os.envi
 
 
 def server_folder_name(server):
-    """LifeboatCache.folderName(for:): all but letters and digits percent-encoded, + ".server"."""
-    return "".join(c if c.isalnum() else "".join(f"%{b:02X}" for b in c.encode()) for c in server) + ".server"
+    """LifeboatCache.folderName(for:): all but letters and digits percent-encoded, + ".server";
+    over 255 bytes, the first 160 characters (no cut escape) + "~" + SHA-256 of the server."""
+    encoded = "".join(c if c.isascii() and c.isalnum() else "".join(f"%{b:02X}" for b in c.encode()) for c in server)
+    if len(encoded) + len(".server") <= 255:
+        return encoded + ".server"
+    start = encoded[:160]
+    cut = start.rfind("%")
+    if cut != -1 and len(start) - cut < 3:
+        start = start[:cut]
+    return start + "~" + hashlib.sha256(server.encode()).hexdigest() + ".server"
 
 
 def lifeboat_dir():
