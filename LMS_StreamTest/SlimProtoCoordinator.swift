@@ -73,6 +73,8 @@ class SlimProtoCoordinator: ObservableObject {
     // applyParsedMetadata depends on AudioManager and isn't unit-testable.
     private var metadataFetchSeq: Int = 0
     private var metadataGate = MonotonicGate()
+    // Same guard for the 3 s status poll, plus the server and connection it was sent on.
+    private var statusPollGate = StatusPollGate()
 
     // MARK: - Background State Tracking
     private var isAppInBackground: Bool = false
@@ -3280,16 +3282,17 @@ extension SlimProtoCoordinator {
         request.timeoutInterval = 5.0
         
         let started = Date()
+        let stamp = statusPollGate.stamp(server: url.absoluteString, connection: lastConnectedAt)
         URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
             self?.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
-                self?.parseServerTimeResponse(data: data, error: error)
+                self?.parseServerTimeResponse(data: data, error: error, stamp: stamp)
             }
         }.resume()
     }
     
     /// Parse JSON-RPC response to extract real server time
-    private func parseServerTimeResponse(data: Data?, error: Error?) {
+    private func parseServerTimeResponse(data: Data?, error: Error?, stamp: StatusPollGate.Stamp) {
         guard let data = data, error == nil else {
             if let error = error {
                 os_log(.error, log: logger, "⏱️ Server time fetch FAILED: %{public}s", error.localizedDescription)
@@ -3306,6 +3309,14 @@ extension SlimProtoCoordinator {
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let result = json["result"] as? [String: Any] else {
                 os_log(.error, log: logger, "⏱️ Server time parse FAILED: Invalid JSON structure")
+                return
+            }
+
+            // Polls overlap (3 s apart, 5 s timeout): a late reply must not put an
+            // older time over a newer one, nor one from another server or connection.
+            guard statusPollGate.admit(stamp, server: settings.buildURLString(path: "/jsonrpc.js"),
+                                       connection: lastConnectedAt) else {
+                os_log(.info, log: logger, "⏱️ Dropping stale server-time poll reply (seq %d)", stamp.seq)
                 return
             }
             
