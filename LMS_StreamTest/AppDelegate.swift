@@ -199,8 +199,9 @@ class SiriMediaHandler: NSObject, INPlayMediaIntentHandling {
             return
         }
 
-        URLSession.lms.dataTask(with: request) { data, _, error in
+        URLSession.lms.dataTask(with: request) { data, response, error in
             guard let data = data, error == nil,
+                  SlimProtoCoordinator.jsonRPCReplyAccepted(statusCode: (response as? HTTPURLResponse)?.statusCode, data: data),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 completion(nil)
                 return

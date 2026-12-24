@@ -73,6 +73,8 @@ class SlimProtoCoordinator: ObservableObject {
     // applyParsedMetadata depends on AudioManager and isn't unit-testable.
     private var metadataFetchSeq: Int = 0
     private var metadataGate = MonotonicGate()
+    // Same guard for the 3 s status poll, plus the server and connection it was sent on.
+    private var statusPollGate = StatusPollGate()
 
     // MARK: - Background State Tracking
     private var isAppInBackground: Bool = false
@@ -3238,6 +3240,14 @@ extension SlimProtoCoordinator {
         //        position, isPlaying ? "YES" : "NO")
     }
     
+    /// The server a status poll is sent to and its reply is checked against.
+    /// The string the URL is built from, never URL.absoluteString: Foundation
+    /// rewrites it (müsik.example → punycode, the % of an IPv6 zone → %25), and
+    /// a stamp that never matches drops every reply.
+    private var statusPollServer: String {
+        settings.buildURLString(path: "/jsonrpc.js")
+    }
+
     /// Fetch actual server time via JSON-RPC (not audio player time)
     func fetchServerTime() {
         guard !settings.activeServerHost.isEmpty else {
@@ -3261,7 +3271,8 @@ extension SlimProtoCoordinator {
             return
         }
         
-        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")) else {
+        let pollServer = statusPollServer
+        guard let url = URL(string: pollServer) else {
             return
         }
         
@@ -3280,16 +3291,17 @@ extension SlimProtoCoordinator {
         request.timeoutInterval = 5.0
         
         let started = Date()
+        let stamp = statusPollGate.stamp(server: pollServer, connection: lastConnectedAt)
         URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
             self?.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
-                self?.parseServerTimeResponse(data: data, error: error)
+                self?.parseServerTimeResponse(data: data, error: error, stamp: stamp)
             }
         }.resume()
     }
     
     /// Parse JSON-RPC response to extract real server time
-    private func parseServerTimeResponse(data: Data?, error: Error?) {
+    private func parseServerTimeResponse(data: Data?, error: Error?, stamp: StatusPollGate.Stamp) {
         guard let data = data, error == nil else {
             if let error = error {
                 os_log(.error, log: logger, "⏱️ Server time fetch FAILED: %{public}s", error.localizedDescription)
@@ -3306,6 +3318,14 @@ extension SlimProtoCoordinator {
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let result = json["result"] as? [String: Any] else {
                 os_log(.error, log: logger, "⏱️ Server time parse FAILED: Invalid JSON structure")
+                return
+            }
+
+            // Polls overlap (3 s apart, 5 s timeout): a late reply must not put an
+            // older time over a newer one, nor one from another server or connection.
+            guard statusPollGate.admit(stamp, server: statusPollServer,
+                                       connection: lastConnectedAt) else {
+                os_log(.info, log: logger, "⏱️ Dropping stale server-time poll reply (seq %d)", stamp.seq)
                 return
             }
             
@@ -3851,7 +3871,14 @@ extension SlimProtoCoordinator {
                         }
                     }
                 } else {
-                    os_log(.info, log: self.logger, "✅ JSON-RPC %{public}s command sent successfully", command)
+                    // An answer is not an acceptance (401, a proxy's 502, a body that
+                    // is not LMS's). Not retried: LMS may have run the command.
+                    let status = (response as? HTTPURLResponse)?.statusCode
+                    if Self.jsonRPCReplyAccepted(statusCode: status, data: data) {
+                        os_log(.info, log: self.logger, "✅ JSON-RPC %{public}s command sent successfully", command)
+                    } else {
+                        os_log(.error, log: self.logger, "❌ JSON-RPC %{public}s was answered but not accepted (HTTP %d)", command, status ?? 0)
+                    }
                     
                     // CRITICAL: For play commands, ensure we have a working SlimProto connection
                     if command.lowercased() == "play" {
@@ -3871,6 +3898,17 @@ extension SlimProtoCoordinator {
     
     
     
+    /// Whether a JSON-RPC reply says LMS accepted the command: HTTP 2xx and a
+    /// JSON object with a `result` and no `error` (LMS always writes `result`,
+    /// see Slim/Web/JSONRPC.pm). Says nothing about the link: any HTTP response
+    /// proves that (noteCommandResult).
+    static func jsonRPCReplyAccepted(statusCode: Int?, data: Data?) -> Bool {
+        guard let statusCode = statusCode, (200..<300).contains(statusCode), let data = data,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              json["result"] != nil else { return false }
+        return json["error"] == nil || json["error"] is NSNull
+    }
+
     // Direct JSON-RPC command sender for preference testing and CarPlay services
     public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         sendJSONRPCCommandDirect(jsonRPC, timeout: 5.0, completion: completion)
