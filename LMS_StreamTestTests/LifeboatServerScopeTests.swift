@@ -245,3 +245,35 @@ struct LifeboatServerScopeTests {
         #expect(rig.started.count == 2)
     }
 }
+
+/// Which server's copies the recovery paths may use (SlimProtoCoordinator.copiesBelongToSession).
+struct CopyOwnershipTests {
+    private let a = "server-a:3483", b = "server-b:3483"
+
+    @Test func theServerWeStreamFromOwnsTheCopies() {
+        #expect(SlimProtoCoordinator.copiesBelong(planServer: a, sessionServer: a, settingsServer: a))
+    }
+
+    // Switched to B and connected; A's plan is installed until B's first plan
+    // reply. A cut B stream, an offline Next, a failed splice: none is A's song.
+    @Test func afterASwitchTheOldServersPlanIsNotOurs() {
+        #expect(!SlimProtoCoordinator.copiesBelong(planServer: a, sessionServer: b, settingsServer: b))
+    }
+
+    // Riding out an outage on A: the session is A's although Settings point
+    // elsewhere (a manual Switch, the backup) until that server is reached.
+    @Test func anOfflineSessionKeepsItsCopiesWhateverSettingsSay() {
+        #expect(SlimProtoCoordinator.copiesBelong(planServer: a, sessionServer: a, settingsServer: b))
+    }
+
+    // Launched with no server: the copies of the server in Settings, no other.
+    @Test func beforeAnyConnectionSettingsDecide() {
+        #expect(SlimProtoCoordinator.copiesBelong(planServer: a, sessionServer: nil, settingsServer: a))
+        #expect(!SlimProtoCoordinator.copiesBelong(planServer: a, sessionServer: nil, settingsServer: b))
+    }
+
+    @Test func aPlanWithNoServerIsNobodys() {
+        #expect(!SlimProtoCoordinator.copiesBelong(planServer: nil, sessionServer: nil, settingsServer: a))
+        #expect(!SlimProtoCoordinator.copiesBelong(planServer: nil, sessionServer: a, settingsServer: a))
+    }
+}

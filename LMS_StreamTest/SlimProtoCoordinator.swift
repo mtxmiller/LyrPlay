@@ -296,6 +296,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// When the current decode end was held (a server restart after it supersedes it).
     private var decodeEndHeldAt: Date?
     /// Copies that couldn't be switched to (format, no match): never retried.
+    /// "server|track id": another server's song can have the same id.
     private var unusableCopies: Set<String> = []
     /// Connection the lifeboat jump was sent on (one per connection).
     private var lifeboatJumpConnection: Date?
@@ -4589,6 +4590,20 @@ extension SlimProtoCoordinator {
         "\(settings.activeServerHost):\(settings.activeServerSlimProtoPort)"
     }
 
+    /// The saved plan and its copies are the server's whose session we hold:
+    /// the one we last connected to (still ours through an outage, whatever
+    /// Settings point at meanwhile), or before any connection in this launch
+    /// the one in Settings. After a switch the old server's plan stays
+    /// installed until the new one's first plan reply: its indexes, durations
+    /// and files say nothing about what the new server streams (bd 92bz.3).
+    private var copiesBelongToSession: Bool {
+        Self.copiesBelong(planServer: lifeboat.server, sessionServer: sessionServer, settingsServer: currentSessionServer)
+    }
+
+    static func copiesBelong(planServer: String?, sessionServer: String?, settingsServer: String) -> Bool {
+        planServer != nil && planServer == (sessionServer ?? settingsServer)
+    }
+
     /// Whether a connect's HELO says "reconnect" (squeezelite sets it on every
     /// connect after the first). Only while we still hold the session: the
     /// same server, a track playing, paused or stalled locally, and no
@@ -5440,6 +5455,7 @@ extension SlimProtoCoordinator {
             let stream = self.audioManager.pushStreamState()
             guard stream.connected, !stream.completedNaturally,
                   self.audioManager.bufferedPlaybackSeconds() < Self.lifeboatSwitchMargin,
+                  self.copiesBelongToSession,
                   let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
                   self.lifeboat.fileURL(forIndex: stream.decodingAhead ? index + 1 : index) != nil else { return }
             self.audioManager.abandonNetworkStream()
@@ -5511,7 +5527,7 @@ extension SlimProtoCoordinator {
         }
 
         // A silent recovery flushing the old stream to replace it isn't a cut.
-        if lifeboatEnabled, !audioManager.isSilentRecoveryMuted,
+        if lifeboatEnabled, copiesBelongToSession, !audioManager.isSilentRecoveryMuted,
            let duration = lifeboat.track(at: decodingIndex)?.duration, duration > 0 {
             // Online, LMS's duration can be a few seconds off the audio (VBR MP3
             // without a header, truncated files): only a real gap is a cut.
@@ -5550,8 +5566,10 @@ extension SlimProtoCoordinator {
 
     /// Continue the cut track at playlist `index` from its downloaded copy.
     private func continueFromCopy(index: Int, stream: AudioStreamDecoder.StreamState) -> Bool {
-        guard lifeboatEnabled, let file = lifeboat.fileURL(forIndex: index),
-              let trackID = lifeboat.track(at: index)?.id, !unusableCopies.contains(trackID) else { return false }
+        guard lifeboatEnabled, copiesBelongToSession, let file = lifeboat.fileURL(forIndex: index),
+              let trackID = lifeboat.track(at: index)?.id else { return false }
+        let unusableKey = "\(lifeboat.server ?? "")|\(trackID)"
+        guard !unusableCopies.contains(unusableKey) else { return false }
         let estimate = stream.decodingAhead
             ? (stream.decodedEndSeconds ?? 0)
             : getCurrentInterpolatedTime().time + audioManager.bufferedPlaybackSeconds()
@@ -5570,6 +5588,13 @@ extension SlimProtoCoordinator {
         audioManager.continueFromLocalFile(path: file.path, estimatedSeconds: estimate, searchSeconds: searchSeconds,
                                            minimumConfidence: minimumConfidence) { [weak self] outcome in
             guard let self = self else { return }
+            // Connected to another server while the file was searched: its
+            // strm decides what plays, as after any reconnect to another server.
+            guard self.copiesBelongToSession else {
+                os_log(.info, log: self.logger, "🛟 The copy of track %d is another server's now - following the server", index)
+                self.abandonLifeboat(stopLocal: true)
+                return
+            }
             switch outcome {
             case .success(let result):
                 if !stream.decodingAhead {
@@ -5579,7 +5604,7 @@ extension SlimProtoCoordinator {
                 }
             case .failure(let failure):
                 if case .format = failure {
-                    self.unusableCopies.insert(trackID)  // never usable; a no-match may be next time
+                    self.unusableCopies.insert(unusableKey)  // never usable; a no-match may be next time
                 }
                 self.lifeboatActive = false
                 // A fresh start flushes what is buffered, so it begins at the
@@ -5612,7 +5637,7 @@ extension SlimProtoCoordinator {
 
     /// Queue the downloaded copy of the track at `index` behind what's playing.
     private func startLifeboatTrack(index: Int) -> Bool {
-        guard let file = lifeboat.fileURL(forIndex: index) else {
+        guard copiesBelongToSession, let file = lifeboat.fileURL(forIndex: index) else {
             os_log(.info, log: logger, "🛟 No downloaded copy of track %d - waiting for the server", index)
             return false
         }
@@ -5631,7 +5656,8 @@ extension SlimProtoCoordinator {
     /// `position` (a small jump). Same flags as `startLifeboatTrack`; not a user
     /// action, so a pause made elsewhere still wins at the reconnect.
     private func restartCopy(index: Int, at position: Double) -> Bool {
-        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        guard copiesBelongToSession,
+              let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
         decodingCopy = CopySource(index: index, id: track.id)
         playingCopy = decodingCopy
         lifeboatActive = true
@@ -5807,7 +5833,7 @@ extension SlimProtoCoordinator {
 
     /// Tap on a saved song in the offline player: play it from the start.
     func playSavedTrackOffline(index: Int) {
-        guard !linkUsable, lifeboat.fileURL(forIndex: index) != nil else { return }
+        guard !linkUsable, copiesBelongToSession, lifeboat.fileURL(forIndex: index) != nil else { return }
         os_log(.info, log: logger, "📴 Offline: playing the downloaded copy of track %d (chosen in the app)", index)
         prepareToPlaySavedMusic()
         _ = playLifeboatTrackNow(index: index)
@@ -6135,7 +6161,8 @@ extension SlimProtoCoordinator {
 
     /// Start the copy of track `index` now, from `position` (a skip starts at 0).
     private func playLifeboatTrackNow(index: Int, from position: Double = 0) -> Bool {
-        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        guard copiesBelongToSession,
+              let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
         clearHeldTrackEnd()
         decodingCopy = CopySource(index: index, id: track.id)
         playingCopy = decodingCopy
