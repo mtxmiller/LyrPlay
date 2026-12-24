@@ -371,3 +371,34 @@ struct CopyOwnershipTests {
         #expect(!SlimProtoCoordinator.copiesBelong(planServer: nil, sessionServer: a, settingsServer: a))
     }
 }
+
+/// Which queue reply may become the plan (SlimProtoCoordinator.planReplyApplies).
+struct PlanReplyTests {
+    private func applies(request: Int = 3, newest: Int = 3, asked: String = "a:3483", now: String = "a:3483",
+                         live: Bool = true, copyActive: Bool = false) -> Bool {
+        SlimProtoCoordinator.planReplyApplies(request: request, newest: newest, askedServer: asked, server: now,
+                                              live: live, copyActive: copyActive)
+    }
+
+    @Test func theNewestRequestsReplyApplies() {
+        #expect(applies())
+    }
+
+    // Two requests to the same server answered out of order; or A, B, A again
+    // with the first A reply arriving last (the server matches, the request doesn't).
+    @Test func anOlderRequestsReplyIsDropped() {
+        #expect(!applies(request: 2, newest: 3))
+        #expect(!applies(request: 1, newest: 3, asked: "a:3483", now: "a:3483"))
+    }
+
+    @Test func aReplyFromTheServerWeLeftIsDropped() {
+        #expect(!applies(asked: "a:3483", now: "b:3483"))
+    }
+
+    // What is checked before asking is checked again when the reply comes: a
+    // plan made now would delete the copies that took over meanwhile.
+    @Test func aReplyAfterTheCopiesTookOverIsDropped() {
+        #expect(!applies(copyActive: true))
+        #expect(!applies(live: false))
+    }
+}
