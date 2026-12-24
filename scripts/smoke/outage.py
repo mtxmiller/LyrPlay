@@ -1190,6 +1190,10 @@ def p1_next_song_from_file(oracle, album_id):
     smoke.load_album(oracle, album_id)
     oracle.wait_until_advancing(timeout=15)
     wait_for_copies(oracle, [1])
+    # As on_copy: the app re-plans ~3s after a queue change and finds copies
+    # through the plan. Copies left by an earlier scenario (O32) satisfy the
+    # wait at once, and the seek's next song then streams against the old plan.
+    time.sleep(6)
     s0 = oracle.status()
     oracle.player_rpc(["time", str(s0["duration"] - 25)])
     t_seek = time.time()
