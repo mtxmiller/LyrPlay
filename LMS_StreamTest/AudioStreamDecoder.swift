@@ -247,7 +247,11 @@ class AudioStreamDecoder {
     /// When next track has different sample rate/channels, we defer starting it until current track finishes
     private var pendingTrack: PendingTrackInfo? = nil
     /// For tests: a track is waiting for the buffer to empty.
-    var hasDeferredTrack: Bool { pendingTrack != nil }
+    var hasDeferredTrack: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingTrack != nil
+    }
 
     /// Information about a track that's waiting to start (due to format mismatch)
     /// Stores decoder handle to keep HTTP connection alive and preserve position 0:00
@@ -1330,7 +1334,9 @@ class AudioStreamDecoder {
                 stateLock.unlock()
                 guard stillCurrent else {
                     os_log(.info, log: logger, "⏭️ Deferred start superseded during stream creation — freeing")
-                    BASS_StreamFree(decoderStream)
+                    if BASS_StreamFree(decoderStream) == 0 {
+                        os_log(.error, log: logger, "❌ Freeing the superseded decoder stream failed: %d", BASS_ErrorGetCode())
+                    }
                     decoderStream = 0
                     return
                 }
@@ -2273,6 +2279,13 @@ class AudioStreamDecoder {
         decodeQueue.async {
             DispatchQueue.main.async(execute: work)
         }
+    }
+
+    /// For tests: returns once everything already queued on decodeQueue has
+    /// finished, without letting main run (what a decode sent to main then
+    /// stays queued there).
+    func waitForQueuedDecodeWork() {
+        decodeQueue.sync {}
     }
 
     /// Mark current buffer position as track boundary for gapless transition
