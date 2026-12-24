@@ -513,7 +513,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             // File-based playlist - use "playlist load" command with URL and title
             // Material skin passes both URL and title
             let decodedUrl = url.removingPercentEncoding ?? url
-            os_log(.debug, log: logger, "Using playlist load with URL: %{public}s", decodedUrl)
+            os_log(.debug, log: logger, "Using playlist load with URL: %{public}s", url.maskingURLCredentials)
             jsonRPCCommand = [
                 "id": 1,
                 "method": "slim.request",
@@ -855,7 +855,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         } else if let encodedUrl = playlist.url {
             // URL-decode the URL for JSON-RPC commands (LMS expects decoded URLs)
             let decodedUrl = encodedUrl.removingPercentEncoding ?? encodedUrl
-            os_log(.debug, log: logger, "📋 Using URL for playlist: %{public}s (decoded from: %{public}s)", decodedUrl, encodedUrl)
+            os_log(.debug, log: logger, "📋 Using URL for playlist: %{public}s", encodedUrl.maskingURLCredentials)
             return decodedUrl
         } else {
             os_log(.debug, log: logger, "📋 Using string ID for playlist: %{public}s", playlist.id)
