@@ -52,6 +52,9 @@ enum ServerSetup {
     /// follows the user to a new server.
     static func commit(host: String, port: Int, slimPort: Int = 3483, username: String, password: String,
                        settings: SettingsManager, onComplete: (() -> Void)?) {
+        // A different server: the stored login is forgotten, also one a
+        // locked launch couldn't read yet (bd 92bz.13).
+        settings.applyLoginCarry(for: .primary, newHost: host, newWebPort: port)
         settings.serverHost = host
         settings.serverWebPort = port
         settings.serverSlimProtoPort = slimPort
