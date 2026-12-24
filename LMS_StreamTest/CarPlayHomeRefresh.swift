@@ -1,4 +1,4 @@
-import Foundation
+import UIKit
 
 /// The decisions of one CarPlay Home load (bd 92bz.9), kept free of CarPlay so
 /// they can be unit-tested. Main thread only, like the templates it guards.
@@ -97,5 +97,174 @@ struct CarPlayHomeRefresh {
         guard id == currentID else { return [] }
         defer { rowsNeedingImages = [] }
         return rowsNeedingImages
+    }
+}
+
+/// One CarPlay Home load from request to "what Home shows" (bd 92bz.9), with
+/// the network, the timer and the active server passed in so the whole flow
+/// can be unit-tested without CarPlay. Main thread only.
+///
+/// It owns the working copy of the Home data. `start()` empties it, so a load
+/// never shows what an earlier load fetched, and every reply is checked
+/// against both the load id and the server the load was started for: a reply
+/// from another load or another server changes nothing.
+final class CarPlayHomeLoader {
+
+    typealias Part = CarPlayHomeRefresh.Part
+
+    struct Content {
+        var newMusic: [Album] = []
+        var randomReleases: [Album] = []
+        var playlists: [Playlist] = []
+
+        var isEmpty: Bool {
+            newMusic.isEmpty && randomReleases.isEmpty && playlists.isEmpty
+        }
+    }
+
+    struct Environment {
+        /// Albums for a sort ("new" / "random"), without artwork.
+        var fetchAlbums: (_ sort: String, _ completion: @escaping ([Album]) -> Void) -> Void
+        var fetchPlaylists: (_ completion: @escaping ([Playlist]) -> Void) -> Void
+        var fetchArtwork: (_ album: Album, _ completion: @escaping (UIImage?) -> Void) -> Void
+        /// Identity of the active server (`SettingsManager.serverToken`).
+        var currentServer: () -> String
+        /// Runs the block on main after the delay.
+        var after: (_ delay: TimeInterval, _ block: @escaping () -> Void) -> Void
+        /// Images an album row can show; no artwork is fetched past it.
+        var maxImagesPerRow: Int
+    }
+
+    static let metadataDeadline: TimeInterval = 5.0
+    /// Thumbnails landing within this window share one row update.
+    static let thumbnailUpdateDelay: TimeInterval = 0.25
+
+    /// Show Home built from this content.
+    var onShowRows: ((Content) -> Void)?
+    /// Nothing arrived before the deadline.
+    var onShowError: (() -> Void)?
+    /// New thumbnails for these rows; the rows themselves are unchanged.
+    var onThumbnails: ((Set<Part>, Content) -> Void)?
+    /// The active server changed while a load was running. The load is
+    /// already cancelled; the owner decides whether to start another.
+    var onServerChanged: (() -> Void)?
+
+    private let environment: Environment
+    private var refresh = CarPlayHomeRefresh()
+    private(set) var content = Content()
+    /// Server of the last `start()`; nil before the first and after `invalidate()`.
+    private(set) var server: String?
+    /// Thumbnails already asked for by the current load ("part-albumID").
+    private var artworkRequested: Set<String> = []
+
+    init(environment: Environment) {
+        self.environment = environment
+    }
+
+    /// True when Home was loaded for a server that is no longer the active one.
+    var isForAnotherServer: Bool {
+        guard let server = server else { return false }
+        return server != environment.currentServer()
+    }
+
+    /// Starts a load; any load still running is cancelled.
+    @discardableResult
+    func start() -> Int {
+        let id = refresh.begin()
+        content = Content()
+        artworkRequested = []
+        server = environment.currentServer()
+
+        environment.fetchAlbums("new") { [weak self] albums in
+            self?.metadataArrived(.newMusic, isEmpty: albums.isEmpty, id: id) { $0.newMusic = albums }
+        }
+        environment.fetchAlbums("random") { [weak self] albums in
+            self?.metadataArrived(.randomReleases, isEmpty: albums.isEmpty, id: id) { $0.randomReleases = albums }
+        }
+        environment.fetchPlaylists { [weak self] playlists in
+            self?.metadataArrived(.playlists, isEmpty: playlists.isEmpty, id: id) { $0.playlists = playlists }
+        }
+        environment.after(Self.metadataDeadline) { [weak self] in
+            guard let self = self, self.stillValid(id) else { return }
+            self.apply(self.refresh.metadataDeadlinePassed(id: id, haveContent: !self.content.isEmpty), id: id)
+        }
+        return id
+    }
+
+    /// Cancels the running load and forgets its data (CarPlay disconnected, a
+    /// reconnect is starting): replies still on their way change nothing.
+    func invalidate() {
+        refresh.invalidate()
+        content = Content()
+        artworkRequested = []
+        server = nil
+    }
+
+    /// False for a reply of an older load. A reply of the current load that
+    /// finds another server active cancels the load and tells the owner.
+    private func stillValid(_ id: Int) -> Bool {
+        guard refresh.isCurrent(id) else { return false }
+        guard !isForAnotherServer else {
+            invalidate()
+            onServerChanged?()
+            return false
+        }
+        return true
+    }
+
+    private func metadataArrived(_ part: Part, isEmpty: Bool, id: Int, store: (inout Content) -> Void) {
+        guard stillValid(id) else { return }
+        let action = refresh.metadataArrived(part, isEmpty: isEmpty, id: id)
+        guard action != .ignore else { return }
+        store(&content)
+        apply(action, id: id)
+    }
+
+    private func apply(_ action: CarPlayHomeRefresh.Action, id: Int) {
+        switch action {
+        case .ignore, .store:
+            break
+        case .showRows:
+            onShowRows?(content)
+            loadArtwork(id: id)
+        case .showError:
+            onShowError?()
+        }
+    }
+
+    /// Asks for the thumbnails the shown rows still lack.
+    private func loadArtwork(id: Int) {
+        let rows: [(Part, [Album])] = [(.newMusic, content.newMusic), (.randomReleases, content.randomReleases)]
+        for (part, albums) in rows {
+            for album in albums.prefix(environment.maxImagesPerRow) where album.artwork == nil {
+                guard artworkRequested.insert("\(part)-\(album.id)").inserted else { continue }
+                environment.fetchArtwork(album) { [weak self] image in
+                    guard let image = image else { return }
+                    self?.thumbnailArrived(image, part: part, albumID: album.id, id: id)
+                }
+            }
+        }
+    }
+
+    private func thumbnailArrived(_ image: UIImage, part: Part, albumID: String, id: Int) {
+        guard stillValid(id) else { return }
+        let keyPath: WritableKeyPath<Content, [Album]> = part == .newMusic ? \.newMusic : \.randomReleases
+        // By album id, not by position.
+        guard let index = content[keyPath: keyPath].firstIndex(where: { $0.id == albumID }) else { return }
+        let action = refresh.thumbnailArrived(for: part, id: id)
+        guard action != .ignore else { return }
+
+        let album = content[keyPath: keyPath][index]
+        content[keyPath: keyPath][index] = Album(id: album.id, name: album.name, artist: album.artist,
+                                                 artworkTrackId: album.artworkTrackId, artwork: image, year: album.year)
+
+        if action == .storeAndScheduleUpdate {
+            environment.after(Self.thumbnailUpdateDelay) { [weak self] in
+                guard let self = self, self.stillValid(id) else { return }
+                let parts = self.refresh.takeRowsNeedingImages(id: id)
+                guard !parts.isEmpty else { return }
+                self.onThumbnails?(parts, self.content)
+            }
+        }
     }
 }
