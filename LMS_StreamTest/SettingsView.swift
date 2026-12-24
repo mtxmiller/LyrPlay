@@ -1031,6 +1031,9 @@ struct ServerConfigView: View {
         .onAppear {
             serverHost = settings.serverHost
             login = ServerEditorLogin(saved: .primary(settings))
+            // Loading the form is not an edit: Save stays off until the
+            // user changes something.
+            DispatchQueue.main.async { hasChanges = false }
         }
         .onReceive(settings.objectWillChange) { _ in
             // After the change is in: the saved server or its login may have
@@ -1830,6 +1833,8 @@ struct BackupServerConfigView: View {
         backupWebPort = String(settings.backupServerWebPort)
         backupSlimPort = String(settings.backupServerSlimProtoPort)
         login = ServerEditorLogin(saved: .backup(settings))
+        // As in ServerConfigView: loading the form is not an edit.
+        DispatchQueue.main.async { hasChanges = false }
     }
 
     /// As ServerConfigView.updateLoginForAddress, for host and web port. A
