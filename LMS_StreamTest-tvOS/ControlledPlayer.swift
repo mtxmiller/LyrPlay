@@ -200,9 +200,8 @@ final class ControlledPlayer: ObservableObject {
             return
         }
         Task { [weak self] in
-            let request = CachedAsyncImage<EmptyView>.request(for: url)
-            let session = CachedAsyncImage<EmptyView>.session(for: url)
-            guard let (data, _) = try? await session.data(for: request),
+            let request = ArtworkRequest(url: url)
+            guard let (data, _) = try? await request.session.data(for: request.request, delegate: request.redirectGuard),
                   let image = UIImage(data: data) else { return }
             await MainActor.run {
                 guard let self, self.artworkKey == key else { return }

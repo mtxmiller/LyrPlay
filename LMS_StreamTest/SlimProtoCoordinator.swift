@@ -4427,6 +4427,17 @@ extension SlimProtoCoordinator {
         return (title, artist, album)
     }
 
+    /// The cover URL for a status track. The LMS login is never added here:
+    /// ArtworkRequest sends it as a header, to the LMS server only (bd 92bz.1).
+    static func artworkURLString(from track: [String: Any], settings: SettingsManager) -> String? {
+        if let artwork = track["artwork_url"] as? String, !artwork.isEmpty {
+            return settings.absoluteServerURL(artwork)?.absoluteString
+        } else if let coverid = track["coverid"] as? String, !coverid.isEmpty, coverid != "0" {
+            return settings.absoluteServerURL("/music/\(coverid)/cover.jpg")?.absoluteString
+        }
+        return nil
+    }
+
     // SIMPLIFIED: parseTrackMetadata method using Material skin approach
     private func parseTrackMetadata(data: Data, seq: Int) {
         do {
@@ -4447,18 +4458,7 @@ extension SlimProtoCoordinator {
                 // bitrate for (some remote streams).
                 let trackBitrate = (firstTrack["bitrate"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
-                // SIMPLIFIED: Basic artwork detection
-                var artworkURL: String? = nil
-                if let artwork = firstTrack["artwork_url"] as? String, !artwork.isEmpty {
-                    artworkURL = settings.absoluteServerURL(artwork)?.absoluteString
-                } else if let coverid = firstTrack["coverid"] as? String, !coverid.isEmpty, coverid != "0" {
-                    artworkURL = settings.absoluteServerURL("/music/\(coverid)/cover.jpg")?.absoluteString
-                }
-
-                // Inject credentials for password-protected LMS servers
-                if let url = artworkURL {
-                    artworkURL = settings.injectCredentialsIntoURL(url)
-                }
+                let artworkURL = Self.artworkURLString(from: firstTrack, settings: settings)
 
                 // Log final metadata result
                 os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🎵 Material-style: '%{public}s' by %{public}s%{public}s",
@@ -5453,7 +5453,8 @@ extension SlimProtoCoordinator {
             holding: lifeboat.downloadsHeld, playerState: audioManager.getPlayerState(),
             downloadOpen: stream.connected, decodeComplete: stream.completedNaturally,
             playingCopy: playingCopy != nil || lifeboatActive,
-            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered)
+            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered,
+            capacitySeconds: audioManager.outputBufferCapacitySeconds())
         guard hold != lifeboat.downloadsHeld else { return }
         if hold {
             os_log(.default, log: logger, "🛟 Holding copy downloads - %.0fs of audio queued, the stream needs the link", buffered)
