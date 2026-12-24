@@ -653,19 +653,21 @@ final class LifeboatCache {
                 var status = status
                 var stored: URL?
                 if let stagedFile = stagedFile {
-                    defer { try? FileManager.default.removeItem(at: stagedFile) }  // gone already when it was moved
                     let size = ((try? FileManager.default.attributesOfItem(atPath: stagedFile.path))?[.size] as? NSNumber)?.int64Value ?? 0
-                    guard !Self.isImplausiblySmall(bytes: size, duration: track.duration) else {
-                        os_log(.error, log: self.logger, "🛟 Download of track %{public}s too short (%lld bytes for %.0fs) - not kept",
-                               track.id, size, track.duration)
-                        self.failed.insert("\(usedServer)|\(track.id)|\(usedVariant.rawValue)")
-                        self.downloadNext()
-                        return
-                    }
+                    let tooShort = Self.isImplausiblySmall(bytes: size, duration: track.duration)
                     // Into place only as a copy this server's plan still names.
                     let name = self.fileName(for: track.id, variant: usedVariant)
-                    guard self.server == usedServer, self.plan.contains(where: { self.fileName(for: $0) == name }) else {
-                        os_log(.info, log: self.logger, "🛟 Downloaded track %{public}s is not in the plan any more - not kept", track.id)
+                    let wanted = self.server == usedServer && self.plan.contains(where: { self.fileName(for: $0) == name })
+                    guard !tooShort, wanted else {
+                        // Gone before the next download looks at the room left.
+                        try? FileManager.default.removeItem(at: stagedFile)
+                        if tooShort {
+                            os_log(.error, log: self.logger, "🛟 Download of track %{public}s too short (%lld bytes for %.0fs) - not kept",
+                                   track.id, size, track.duration)
+                            self.failed.insert("\(usedServer)|\(track.id)|\(usedVariant.rawValue)")
+                        } else {
+                            os_log(.info, log: self.logger, "🛟 Downloaded track %{public}s is not in the plan any more - not kept", track.id)
+                        }
                         self.downloadNext()
                         return
                     }
@@ -676,6 +678,7 @@ final class LifeboatCache {
                         stored = dest
                     } catch {
                         status = -1
+                        try? FileManager.default.removeItem(at: stagedFile)
                     }
                 }
                 if let stored = stored {

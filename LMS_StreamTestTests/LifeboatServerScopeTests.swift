@@ -264,6 +264,68 @@ struct LifeboatServerScopeTests {
         #expect(rig.started.count == 2)
     }
 
+    @Test func aRejectedDownloadDoesNotHoldTheQueueAtTheCap() async {
+        let rig = ScopeRig()
+        let cache = rig.cache(maxBytes: 30_000)
+        rig.plan(cache, server: ScopeRig.a,
+                 [ScopeRig.track(0, id: "1", duration: 100), ScopeRig.track(1, id: "2")])
+        // 40 kB for 100 s is no song: not kept. Its bytes are gone before the
+        // next download asks whether there is room.
+        await rig.finish(0, byte: 1, count: 40_000)
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(rig.rootFileNames == ["plan.json"])
+        #expect(rig.started.count == 2)
+        #expect(!cache.downloadSummary.storageFull)
+    }
+
+    @Test func holdingSuspendsTheDownloadInFlightOnceAndStartsNoOther() async {
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "1"), ScopeRig.track(1, id: "2")])
+        let first = rig.started[0].task
+        #expect(first.resumes == 1 && first.suspends == 0)
+
+        cache.holdDownloads(true)
+        cache.holdDownloads(true)
+        #expect(first.suspends == 1 && first.resumes == 1)
+        cache.holdDownloads(false)
+        cache.holdDownloads(false)
+        #expect(first.suspends == 1 && first.resumes == 2)
+        #expect(rig.started.count == 1)   // still the one download
+
+        // Held when it completes: the next one waits for the release.
+        cache.holdDownloads(true)
+        await rig.finish(0, byte: 1)
+        #expect(cache.fileURL(forIndex: 0) != nil)
+        #expect(rig.started.count == 1)
+        cache.holdDownloads(false)
+        #expect(rig.started.count == 2)
+        #expect(rig.started[1].task.resumes == 1 && rig.started[1].task.suspends == 0)
+        #expect(first.resumes == 2)   // a finished download is not resumed
+    }
+
+    @Test func anotherServersFolderCountsAgainstTheCapWhileItExists() async throws {
+        let rig = ScopeRig()
+        let cache = rig.cache(maxBytes: 30_000)
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "1"), ScopeRig.track(1, id: "2")])
+        // Two server folders at once (the plan's next update removes the other).
+        let other = rig.root.appendingPathComponent("other.server", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try Data(repeating: 0xEE, count: 40_000).write(to: other.appendingPathComponent("1.audio"))
+        #expect(rig.serverFolders.count == 2)
+
+        await rig.finish(0, byte: 1)
+        #expect(cache.fileURL(forIndex: 0) != nil)
+        #expect(rig.started.count == 1)   // 60 kB in two folders: over the 30 kB cap
+        #expect(cache.downloadSummary.storageFull)
+        #expect(cache.fileURL(forIndex: 1) == nil)   // the other folder's "1.audio"/"2.audio" are not ours
+
+        // The next plan removes the other server's folder: room again.
+        rig.plan(cache, server: ScopeRig.a, [ScopeRig.track(0, id: "1"), ScopeRig.track(1, id: "2")])
+        #expect(rig.serverFolders.count == 1)
+        #expect(rig.started.count == 2)
+    }
+
     @Test func aFailedDownloadOnOneServerDoesNotBlockTheOther() async {
         let rig = ScopeRig()
         let cache = rig.cache()
