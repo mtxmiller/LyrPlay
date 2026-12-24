@@ -513,7 +513,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             // File-based playlist - use "playlist load" command with URL and title
             // Material skin passes both URL and title
             let decodedUrl = url.removingPercentEncoding ?? url
-            os_log(.debug, log: logger, "Using playlist load with URL: %{public}s", decodedUrl)
+            os_log(.debug, log: logger, "Using playlist load with URL: %{public}s", url.maskingURLCredentials)
             jsonRPCCommand = [
                 "id": 1,
                 "method": "slim.request",
@@ -855,7 +855,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         } else if let encodedUrl = playlist.url {
             // URL-decode the URL for JSON-RPC commands (LMS expects decoded URLs)
             let decodedUrl = encodedUrl.removingPercentEncoding ?? encodedUrl
-            os_log(.debug, log: logger, "📋 Using URL for playlist: %{public}s (decoded from: %{public}s)", decodedUrl, encodedUrl)
+            os_log(.debug, log: logger, "📋 Using URL for playlist: %{public}s", encodedUrl.maskingURLCredentials)
             return decodedUrl
         } else {
             os_log(.debug, log: logger, "📋 Using string ID for playlist: %{public}s", playlist.id)
@@ -1003,15 +1003,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// via `favoriteArtworkURL`, …). BASS callbacks aside, this runs on a
     /// URLSession queue; callers marshal `completion` to main as needed.
     private func fetchImage(url: URL, completion: @escaping (UIImage?) -> Void) {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3.0
-
-        // Add HTTP Basic Authentication if configured (for password-protected LMS servers)
-        if let authHeader = SettingsManager.shared.generateAuthHeader() {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
-
-        URLSession.lms.dataTask(with: request) { data, _, _ in
+        // The LMS login goes to the active server only (bd 92bz.1): favorite
+        // icons can be absolute URLs on other hosts.
+        ArtworkRequest(url: url, timeout: 3.0).dataTask { data, _, _ in
             if let data = data, let image = UIImage(data: data) {
                 completion(image)
             } else {
@@ -3016,10 +3010,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             return
         }
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 4.0
-
-        URLSession.lms.dataTask(with: request) { data, _, error in
+        ArtworkRequest(url: url, timeout: 4.0).dataTask { data, _, error in
             DispatchQueue.main.async {
                 if let data = data, error == nil, let image = UIImage(data: data) {
                     completion(image)
@@ -3164,11 +3155,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             let albumCopy = album
             let indexCopy = index
 
-            // Create request with 3s timeout (matches other CarPlay artwork loading)
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 3.0
-
-            URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
+            // 3s timeout (matches other CarPlay artwork loading)
+            ArtworkRequest(url: url, timeout: 3.0).dataTask { [weak self] data, response, error in
                 defer { group.leave() }
 
                 if let error = error {

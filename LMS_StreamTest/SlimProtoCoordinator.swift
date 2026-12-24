@@ -3879,7 +3879,11 @@ extension SlimProtoCoordinator {
     /// Same as above with a caller-chosen timeout, for server commands that hold
     /// the request open while they work (e.g. HitsPlaylist waits on Last.fm).
     public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) {
-        os_log(.debug, log: logger, "🌐 Sending JSON-RPC command: %{public}s", String(describing: jsonRPC))
+        // os_log builds its arguments before it checks the level, so only
+        // describe the request when debug logging is on (bd 92bz.10).
+        if logger.isEnabled(type: .debug) {
+            os_log(.debug, log: logger, "🌐 Sending JSON-RPC command: %{public}s", String(describing: jsonRPC))
+        }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
             os_log(.error, log: logger, "❌ Failed to create JSON-RPC command")
@@ -3934,7 +3938,9 @@ extension SlimProtoCoordinator {
 
             do {
                 if let jsonResult = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    os_log(.debug, log: self.logger, "✅ JSON-RPC response: %{public}s", String(describing: jsonResult))
+                    if self.logger.isEnabled(type: .debug) {
+                        os_log(.debug, log: self.logger, "✅ JSON-RPC response: %{public}s", String(describing: jsonResult))
+                    }
                     completion(jsonResult)
                 } else {
                     os_log(.error, log: self.logger, "❌ Invalid JSON-RPC response format")
@@ -4427,6 +4433,17 @@ extension SlimProtoCoordinator {
         return (title, artist, album)
     }
 
+    /// The cover URL for a status track. The LMS login is never added here:
+    /// ArtworkRequest sends it as a header, to the LMS server only (bd 92bz.1).
+    static func artworkURLString(from track: [String: Any], settings: SettingsManager) -> String? {
+        if let artwork = track["artwork_url"] as? String, !artwork.isEmpty {
+            return settings.absoluteServerURL(artwork)?.absoluteString
+        } else if let coverid = track["coverid"] as? String, !coverid.isEmpty, coverid != "0" {
+            return settings.absoluteServerURL("/music/\(coverid)/cover.jpg")?.absoluteString
+        }
+        return nil
+    }
+
     // SIMPLIFIED: parseTrackMetadata method using Material skin approach
     private func parseTrackMetadata(data: Data, seq: Int) {
         do {
@@ -4447,18 +4464,7 @@ extension SlimProtoCoordinator {
                 // bitrate for (some remote streams).
                 let trackBitrate = (firstTrack["bitrate"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
-                // SIMPLIFIED: Basic artwork detection
-                var artworkURL: String? = nil
-                if let artwork = firstTrack["artwork_url"] as? String, !artwork.isEmpty {
-                    artworkURL = settings.absoluteServerURL(artwork)?.absoluteString
-                } else if let coverid = firstTrack["coverid"] as? String, !coverid.isEmpty, coverid != "0" {
-                    artworkURL = settings.absoluteServerURL("/music/\(coverid)/cover.jpg")?.absoluteString
-                }
-
-                // Inject credentials for password-protected LMS servers
-                if let url = artworkURL {
-                    artworkURL = settings.injectCredentialsIntoURL(url)
-                }
+                let artworkURL = Self.artworkURLString(from: firstTrack, settings: settings)
 
                 // Log final metadata result
                 os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🎵 Material-style: '%{public}s' by %{public}s%{public}s",
@@ -5453,7 +5459,8 @@ extension SlimProtoCoordinator {
             holding: lifeboat.downloadsHeld, playerState: audioManager.getPlayerState(),
             downloadOpen: stream.connected, decodeComplete: stream.completedNaturally,
             playingCopy: playingCopy != nil || lifeboatActive,
-            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered)
+            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered,
+            capacitySeconds: audioManager.outputBufferCapacitySeconds())
         guard hold != lifeboat.downloadsHeld else { return }
         if hold {
             os_log(.default, log: logger, "🛟 Holding copy downloads - %.0fs of audio queued, the stream needs the link", buffered)

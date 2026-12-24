@@ -2454,7 +2454,7 @@ class AudioStreamDecoder {
 
         os_log(.info, log: logger, "🎵 Starting deferred track due to format mismatch")
         os_log(.info, log: logger, "📊 Deferred track: %{public}s (format: %{public}s)",
-               pending.url, pending.format)
+               pending.url.maskingURLCredentials, pending.format)
 
         // Clear pending track first
         pendingTrack = nil

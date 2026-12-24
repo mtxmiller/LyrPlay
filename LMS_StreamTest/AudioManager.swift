@@ -457,6 +457,14 @@ class AudioManager: NSObject, ObservableObject {
         guard bytesPerSecond > 0 else { return 0 }
         return Double(streamDecoder.statTelemetry().outputBufferedBytes) / Double(bytesPerSecond)
     }
+
+    /// Seconds of decoded audio the push stream's queue holds when full, at
+    /// the current stream's format (0 with no stream).
+    func outputBufferCapacitySeconds() -> Double {
+        let bytesPerSecond = streamDecoder.nominalBytesPerSecond
+        guard bytesPerSecond > 0 else { return 0 }
+        return Double(streamDecoder.statTelemetry().outputBufferCapacity) / Double(bytesPerSecond)
+    }
     
     // MARK: - Volume Control
     func setVolume(_ volume: Float) {
