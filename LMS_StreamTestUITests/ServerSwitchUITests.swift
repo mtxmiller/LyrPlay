@@ -39,9 +39,19 @@ final class ServerSwitchUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 10), "LyrPlay Settings row not found")
         row.tap()
 
-        let advanced = app.staticTexts["Advanced"].firstMatch
-        XCTAssertTrue(advanced.waitForExistence(timeout: 10), "Settings did not open")
-        for _ in 0..<6 where !advanced.isHittable { app.swipeUp() }
+        XCTAssertTrue(app.navigationBars.buttons["Done"].waitForExistence(timeout: 15), "Settings did not open")
+        // The row is at the end of a lazy list: not in the tree until scrolled to.
+        let advanced = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "Advanced")).firstMatch
+        for _ in 0..<8 where !(advanced.exists && advanced.isHittable) {
+            app.swipeUp()
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        if !advanced.exists, let dir = env("LYRPLAY_SWITCH_DIR") {
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: dir + "/no-advanced.png"))
+            try? app.debugDescription.write(toFile: dir + "/tree.txt", atomically: true, encoding: .utf8)
+        }
+        XCTAssertTrue(advanced.exists, "Advanced row not found")
         advanced.tap()
 
         let web = app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "9000")).firstMatch
