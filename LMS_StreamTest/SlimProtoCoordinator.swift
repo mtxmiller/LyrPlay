@@ -3179,10 +3179,10 @@ extension SlimProtoCoordinator {
     /// Get current jiffies (milliseconds since app start)
     /// This is the player's local timer that gets synchronized with server
     private func gettime_ms() -> UInt32 {
-        // Use system uptime in milliseconds (monotonic, doesn't change with clock adjustments)
-        // Wraps at UInt32.max (~49.7 days uptime) like squeezelite's gettime_ms —
+        // The same clock as the STAT jiffies (monotonic, doesn't change with clock adjustments)
+        // Wraps at UInt32.max (~49.7 days) like squeezelite's gettime_ms —
         // trackJiffiesEpoch re-syncs the epoch after a wrap
-        return SlimProtoClient.jiffies(uptimeSeconds: ProcessInfo.processInfo.systemUptime)
+        return SlimProtoClient.appJiffies()
     }
 
     // MARK: - Sync Group Persistence

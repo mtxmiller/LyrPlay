@@ -146,4 +146,158 @@ final class SlimProtoJiffiesTests: XCTestCase {
         XCTAssertEqual(SlimProtoClient.syncStartDeadline(targetJiffies: startAt, uptimeSeconds: dayOne),
                        TimeInterval(startAt) / 1000.0)
     }
+
+    // MARK: - App-relative clock, bd LMS_StreamTest-92bz.12
+    //
+    // Jiffies sent to LMS count from an in-app event (the base), not from
+    // device boot. The start-at time LMS sends back is in that same clock and
+    // must land on the right systemUptime deadline for the start timers.
+
+    /// A device that had been up 12 days when the app read the clock.
+    private let base: TimeInterval = 12 * 24 * 60 * 60 + 0.125
+
+    func testAppJiffies_areElapsedSinceBase_notUptime() {
+        XCTAssertEqual(SlimProtoClient.appJiffies(uptimeSeconds: base, baseUptime: base), 0)
+        XCTAssertEqual(SlimProtoClient.appJiffies(uptimeSeconds: base + 1.5, baseUptime: base), 1500)
+        XCTAssertEqual(SlimProtoClient.appJiffies(uptimeSeconds: base + 864_000, baseUptime: base), 864_000_000)
+        // Same elapsed time, different device uptime: the same value goes out.
+        XCTAssertEqual(SlimProtoClient.appJiffies(uptimeSeconds: 42 + 1.5, baseUptime: 42), 1500)
+    }
+
+    func testAppJiffies_wrapAfter49DaysOfRunning() {
+        XCTAssertEqual(SlimProtoClient.appJiffies(uptimeSeconds: base + wrapSeconds, baseUptime: base), 0)
+        XCTAssertEqual(SlimProtoClient.appJiffies(uptimeSeconds: base + wrapSeconds + 0.3, baseUptime: base), 300)
+    }
+
+    func testProcessClock_startsOneSecondIn_andAdvances() {
+        // The base sits 1 s before the first read, so no early value is 0
+        // (0 in a strm 'u' means "unpause now").
+        let first = SlimProtoClient.appJiffies()
+        XCTAssertGreaterThanOrEqual(first, 1000)
+        XCTAssertLessThan(Double(first), ProcessInfo.processInfo.systemUptime * 1000)
+        XCTAssertGreaterThanOrEqual(SlimProtoClient.appJiffies(), first)
+    }
+
+    /// LMS's side: a start `msAhead` of the jiffies we report at `uptime`.
+    private func appTarget(msAhead: Int64, uptime: TimeInterval) -> UInt32 {
+        let now = SlimProtoClient.appJiffies(uptimeSeconds: uptime, baseUptime: base)
+        return now &+ UInt32(truncatingIfNeeded: msAhead)
+    }
+
+    private func assertRoundTrip(elapsedMs: Int64, msAhead: Int64, file: StaticString = #filePath, line: UInt = #line) {
+        // Half a millisecond past the tick, so truncation to ms is unambiguous.
+        let uptime = base + (Double(elapsedMs) + 0.5) / 1000.0
+        let startAt = appTarget(msAhead: msAhead, uptime: uptime)
+        let deadline = SlimProtoClient.appSyncStartDeadline(targetJiffies: startAt, uptimeSeconds: uptime, baseUptime: base)
+        let expected = base + Double(elapsedMs + msAhead) / 1000.0
+
+        XCTAssertEqual(deadline, expected, accuracy: 0.0001, file: file, line: line)
+        // What the start timers do: wait until uptime reaches the deadline.
+        XCTAssertEqual(uptime >= deadline, msAhead <= 0, file: file, line: line)
+        if msAhead > 100 {
+            XCTAssertFalse(uptime + Double(msAhead) / 1000.0 - 0.1 >= deadline, file: file, line: line)
+        }
+        XCTAssertTrue(uptime + Double(msAhead) / 1000.0 >= deadline, file: file, line: line)
+    }
+
+    func testStartAtRoundTrip_justAfterLaunch() {
+        assertRoundTrip(elapsedMs: 1000, msAhead: 500)
+        assertRoundTrip(elapsedMs: 1000, msAhead: 11_500)
+        assertRoundTrip(elapsedMs: 1200, msAhead: -150)
+    }
+
+    func testStartAtRoundTrip_afterDaysOfRunning() {
+        let tenDaysMs: Int64 = 10 * 24 * 60 * 60 * 1000
+        assertRoundTrip(elapsedMs: tenDaysMs, msAhead: 500)
+        assertRoundTrip(elapsedMs: tenDaysMs, msAhead: -500)
+        // Past the wrap: 60 days of running.
+        assertRoundTrip(elapsedMs: 6 * tenDaysMs, msAhead: 500)
+        assertRoundTrip(elapsedMs: 6 * tenDaysMs, msAhead: 11_500)
+    }
+
+    func testStartAtRoundTrip_acrossTheWrap() {
+        // 200 ms before the app clock wraps; the target lands 300 ms after it.
+        let uptime = base + (Double(wrapMs - 200) + 0.5) / 1000.0
+        XCTAssertEqual(appTarget(msAhead: 500, uptime: uptime), 300)
+        assertRoundTrip(elapsedMs: wrapMs - 200, msAhead: 500)
+        // Target before the wrap, now after it: overdue.
+        assertRoundTrip(elapsedMs: wrapMs + 300, msAhead: -500)
+    }
+
+    func testStartAtDeadline_isOffByTheBase_ifReadAsUptime() {
+        // The bug this guards: a target in the app clock read on the raw
+        // uptime clock is wrong by the uptime at launch.
+        let uptime = base + 30.0005
+        let startAt = appTarget(msAhead: 500, uptime: uptime)
+        let wrong = SlimProtoClient.syncStartDeadline(targetJiffies: startAt, uptimeSeconds: uptime)
+        let right = SlimProtoClient.appSyncStartDeadline(targetJiffies: startAt, uptimeSeconds: uptime, baseUptime: base)
+        XCTAssertEqual(right, uptime + 0.5, accuracy: 0.001)
+        XCTAssertNotEqual(wrong, right, accuracy: 1.0)
+    }
+
+    // MARK: - The call sites use the app clock (one base for both directions)
+
+    /// STAT body: event(4) crlf(1) mas(2) buffer(4) fullness(4) bytes(8) signal(2), then jiffies.
+    private func jiffiesField(_ stat: Data) -> UInt32 {
+        return stat.subdata(in: 25..<29).reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+
+    func testStatPacket_carriesAppJiffies_notUptime() {
+        let client = SlimProtoClient()
+        let uptime = base + 12.3455
+        for code in ["STMt", "STMp", "STMs"] {
+            let sent = jiffiesField(client.statusPayload(code, uptimeSeconds: uptime, baseUptime: base))
+            XCTAssertEqual(sent, 12345, code)
+            XCTAssertEqual(sent, SlimProtoClient.appJiffies(uptimeSeconds: uptime, baseUptime: base), code)
+            XCTAssertNotEqual(sent, SlimProtoClient.jiffies(uptimeSeconds: uptime), code)
+        }
+    }
+
+    func testStatPacket_asSent_usesTheProcessClock() {
+        // No injected clock: what sendStatus puts on the wire.
+        let before = SlimProtoClient.appJiffies()
+        let sent = jiffiesField(SlimProtoClient().statusPayload("STMt"))
+        let after = SlimProtoClient.appJiffies()
+        XCTAssertGreaterThanOrEqual(sent, before)
+        XCTAssertLessThanOrEqual(sent, after)
+    }
+
+    private final class SyncStartRecorder: SlimProtoCommandHandlerDelegate, SlimProtoSyncStartTarget {
+        var deadlines: [TimeInterval] = []
+        var resumes = 0
+        func startAtJiffies(_ deadline: TimeInterval) { deadlines.append(deadline) }
+        func didResumeStream() { resumes += 1 }
+        func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {}
+        func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) {}
+        func didPauseStream() {}
+        func didStopStream() {}
+        func didReceiveStatusRequest() {}
+    }
+
+    func testUnpauseCommand_handsOverTheAppClockDeadline() {
+        let handler = SlimProtoCommandHandler()
+        let recorder = SyncStartRecorder()
+        handler.delegate = recorder
+
+        // 30 s after the base; LMS asks for a start 500 ms ahead of our jiffies.
+        let uptime = base + 30.0005
+        let startAt = appTarget(msAhead: 500, uptime: uptime)
+        handler.handleUnpauseCommand(jiffies: startAt, uptimeSeconds: uptime, baseUptime: base)
+
+        XCTAssertEqual(recorder.deadlines.count, 1)
+        XCTAssertEqual(recorder.resumes, 0)
+        let deadline = recorder.deadlines.first ?? 0
+        XCTAssertEqual(deadline, SlimProtoClient.appSyncStartDeadline(
+            targetJiffies: startAt, uptimeSeconds: uptime, baseUptime: base))
+        XCTAssertEqual(deadline, uptime + 0.5, accuracy: 0.001)
+    }
+
+    func testUnpauseCommand_zeroIsAnImmediateResume() {
+        let handler = SlimProtoCommandHandler()
+        let recorder = SyncStartRecorder()
+        handler.delegate = recorder
+        handler.handleUnpauseCommand(jiffies: 0, uptimeSeconds: base + 30, baseUptime: base)
+        XCTAssertEqual(recorder.resumes, 1)
+        XCTAssertTrue(recorder.deadlines.isEmpty)
+    }
 }

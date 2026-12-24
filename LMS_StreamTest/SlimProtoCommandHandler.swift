@@ -13,6 +13,14 @@ protocol SlimProtoCommandHandlerDelegate: AnyObject {
     func didReceiveStatusRequest()
 }
 
+/// Where a synchronized unpause hands its start deadline (the coordinator).
+protocol SlimProtoSyncStartTarget: AnyObject {
+    /// `deadline` is on the `systemUptime` clock, in seconds.
+    func startAtJiffies(_ deadline: TimeInterval)
+}
+
+extension SlimProtoCoordinator: SlimProtoSyncStartTarget {}
+
 class SlimProtoCommandHandler: ObservableObject {
     
     // MARK: - Dependencies
@@ -429,7 +437,9 @@ class SlimProtoCommandHandler: ObservableObject {
     }
 
     // PHASE 2: Enhanced unpause command with synchronized start timing
-    func handleUnpauseCommand(jiffies: UInt32 = 0) {
+    /// The clock parameters are for tests.
+    func handleUnpauseCommand(jiffies: UInt32 = 0, uptimeSeconds: TimeInterval? = nil,
+                              baseUptime: TimeInterval = SlimProtoClient.jiffiesBaseUptime) {
         os_log(.info, log: logger, "▶️ Server unpause command (jiffies: %u)", jiffies)
 
         // The user paused on the phone and LMS has not confirmed it: this 'u'
@@ -467,14 +477,16 @@ class SlimProtoCommandHandler: ObservableObject {
             // Synchronized unpause - start at specific jiffies time
             // Convert wrapping 32-bit jiffies (milliseconds) to a deadline on the
             // unwrapped systemUptime clock (seconds) that the start timers compare with
-            let startAtJiffies = SlimProtoClient.syncStartDeadline(
-                targetJiffies: jiffies,
-                uptimeSeconds: ProcessInfo.processInfo.systemUptime)
+            let now = uptimeSeconds ?? ProcessInfo.processInfo.systemUptime
+            let startAtJiffies = SlimProtoClient.appSyncStartDeadline(
+                targetJiffies: jiffies, uptimeSeconds: now, baseUptime: baseUptime)
 
-            os_log(.info, log: logger, "🎯 Synchronized unpause - start at jiffies %.3f seconds", startAtJiffies)
+            // Never log the deadline itself: it is raw system uptime.
+            os_log(.info, log: logger, "🎯 Synchronized unpause - start at jiffies %u, in %.0f ms",
+                   jiffies, (startAtJiffies - now) * 1000)
 
             // Call AudioPlayer.startAt() for synchronized multi-room playback
-            if let coordinator = delegate as? SlimProtoCoordinator {
+            if let coordinator = delegate as? SlimProtoSyncStartTarget {
                 // Forward to coordinator which routes to AudioManager → AudioPlayer
                 coordinator.startAtJiffies(startAtJiffies)
 

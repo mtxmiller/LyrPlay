@@ -633,7 +633,7 @@ class AudioPlayer: NSObject, ObservableObject {
             return
         }
 
-        os_log(.info, log: logger, "🎯 Synchronized start requested at jiffies %.3f", targetJiffies)
+        os_log(.info, log: logger, "🎯 Synchronized start requested in %.0f ms", (targetJiffies - ProcessInfo.processInfo.systemUptime) * 1000)
 
         // Enter OUTPUT_START_AT state
         playbackState = .startAt(jiffies: targetJiffies)
@@ -667,9 +667,9 @@ class AudioPlayer: NSObject, ObservableObject {
                 // Also handle timeout (if target is >10s in future, something's wrong)
                 if currentJiffies >= targetJiffies || targetJiffies > currentJiffies + 10.0 {
                     if targetJiffies > currentJiffies + 10.0 {
-                        os_log(.error, log: self.logger, "⚠️ Target jiffies %.3f is too far in future (>10s) - starting immediately", targetJiffies)
+                        os_log(.error, log: self.logger, "⚠️ Target jiffies is too far in future (%.0f ms, >10s) - starting immediately", (targetJiffies - currentJiffies) * 1000)
                     } else {
-                        os_log(.info, log: self.logger, "✅ Jiffies target reached! (current: %.3f >= target: %.3f) - starting playback", currentJiffies, targetJiffies)
+                        os_log(.info, log: self.logger, "✅ Jiffies target reached! (%.0f ms past the start time) - starting playback", (currentJiffies - targetJiffies) * 1000)
                     }
 
                     // Transition to running state
@@ -680,7 +680,7 @@ class AudioPlayer: NSObject, ObservableObject {
                     let result = BASS_ChannelPlay(self.currentStream, 0)
 
                     if result != 0 {
-                        os_log(.info, log: self.logger, "▶️ Synchronized playback started at jiffies %.3f", currentJiffies)
+                        os_log(.info, log: self.logger, "▶️ Synchronized playback started")
                         self.delegate?.audioPlayerDidStartPlaying()
                     } else {
                         let errorCode = BASS_ErrorGetCode()
