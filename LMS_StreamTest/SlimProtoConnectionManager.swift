@@ -691,7 +691,8 @@ class SlimProtoConnectionManager {
         }
         
         if isInBackground && backgroundTimeRemaining > 0 {
-            summary += " - Background: \(Int(backgroundTimeRemaining))s"
+            // iOS reports "unlimited" as a value too large for Int.
+            summary += " - Background: \(Int(min(backgroundTimeRemaining, 86_400)))s"
         }
         
         return summary
