@@ -150,7 +150,9 @@ final class LifeboatCache {
     private var flacVariant: Variant = .original
     private var queue: [Track] = []
     private var active: LifeboatDownloadTask?
-    private var activeID: String?
+    /// The file the download in flight is for, in its server's folder (the
+    /// track id alone doesn't say which variant).
+    private var activeFile: String?
     /// Counts the downloads started and cancelled: a completion is the
     /// download in flight's only while its number is still this one (the id
     /// is not enough, another server's song can have it; bd 92bz.3).
@@ -251,7 +253,7 @@ final class LifeboatCache {
     private func cancelActive() {
         active?.cancel()
         active = nil
-        activeID = nil
+        activeFile = nil
         activeToken += 1
     }
 
@@ -365,15 +367,16 @@ final class LifeboatCache {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
         var queued: Set<String> = []  // a song at two places in the queue: one download, one copy
-        queue = wanted.filter { !hasFile($0) && $0.id != activeID  // not again while it downloads
+        // The download in flight is for a file the plan no longer names (the
+        // song left the queue, or FLAC streams as something else now): its
+        // replacement is queued below.
+        if let activeFile = activeFile, !keep.contains(activeFile) { cancelActive() }
+        queue = wanted.filter { !hasFile($0) && fileName(for: $0) != activeFile  // not again while it downloads
             && !failed.contains("\(server ?? "")|\($0.id)|\(variant(for: $0).rawValue)")
             && queued.insert(fileName(for: $0)).inserted }
         if mayDownload() {
             // Copies saved before their cover was (or by an older build).
             for track in wanted where hasFile(track) { downloadArtwork(for: track) }
-        }
-        if let activeID = activeID, !wanted.contains(where: { $0.id == activeID }) {
-            cancelActive()
         }
         os_log(.info, log: logger, "🛟 Plan: %d tracks (%.0f min), %d to download (%{public}s)",
                wanted.count, wanted.reduce(0) { $0 + $1.duration } / 60, queue.count, flacVariant.name)
@@ -410,8 +413,8 @@ final class LifeboatCache {
             savedSeconds: saved.reduce(0) { $0 + $1.duration },
             plannedSeconds: plan.reduce(0) { $0 + $1.duration },
             savedCount: saved.count, plannedCount: plan.count,
-            pendingCount: queue.count + (activeID == nil ? 0 : 1),
-            storageFull: !queue.isEmpty && activeID == nil && !storageHasRoom())
+            pendingCount: queue.count + (activeFile == nil ? 0 : 1),
+            storageFull: !queue.isEmpty && activeFile == nil && !storageHasRoom())
     }
 
     /// The complete copy of the track at playlist `index`, with the strm
@@ -619,7 +622,7 @@ final class LifeboatCache {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
         let started = Date()
-        activeID = track.id
+        activeFile = fileName(for: track.id, variant: usedVariant)
         activeToken += 1
         let token = activeToken
         let task = startDownload(request) { [weak self] location, response, error in
@@ -646,7 +649,7 @@ final class LifeboatCache {
                     return
                 }
                 self.active = nil
-                self.activeID = nil
+                self.activeFile = nil
                 var status = status
                 var stored: URL?
                 if let stagedFile = stagedFile {

@@ -10,8 +10,10 @@ import Testing
 private final class ScopeRig {
     final class FakeTask: LifeboatDownloadTask {
         var cancelled = false
-        func resume() {}
-        func suspend() {}
+        var resumes = 0
+        var suspends = 0
+        func resume() { resumes += 1 }
+        func suspend() { suspends += 1 }
         func cancel() { cancelled = true }
     }
     struct Started {
@@ -44,13 +46,17 @@ private final class ScopeRig {
                       })
     }
 
-    static func track(_ index: Int, id: String, title: String = "", cover: String? = nil) -> LifeboatCache.Track {
-        LifeboatCache.Track(index: index, id: id, title: title, artist: "", album: "", duration: 5, remote: false,
-                            coverID: cover)
+    static func track(_ index: Int, id: String, title: String = "", cover: String? = nil,
+                      duration: Double = 5, type: String? = nil) -> LifeboatCache.Track {
+        LifeboatCache.Track(index: index, id: id, title: title, artist: "", album: "", duration: duration, remote: false,
+                            coverID: cover, sourceType: type)
     }
 
-    func plan(_ cache: LifeboatCache, server: String, _ tracks: [LifeboatCache.Track], mayDownload: Bool = true) {
-        cache.update(upcoming: tracks, elapsed: 0, streamFormat: "MP3", server: server,
+    /// `flacStreamsAs`: the stream is a FLAC file's, in this format (what FLAC copies follow).
+    func plan(_ cache: LifeboatCache, server: String, _ tracks: [LifeboatCache.Track], mayDownload: Bool = true,
+              flacStreamsAs: String? = nil) {
+        cache.update(upcoming: tracks, elapsed: 0, streamFormat: flacStreamsAs ?? "MP3",
+                     streamSourceType: flacStreamsAs == nil ? nil : "flc", server: server,
                      mayDownload: { mayDownload })
     }
 
@@ -230,6 +236,32 @@ struct LifeboatServerScopeTests {
         rig.connected = ScopeRig.b
         rig.plan(cache, server: ScopeRig.b, [ScopeRig.track(0, id: "42", cover: "c1")], mayDownload: false)
         #expect(cache.artworkURL(forIndex: 0) == nil)
+    }
+
+    @Test func aFormatChangeDuringADownloadQueuesTheNewVariant() async {
+        // update() records what FLAC streams as per server in UserDefaults.
+        let learned = UserDefaults.standard.object(forKey: "LifeboatFlacVariants")
+        defer { UserDefaults.standard.set(learned, forKey: "LifeboatFlacVariants") }
+        let rig = ScopeRig()
+        let cache = rig.cache()
+        let queue = [ScopeRig.track(0, id: "42", type: "flc")]
+        rig.plan(cache, server: ScopeRig.a, queue)   // nothing learned: the original file
+        #expect(rig.started.count == 1)
+        #expect(rig.started[0].request.url?.path == "/music/42/download")
+
+        // A FLAC streams as Opus: the copy wanted is the Opus one now.
+        rig.plan(cache, server: ScopeRig.a, queue, flacStreamsAs: "Opus")
+        #expect(rig.started[0].task.cancelled)
+        #expect(rig.started.count == 2)
+        #expect(rig.started.last?.request.url?.path == "/music/42/download.lyo")
+        #expect(cache.downloadSummary.pendingCount == 1)
+
+        await rig.finish(0, byte: 0xF1)   // the original, late: not kept
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        await rig.finish(1, byte: 0x09)
+        #expect(cache.fileURL(forIndex: 0)?.lastPathComponent == "42.opus.audio")
+        #expect(rig.bytes(cache, index: 0) == Data(repeating: 0x09, count: 20_000))
+        #expect(rig.started.count == 2)
     }
 
     @Test func aFailedDownloadOnOneServerDoesNotBlockTheOther() async {
