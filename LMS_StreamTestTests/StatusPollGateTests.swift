@@ -62,4 +62,54 @@ struct StatusPollGateTests {
         let admitted7 = gate.admit(old, server: server, connection: connection)
         #expect(!admitted7)
     }
+
+    // MARK: - Server strings Foundation rewrites (PR #180 review)
+
+    /// What the coordinator stamps a poll with and checks its reply against:
+    /// the string from buildURLString, built again when the reply lands.
+    private func pollServer(host: String) -> String {
+        LMSConnections.buildURLString(useHTTPS: false, host: host, port: 9000, path: "/jsonrpc.js")
+    }
+
+    @Test(arguments: ["192.168.1.8", "müsik.example", "[fe80::1%en0]"])
+    func repliesAreAdmittedWhateverFoundationDoesToTheHost(host: String) {
+        var gate = StatusPollGate()
+        var shownTime = 0.0
+        // Three polls in a row, each reply checked against a freshly built string.
+        for time in [3.0, 6.0, 9.0] {
+            let stamp = gate.stamp(server: pollServer(host: host), connection: connection)
+            if gate.admit(stamp, server: pollServer(host: host), connection: connection) { shownTime = time }
+        }
+        #expect(shownTime == 9)
+
+        // A reversed pair: the newer reply stays.
+        let older = gate.stamp(server: pollServer(host: host), connection: connection)
+        let newer = gate.stamp(server: pollServer(host: host), connection: connection)
+        if gate.admit(newer, server: pollServer(host: host), connection: connection) { shownTime = 15 }
+        if gate.admit(older, server: pollServer(host: host), connection: connection) { shownTime = 12 }
+        #expect(shownTime == 15)
+
+        // A reconnect: the reply sent before it is dropped, the next poll is taken.
+        let reconnected = connection.addingTimeInterval(30)
+        let beforeReconnect = gate.stamp(server: pollServer(host: host), connection: connection)
+        if gate.admit(beforeReconnect, server: pollServer(host: host), connection: reconnected) { shownTime = 18 }
+        #expect(shownTime == 15)
+        let afterReconnect = gate.stamp(server: pollServer(host: host), connection: reconnected)
+        if gate.admit(afterReconnect, server: pollServer(host: host), connection: reconnected) { shownTime = 21 }
+        #expect(shownTime == 21)
+
+        // A server change: the old server's reply is dropped.
+        let oldServer = gate.stamp(server: pollServer(host: host), connection: reconnected)
+        if gate.admit(oldServer, server: pollServer(host: "10.0.0.2"), connection: reconnected) { shownTime = 24 }
+        #expect(shownTime == 21)
+    }
+
+    /// Why the stamp is not URL.absoluteString: for these hosts it differs from
+    /// the string the reply side builds, and every reply was dropped.
+    @Test(arguments: ["müsik.example", "[fe80::1%en0]"])
+    func absoluteStringIsNotTheStampedString(host: String) throws {
+        let server = pollServer(host: host)
+        let url = try #require(URL(string: server))
+        #expect(url.absoluteString != server)
+    }
 }

@@ -3240,6 +3240,14 @@ extension SlimProtoCoordinator {
         //        position, isPlaying ? "YES" : "NO")
     }
     
+    /// The server a status poll is sent to and its reply is checked against.
+    /// The string the URL is built from, never URL.absoluteString: Foundation
+    /// rewrites it (müsik.example → punycode, the % of an IPv6 zone → %25), and
+    /// a stamp that never matches drops every reply.
+    private var statusPollServer: String {
+        settings.buildURLString(path: "/jsonrpc.js")
+    }
+
     /// Fetch actual server time via JSON-RPC (not audio player time)
     func fetchServerTime() {
         guard !settings.activeServerHost.isEmpty else {
@@ -3263,7 +3271,8 @@ extension SlimProtoCoordinator {
             return
         }
         
-        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")) else {
+        let pollServer = statusPollServer
+        guard let url = URL(string: pollServer) else {
             return
         }
         
@@ -3282,7 +3291,7 @@ extension SlimProtoCoordinator {
         request.timeoutInterval = 5.0
         
         let started = Date()
-        let stamp = statusPollGate.stamp(server: url.absoluteString, connection: lastConnectedAt)
+        let stamp = statusPollGate.stamp(server: pollServer, connection: lastConnectedAt)
         URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
             self?.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
@@ -3314,7 +3323,7 @@ extension SlimProtoCoordinator {
 
             // Polls overlap (3 s apart, 5 s timeout): a late reply must not put an
             // older time over a newer one, nor one from another server or connection.
-            guard statusPollGate.admit(stamp, server: settings.buildURLString(path: "/jsonrpc.js"),
+            guard statusPollGate.admit(stamp, server: statusPollServer,
                                        connection: lastConnectedAt) else {
                 os_log(.info, log: logger, "⏱️ Dropping stale server-time poll reply (seq %d)", stamp.seq)
                 return
