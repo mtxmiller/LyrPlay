@@ -246,6 +246,12 @@ class AudioStreamDecoder {
     /// Pending track info for deferred start (when format mismatch during gapless transition)
     /// When next track has different sample rate/channels, we defer starting it until current track finishes
     private var pendingTrack: PendingTrackInfo? = nil
+    /// For tests: a track is waiting for the buffer to empty.
+    var hasDeferredTrack: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingTrack != nil
+    }
 
     /// Information about a track that's waiting to start (due to format mismatch)
     /// Stores decoder handle to keep HTTP connection alive and preserve position 0:00
@@ -1311,13 +1317,29 @@ class AudioStreamDecoder {
 
                 // Store pending track info WITH live decoder
                 // CRITICAL: Don't close decoder! Keep HTTP connection open so we get track from 0:00
-                pendingTrack = PendingTrackInfo(
-                    url: url,
-                    format: format,
-                    decoderStream: decoderStream,  // Keep alive!
-                    sampleRate: actualSampleRate,
-                    channels: actualChannels
-                )
+                // Only while this start is still current: a stop that landed
+                // during the open has already cleared the pending track, and
+                // this one would play when the buffer next empties (bd 92bz.6).
+                stateLock.lock()
+                let stillCurrent = (generation == decodeGeneration)
+                if stillCurrent {
+                    pendingTrack = PendingTrackInfo(
+                        url: url,
+                        format: format,
+                        decoderStream: decoderStream,  // Keep alive!
+                        sampleRate: actualSampleRate,
+                        channels: actualChannels
+                    )
+                }
+                stateLock.unlock()
+                guard stillCurrent else {
+                    os_log(.info, log: logger, "⏭️ Deferred start superseded during stream creation — freeing")
+                    if BASS_StreamFree(decoderStream) == 0 {
+                        os_log(.error, log: logger, "❌ Freeing the superseded decoder stream failed: %d", BASS_ErrorGetCode())
+                    }
+                    decoderStream = 0
+                    return
+                }
 
                 // DON'T close decoder - we need to keep the HTTP connection alive
                 // If we close it, we lose the beginning of the track
@@ -1564,6 +1586,16 @@ class AudioStreamDecoder {
         return isDecoding && generation == decodeGeneration
     }
 
+    /// Whether `generation` is still the current decode. A loop's end or
+    /// error is checked again with this on main, where a stop or a new start
+    /// queued ahead of the delivery has already run: reporting then would
+    /// send the old track's STMd or STMn for the new one (bd 92bz.6).
+    private func isCurrentGeneration(_ generation: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return generation == decodeGeneration
+    }
+
     /// Arm the drain→STMu latch (called from the loop's natural-completion exits).
     private func markDecodeCompletedNaturally() {
         stateLock.lock()
@@ -1679,6 +1711,7 @@ class AudioStreamDecoder {
                                 os_log(.info, log: self.logger, "🎵 Track decode COMPLETE (natural end) - notifying delegate")
                                 self.markDecodeCompletedNaturally()
                                 DispatchQueue.main.async {
+                                    guard self.isCurrentGeneration(generation) else { return }
                                     self.delegate?.audioStreamDecoderDidCompleteTrack(self)
                                 }
                             } else {
@@ -1700,6 +1733,7 @@ class AudioStreamDecoder {
                             os_log(.error, log: self.logger, "❌ Decoder timeout: 10s with no audio decoded - stream may be undecodable")
                             if !self.wasManuallyStopped() {
                                 DispatchQueue.main.async {
+                                    guard self.isCurrentGeneration(generation) else { return }
                                     self.delegate?.audioStreamDecoderDidEncounterError(self, error: -1)
                                 }
                             }
@@ -1716,6 +1750,7 @@ class AudioStreamDecoder {
                     // On error, notify delegate
                     if !self.wasManuallyStopped() {
                         DispatchQueue.main.async {
+                            guard self.isCurrentGeneration(generation) else { return }
                             self.delegate?.audioStreamDecoderDidEncounterError(self, error: Int(error))
                         }
                     }
@@ -1738,6 +1773,7 @@ class AudioStreamDecoder {
                             os_log(.info, log: self.logger, "🎵 Track decode COMPLETE (natural end) - notifying delegate")
                             self.markDecodeCompletedNaturally()
                             DispatchQueue.main.async {
+                                guard self.isCurrentGeneration(generation) else { return }
                                 self.delegate?.audioStreamDecoderDidCompleteTrack(self)
                             }
                         } else {
@@ -1751,6 +1787,7 @@ class AudioStreamDecoder {
                         os_log(.error, log: self.logger, "❌ Decoder timeout: 10s with no audio decoded - stream may be undecodable")
                         if !self.wasManuallyStopped() {
                             DispatchQueue.main.async {
+                                guard self.isCurrentGeneration(generation) else { return }
                                 self.delegate?.audioStreamDecoderDidEncounterError(self, error: -1)
                             }
                         }
@@ -2242,6 +2279,13 @@ class AudioStreamDecoder {
         decodeQueue.async {
             DispatchQueue.main.async(execute: work)
         }
+    }
+
+    /// For tests: returns once everything already queued on decodeQueue has
+    /// finished, without letting main run (what a decode sent to main then
+    /// stays queued there).
+    func waitForQueuedDecodeWork() {
+        decodeQueue.sync {}
     }
 
     /// Mark current buffer position as track boundary for gapless transition

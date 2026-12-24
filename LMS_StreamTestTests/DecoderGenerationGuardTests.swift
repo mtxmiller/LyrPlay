@@ -1,0 +1,278 @@
+// File: DecoderGenerationGuardTests.swift
+// A stop supersedes the decode in flight: nothing from it may arrive
+// afterwards (bd LMS_StreamTest-92bz.6). These drive a real decoder: BASS
+// decodes WAV files written here, and a local socket plays LMS, answering
+// when the test says so. No step waits on a guessed delay.
+import Foundation
+import Testing
+@testable import LMS_StreamTest
+
+@MainActor
+@Suite(.serialized)
+final class DecoderGenerationGuardTests {
+
+    private final class Recorder: AudioStreamDecoderDelegate {
+        var completed = 0
+        var errors = 0
+        func audioStreamDecoderDidCompleteTrack(_ decoder: AudioStreamDecoder) { completed += 1 }
+        func audioStreamDecoderDidEncounterError(_ decoder: AudioStreamDecoder, error: Int) { errors += 1 }
+        func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool) { errors += 1 }
+        func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder) {}
+        func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder) {}
+        func audioStreamDecoderDidDrainAfterTrackComplete(_ decoder: AudioStreamDecoder) {}
+        func audioStreamDecoderDidUnderrunMidTrack(_ decoder: AudioStreamDecoder) {}
+        func audioStreamDecoderDidStartDeferredTrack(_ decoder: AudioStreamDecoder) {}
+        func audioStreamDecoderBufferReady(_ decoder: AudioStreamDecoder) {}
+        func audioStreamDecoderDidRecreatePushStream(_ decoder: AudioStreamDecoder) {}
+        func audioStreamDecoderDidStartPlayback(_ decoder: AudioStreamDecoder) {}
+    }
+
+    /// One HTTP exchange on 127.0.0.1: `requested` when the request has
+    /// arrived, the reply when `answer()` is called, the connection closed by
+    /// `close()`. Every wait on its thread ends by itself after `patience`.
+    private final class HeldServer {
+        static let patience: TimeInterval = 30
+        let port: Int
+        private let listener: Int32
+        private let requested = DispatchSemaphore(value: 0)
+        private let answerNow = DispatchSemaphore(value: 0)
+        private let closeNow = DispatchSemaphore(value: 0)
+        private let finished = DispatchSemaphore(value: 0)
+
+        init(reply body: Data) throws {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let bound = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa -> Bool in
+                    bind(fd, sa, length) == 0 && listen(fd, 1) == 0 && getsockname(fd, sa, &length) == 0
+                }
+            }
+            guard bound else {
+                Darwin.close(fd)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            listener = fd
+            port = Int(UInt16(bigEndian: addr.sin_port))
+            let (requested, answerNow, closeNow, finished) = (self.requested, self.answerNow, self.closeNow, self.finished)
+            Thread.detachNewThread {
+                defer { Darwin.close(fd); finished.signal() }
+                var waiting = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&waiting, 1, Int32(Self.patience * 1000)) > 0 else { return }
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { return }
+                defer { Darwin.close(client) }
+                var on: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                var limit = timeval(tv_sec: Int(Self.patience), tv_usec: 0)
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+                setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+                var request = [UInt8](repeating: 0, count: 4096)
+                guard read(client, &request, request.count) > 0 else { return }
+                requested.signal()
+                guard answerNow.wait(timeout: .now() + Self.patience) == .success else { return }
+                let reply = Data("HTTP/1.0 200 OK\r\nContent-Type: audio/x-wav\r\n\r\n".utf8) + body
+                reply.withUnsafeBytes { bytes in
+                    var sent = 0
+                    while sent < bytes.count {
+                        let n = write(client, bytes.baseAddress! + sent, bytes.count - sent)
+                        if n <= 0 { break }
+                        sent += n
+                    }
+                }
+                _ = closeNow.wait(timeout: .now() + Self.patience)
+            }
+        }
+
+        /// The request has arrived: the decoder's open is waiting for the reply.
+        func waitForRequest() async -> Bool {
+            let requested = self.requested
+            return await withCheckedContinuation { done in
+                DispatchQueue.global().async {
+                    done.resume(returning: requested.wait(timeout: .now() + Self.patience) == .success)
+                }
+            }
+        }
+
+        func answer() { answerNow.signal() }
+
+        /// Ends the exchange, whatever state it is in, and waits for its thread.
+        func close() {
+            answerNow.signal()
+            closeNow.signal()
+            _ = finished.wait(timeout: .now() + Self.patience + 5)
+        }
+    }
+
+    private var files: [URL] = []
+    private var servers: [HeldServer] = []
+    private var decoders: [AudioStreamDecoder] = []
+
+    /// Runs a test, then ends what it started: connections first (a decoder
+    /// waiting on one finishes its work then), decoders, files.
+    private func scenario(_ body: () async throws -> Void) async throws {
+        defer {
+            servers.forEach { $0.close() }
+            decoders.forEach { $0.cleanup(); $0.waitForQueuedDecodeWork() }
+            files.forEach { try? FileManager.default.removeItem(at: $0) }
+        }
+        try await body()
+    }
+
+    /// 16-bit stereo silence. `declaredSeconds`: what the header promises.
+    private static func wav(rate: Int, seconds: Double, declaredSeconds: Double? = nil) -> Data {
+        let dataBytes = Int(Double(rate) * seconds) * 4
+        let declared = Int(Double(rate) * (declaredSeconds ?? seconds)) * 4
+        var d = Data()
+        func le32(_ v: Int) { withUnsafeBytes(of: UInt32(v).littleEndian) { d.append(contentsOf: $0) } }
+        func le16(_ v: Int) { withUnsafeBytes(of: UInt16(v).littleEndian) { d.append(contentsOf: $0) } }
+        d.append(contentsOf: Array("RIFF".utf8)); le32(36 + declared)
+        d.append(contentsOf: Array("WAVEfmt ".utf8)); le32(16); le16(1); le16(2)
+        le32(rate); le32(rate * 4); le16(4); le16(16)
+        d.append(contentsOf: Array("data".utf8)); le32(declared)
+        d.append(Data(count: dataBytes))
+        return d
+    }
+
+    private func wavFileURL(rate: Int, seconds: Double) throws -> String {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("decoder-guard-\(UUID().uuidString).wav")
+        try Self.wav(rate: rate, seconds: seconds).write(to: url)
+        files.append(url)
+        return "file://" + url.path
+    }
+
+    private func server(reply: Data) throws -> HeldServer {
+        let server = try HeldServer(reply: reply)
+        servers.append(server)
+        return server
+    }
+
+    private func makeDecoder() -> (AudioStreamDecoder, Recorder) {
+        _ = AudioManager.shared  // BASS_Init
+        let decoder = AudioStreamDecoder()
+        let recorder = Recorder()
+        decoder.delegate = recorder
+        decoders.append(decoder)
+        return (decoder, recorder)
+    }
+
+    /// Everything the decode queue had queued is done, and so is what it
+    /// sent to main before this returns.
+    private func decodeWorkDelivered(_ decoder: AudioStreamDecoder) async {
+        await withCheckedContinuation { done in
+            decoder.afterQueuedDecodeWork { done.resume() }
+        }
+    }
+
+    /// Everything already queued on main has run.
+    private func mainDrained() async {
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+    }
+
+    // MARK: - Decode end delivered after a stop (review §6 B)
+
+    @Test func aDecodeThatEndsIsReported() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.completed == 1)
+        }
+    }
+
+    @Test func aDecodeEndStillWaitingOnMainIsDroppedByAStop() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+            // Main does not run while the decode ends, so its report is queued on
+            // main; then the stop (LMS's strm q for a skip) runs before it.
+            decoder.waitForQueuedDecodeWork()
+            #expect(recorder.completed == 0)  // still queued
+            decoder.stopDecoding()
+            await mainDrained()
+            #expect(recorder.completed == 0)
+        }
+    }
+
+    // MARK: - Decode error delivered after a stop (review §6 B)
+    // The error is the loop's own: 10 s connected with no audio pushed. The
+    // stream's second of audio is discarded by a skip-ahead, and the server
+    // keeps the connection open.
+
+    private func startStreamThatDecodesNothing() async throws -> (AudioStreamDecoder, Recorder) {
+        let (decoder, recorder) = makeDecoder()
+        decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+        await decodeWorkDelivered(decoder)
+        #expect(recorder.completed == 1)
+        decoder.skipAhead(duration: 60)
+        let openServer = try server(reply: Self.wav(rate: 44100, seconds: 1, declaredSeconds: 60))
+        decoder.startDecodingFromURL("http://127.0.0.1:\(openServer.port)/stream.wav", format: "wav")
+        #expect(await openServer.waitForRequest())
+        openServer.answer()
+        return (decoder, recorder)
+    }
+
+    @Test func aDecodeErrorIsReported() async throws {
+        try await scenario {
+            let (decoder, recorder) = try await startStreamThatDecodesNothing()
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.completed == 1)
+        }
+    }
+
+    @Test func aDecodeErrorStillWaitingOnMainIsDroppedByAStop() async throws {
+        try await scenario {
+            let (decoder, recorder) = try await startStreamThatDecodesNothing()
+            decoder.waitForQueuedDecodeWork()
+            #expect(recorder.errors == 0)  // still queued
+            decoder.stopDecoding()
+            await mainDrained()
+            #expect(recorder.errors == 0)
+            #expect(recorder.completed == 1)
+        }
+    }
+
+    // MARK: - Deferred track published after a stop (review §6 A)
+
+    /// A push stream at 44.1 kHz with nothing left to decode.
+    private func decoderPlaying441() async throws -> AudioStreamDecoder {
+        let (decoder, recorder) = makeDecoder()
+        decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+        await decodeWorkDelivered(decoder)
+        #expect(recorder.completed == 1)
+        return decoder
+    }
+
+    @Test func aGaplessTrackAtAnotherRateWaitsForTheBuffer() async throws {
+        try await scenario {
+            let decoder = try await decoderPlaying441()
+            let slowServer = try server(reply: Self.wav(rate: 48000, seconds: 1))
+            decoder.startDecodingFromURL("http://127.0.0.1:\(slowServer.port)/stream.wav", format: "wav", isNewTrack: true)
+            #expect(await slowServer.waitForRequest())
+            slowServer.answer()
+            await decodeWorkDelivered(decoder)
+            #expect(decoder.hasDeferredTrack)
+        }
+    }
+
+    @Test func aStopDuringTheOpenLeavesNoDeferredTrack() async throws {
+        try await scenario {
+            let decoder = try await decoderPlaying441()
+            let slowServer = try server(reply: Self.wav(rate: 48000, seconds: 1))
+            decoder.startDecodingFromURL("http://127.0.0.1:\(slowServer.port)/stream.wav", format: "wav", isNewTrack: true)
+            #expect(await slowServer.waitForRequest())  // the open is waiting for the answer
+            decoder.stopDecoding()                      // the user skips
+            slowServer.answer()                         // the open returns
+            await decodeWorkDelivered(decoder)
+            #expect(!decoder.hasDeferredTrack)
+        }
+    }
+}
