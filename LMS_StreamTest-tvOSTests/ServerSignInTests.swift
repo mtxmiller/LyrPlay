@@ -53,6 +53,74 @@ struct ServerSignInTests {
         }
     }
 
+    /// A request built for one server keeps that server's rule when the app
+    /// switches to the backup afterwards; a new snapshot describes the backup.
+    @Test func snapshot_keepsItsServerAfterSwitchToBackup() throws {
+        try withTwoServers {
+            let settings = SettingsManager.shared
+            let primaryURL = try #require(URL(string: "http://192.0.2.10:9002/music/abc/cover.jpg"))
+            let backupURL = try #require(URL(string: "https://192.0.2.20:9443/music/abc/cover.jpg"))
+            let primary = ArtworkRequest.Server(settings: settings)
+
+            settings.currentActiveServer = .backup
+
+            let primaryAuth = SettingsManager.generateAuthHeader(username: "tester", password: "secret")
+            #expect(ArtworkRequest(url: primaryURL, server: primary).request.value(forHTTPHeaderField: "Authorization") == primaryAuth)
+            #expect(ArtworkRequest(url: backupURL, server: primary).request.value(forHTTPHeaderField: "Authorization") == nil)
+            var redirected = URLRequest(url: backupURL)
+            redirected.setValue(primaryAuth, forHTTPHeaderField: "Authorization")
+            #expect(primary.scoped(redirected).value(forHTTPHeaderField: "Authorization") == nil)
+
+            let backup = ArtworkRequest.Server(settings: settings)
+            #expect(backup.useHTTPS)
+            #expect(backup.host == "192.0.2.20")
+            #expect(backup.port == 9443)
+            let backupAuth = SettingsManager.generateAuthHeader(username: "spare", password: "other")
+            #expect(ArtworkRequest(url: backupURL).request.value(forHTTPHeaderField: "Authorization") == backupAuth)
+            #expect(ArtworkRequest(url: primaryURL).request.value(forHTTPHeaderField: "Authorization") == nil)
+        }
+    }
+
+    /// Now Playing metadata: the cover URL never carries the login, for the
+    /// server's own covers or for an absolute URL on another host.
+    @Test func metadataArtworkURL_hasNoCredentials() throws {
+        try withTwoServers {
+            let settings = SettingsManager.shared
+            let external = try #require(SlimProtoCoordinator.artworkURLString(
+                from: ["artwork_url": "https://images.example.com/logo.png"], settings: settings))
+            #expect(external == "https://images.example.com/logo.png")
+
+            for track in [["coverid": "abc"], ["artwork_url": "/imageproxy/x/image.png"]] {
+                let string = try #require(SlimProtoCoordinator.artworkURLString(from: track, settings: settings))
+                let url = try #require(URL(string: string))
+                #expect(url.user == nil)
+                #expect(url.password == nil)
+                #expect(url.host == "192.0.2.10")
+            }
+            #expect(SlimProtoCoordinator.artworkURLString(from: ["coverid": "0"], settings: settings) == nil)
+        }
+    }
+
+    /// Sets a primary (http 192.0.2.10:9002, tester) and a backup
+    /// (https 192.0.2.20:9443, spare) on the shared settings for `body`,
+    /// not saved, then puts the old values back.
+    private func withTwoServers<T>(_ body: () throws -> T) rethrows -> T {
+        let s = SettingsManager.shared
+        let saved = (s.currentActiveServer, s.serverHost, s.serverWebPort, s.serverWebUseHTTPS,
+                     s.serverUsername, s.serverPassword, s.backupServerHost, s.backupServerWebPort,
+                     s.backupServerWebUseHTTPS, s.backupServerUsername, s.backupServerPassword)
+        defer {
+            (s.currentActiveServer, s.serverHost, s.serverWebPort, s.serverWebUseHTTPS,
+             s.serverUsername, s.serverPassword, s.backupServerHost, s.backupServerWebPort,
+             s.backupServerWebUseHTTPS, s.backupServerUsername, s.backupServerPassword) = saved
+        }
+        (s.currentActiveServer, s.serverHost, s.serverWebPort, s.serverWebUseHTTPS,
+         s.serverUsername, s.serverPassword) = (.primary, "192.0.2.10", 9002, false, "tester", "secret")
+        (s.backupServerHost, s.backupServerWebPort, s.backupServerWebUseHTTPS,
+         s.backupServerUsername, s.backupServerPassword) = ("192.0.2.20", 9443, true, "spare", "other")
+        return try body()
+    }
+
     /// Sets a test server (192.0.2.10:9002, a documentation address) and
     /// login on the shared settings for `body`, then restores the old values.
     private func withLogin<T>(_ body: () throws -> T) rethrows -> T {

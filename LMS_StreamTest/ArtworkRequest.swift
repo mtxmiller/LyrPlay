@@ -43,9 +43,12 @@ struct ArtworkRequest {
         /// True when `url` is on this server's origin: same scheme, same host
         /// (case-insensitive) and same effective port.
         func owns(_ url: URL) -> Bool {
-            guard !host.isEmpty, let urlHost = url.host,
+            // An IPv6 address is saved as "[2001:db8::1]"; URL.host has no brackets.
+            let brackets = CharacterSet(charactersIn: "[]")
+            let ownHost = host.trimmingCharacters(in: brackets)
+            guard !ownHost.isEmpty, let urlHost = url.host?.trimmingCharacters(in: brackets),
                   url.scheme?.lowercased() == (useHTTPS ? "https" : "http") else { return false }
-            return urlHost.caseInsensitiveCompare(host) == .orderedSame
+            return urlHost.caseInsensitiveCompare(ownHost) == .orderedSame
                 && (url.port ?? (useHTTPS ? 443 : 80)) == port
         }
 

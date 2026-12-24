@@ -55,6 +55,25 @@ struct ArtworkRequestTests {
         #expect(ArtworkRequest(url: url, timeout: 3, server: server).request.timeoutInterval == 3)
     }
 
+    /// A configured IPv6 address is saved with brackets; URL.host has none.
+    @Test func ipv6Host_matchesWithBrackets() throws {
+        let v6 = ArtworkRequest.Server(useHTTPS: false, host: "[2001:db8::1]", port: 9000, authHeader: "Basic v6")
+        func auth(_ string: String) throws -> String? {
+            ArtworkRequest(url: try #require(URL(string: string)), server: v6).request.value(forHTTPHeaderField: "Authorization")
+        }
+        #expect(try auth("http://[2001:db8::1]:9000/music/abc/cover.jpg") == "Basic v6")
+        #expect(try auth("http://[2001:DB8::1]:9000/music/abc/cover.jpg") == "Basic v6")
+        #expect(try auth("http://[2001:db8::1]:9001/music/abc/cover.jpg") == nil)
+        #expect(try auth("http://[2001:db8::2]:9000/music/abc/cover.jpg") == nil)
+    }
+
+    /// A saved cover on disk is not on the LMS server.
+    @Test func fileURL_getsNoLogin() throws {
+        let artwork = ArtworkRequest(url: URL(fileURLWithPath: "/tmp/abc.art"), server: server)
+        #expect(artwork.request.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(artwork.session === URLSession.shared)
+    }
+
     /// The rule the redirect guard applies to the request URLSession proposes.
     @Test func redirectRule_dropsLoginForAnotherOrigin() throws {
         var proposed = URLRequest(url: try #require(URL(string: "https://cdn.example.net/cover.jpg")))
@@ -84,6 +103,27 @@ struct ArtworkRequestTests {
         let data: Data? = await withCheckedContinuation { continuation in
             artwork.dataTask { data, _, _ in continuation.resume(returning: data) }.resume()
         }
+
+        #expect(data == Data("cover".utf8))
+        let seen = RedirectingProtocol.seen
+        #expect(seen.map(\.host) == ["lms.artwork-test.invalid", "cdn.artwork-test.invalid"])
+        #expect(seen.first?.auth == plain.authHeader)
+        #expect(seen.last?.auth == nil)
+    }
+
+    /// The same, through the async API the tvOS loaders use
+    /// (CachedAsyncImage, ControlledPlayer).
+    @Test func redirectToAnotherOrigin_asyncAPI_arrivesWithoutLogin() async throws {
+        URLProtocol.registerClass(RedirectingProtocol.self)
+        defer { URLProtocol.unregisterClass(RedirectingProtocol.self) }
+        RedirectingProtocol.reset()
+
+        let plain = ArtworkRequest.Server(
+            useHTTPS: false, host: "lms.artwork-test.invalid", port: 9002, authHeader: "Basic dGVzdGVyOnNlY3JldA==")
+        let url = try #require(URL(string: "http://lms.artwork-test.invalid:9002/music/abc/cover.jpg"))
+        let artwork = ArtworkRequest(url: url, server: plain)
+
+        let (data, _) = try await artwork.session.data(for: artwork.request, delegate: artwork.redirectGuard)
 
         #expect(data == Data("cover".utf8))
         let seen = RedirectingProtocol.seen
