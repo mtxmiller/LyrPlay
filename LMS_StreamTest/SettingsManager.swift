@@ -1194,11 +1194,14 @@ extension String {
         replacingOccurrences(of: #"://[^/@]+@"#, with: "://***:***@", options: .regularExpression)
     }
 
-    /// Log text with every login taken out, for the exported diagnostic log and
-    /// for text the server sends that is logged whole: URL user:password@ and
-    /// Authorization: Basic values, raw and percent-encoded. A second line of
-    /// defence behind maskingURLCredentials; it may hide more than the login
-    /// (up to the last @ of a word) but never less. bd 92bz.2
+    /// Log text with logins taken out, for the exported diagnostic log: URL
+    /// user:password@, Authorization (any scheme) and Cookie / Set-Cookie
+    /// values, raw and percent-encoded. A second line of defence behind
+    /// maskingURLCredentials. User-info is only looked for in the authority
+    /// (up to the first / ? or #): a password written with an unencoded / is
+    /// not a valid URL and is not caught (injectCredentialsIntoURL always
+    /// encodes it). Every pattern stops at the next / or line end, so the
+    /// time is linear in the text. bd 92bz.2
     var scrubbingCredentials: String {
         var text = self
         for (pattern, template) in Self.credentialScrubs {
@@ -1209,17 +1212,20 @@ extension String {
     }
 
     private static let credentialScrubs: [(String, String)] = [
-        // Authorization: Basic <base64>, as a header, a dictionary dump or percent-encoded.
-        (#"(authorization(?:["']|%22|%27)?(?:\s|%20)*(?::|=|%3A|%3D)(?:\s|%20|\+)*(?:["']|%22|%27)?Basic(?:\s|%20|\+)+)(?:[A-Za-z0-9+/=._~-]|%2B|%2F|%3D)+"#,
+        // Authorization / Cookie / Set-Cookie value: a quoted value to its closing
+        // quote, an unquoted one to the end of the line. Header, key=value and
+        // dictionary or tuple dump forms.
+        (#"\b((?:authorization|cookie)["')\]]{0,3}+[ \t]*+[:=][ \t]*+\(?+[ \t]*+)(?:"(?:[^"\\\r\n]|\\.)*+"?+|'(?:[^'\\\r\n]|\\.)*+'?+|[^\r\n&]*+)"#,
          "$1***"),
-        // user:password@ with a password written without encoding (it may hold / and @):
-        // to the last @ of the word. host:port/ is not a login.
-        (#"://[^\s/?#@:]*:(?!\d{1,5}(?:[/?#\s"',)\]>]|$))\S*@"#, "://***:***@"),
-        // user:password@ as URLComponents writes it.
-        (#"://[^/\s@"]+@"#, "://***:***@"),
-        // The same two inside a percent-encoded URL (%3A%2F%2F user %3A password %40).
-        (#"%3A%2F%2F(?:(?!%2F|%40|%3A)[^\s&"'])*%3A(?!\d{1,5}(?:%2F|%3F|%23|[\s&"']|$))[^\s&"']*%40"#,
-         "%3A%2F%2F***%3A***%40"),
-        (#"%3A%2F%2F(?:(?!%2F|%40)[^\s&"'])+%40"#, "%3A%2F%2F***%3A***%40"),
+        // The same, percent-encoded: to the end of the word.
+        (#"((?:authorization|cookie)(?:%22|%27)?+(?:%20|\+)*+(?:%3A|%3D)(?:%20|\+)*+)[^\s&"']*+"#,
+         "$1***"),
+        // user:password@ in a URL's authority. After a colon the password may hold
+        // spaces and @ (to the last @ of the authority); host:port is not a login,
+        // nor is an IPv6 host.
+        (#"(:\\?+/\\?+/)(?!\[)(?:[^/?#@\s:"]*+:(?!\d{1,5}(?:[/?#\s"',)\]>]|$))[^/?#\r\n"]*|[^/?#@\s"]*+)@"#,
+         "$1***:***@"),
+        // The same inside a percent-encoded URL (%3A%2F%2F user %3A password %40).
+        (#"%3A%2F%2F(?:(?!%2F|%3F|%23)[^\s&"'])*%40"#, "%3A%2F%2F***%3A***%40"),
     ]
 }

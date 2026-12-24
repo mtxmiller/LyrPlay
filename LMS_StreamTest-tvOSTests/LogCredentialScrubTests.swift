@@ -1,6 +1,6 @@
 // File: LogCredentialScrubTests.swift
 // The exported diagnostic log is scrubbed of logins a second time, whatever the
-// log lines did (bd 92bz.2): URL user-info and Authorization: Basic values,
+// log lines did (bd 92bz.2): URL user-info, Authorization and Cookie values,
 // raw and percent-encoded. Synthetic login only.
 import Testing
 import Foundation
@@ -46,15 +46,42 @@ struct LogCredentialScrubTests {
         expectClean(scrubbed)
     }
 
+    // Not as the app writes it, but as a server or a hand-typed URL can: the
+    // password unencoded, with a space, a colon and an @ in it.
     @Test func scrubsUserInfoWrittenWithoutEncoding() {
-        let line = "stream: http://\(Self.user):\(Self.password)@192.168.1.8:9000/stream.mp3?player=aa:bb done"
+        let line = "stream: http://\(Self.user):p@ss:w rd%@192.168.1.8:9000/stream.mp3?player=aa:bb done"
         let scrubbed = line.scrubbingCredentials
         #expect(scrubbed == "stream: http://***:***@192.168.1.8:9000/stream.mp3?player=aa:bb done")
         expectClean(scrubbed)
+        #expect("http://u:p q@host".scrubbingCredentials == "http://***:***@host")
+        #expect(#"{"url":"http:\/\/u:pw@host\/a"}"#.scrubbingCredentials == #"{"url":"http:\/\/***:***@host\/a"}"#)
+    }
+
+    // User-info is only looked for in the authority. Text after the first / ? or #
+    // is never a login, so these stay whole.
+    @Test func leavesAtSignsOutsideTheAuthorityAlone() {
+        let intact = ["http://[::1]:9000/a@b",
+                      "http://host:9000?x=me@example.com",
+                      "http://host:9000/path/with@sign",
+                      "http://host:9000#me@example.com",
+                      "\"http://host:9000\",\"me@example.com\"",
+                      "http://host:9000 (user: a@b)",
+                      "http://host and mail me@example.com",
+                      "lyrplay://settings 12:00:00 a@b"]
+        for text in intact {
+            #expect(text.scrubbingCredentials == text)
+        }
+    }
+
+    // The known gap, by design: an unencoded / ends the authority, so a password
+    // holding one is not seen as a login. It is not a valid URL, and
+    // injectCredentialsIntoURL always percent-encodes the password.
+    @Test func unencodedSlashInAPasswordIsNotALogin() {
+        #expect("http://u:123/foo@host".scrubbingCredentials == "http://u:123/foo@host")
     }
 
     @Test func scrubsUserInfoInAPercentEncodedURL() {
-        let raw = "https://\(Self.user):\(Self.password)@lms.example.com/music/1/cover.jpg"
+        let raw = "https://\(Self.user):p@ss:w rd%@lms.example.com/music/1/cover.jpg"
         for url in [Self.streamURL, raw] {
             let encoded = url.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
             let scrubbed = "redirect?to=\(encoded)&x=1".scrubbingCredentials
@@ -67,17 +94,71 @@ struct LogCredentialScrubTests {
     @Test func scrubsBasicAuthorization() {
         let header = "Authorization: Basic \(Self.basic)"
         let texts = [
-            "HTTP request for flc: GET /stream.mp3?player=aa:bb HTTP/1.0\r\n\(header)\r\nIcy-MetaData: 0\r\n",
+            "GET /stream.mp3?player=aa:bb HTTP/1.0\r\n\(header)\r\nIcy-MetaData: 0\r\n",
             "headers: [\"Authorization\": \"Basic \(Self.basic)\", \"User-Agent\": \"LyrPlay\"]",
             "authorization=Basic \(Self.basic)",
+            "Authorization = (\"Basic \(Self.basic)\")",
+            "\([AnyHashable("Authorization"): "Basic \(Self.basic)"])",
             "sent \(header.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!) ok"
         ]
         for text in texts {
             expectClean(text.scrubbingCredentials)
         }
         #expect(texts[0].scrubbingCredentials
-                == "HTTP request for flc: GET /stream.mp3?player=aa:bb HTTP/1.0\r\nAuthorization: Basic ***\r\nIcy-MetaData: 0\r\n")
-        #expect(texts[1].scrubbingCredentials.contains("\"User-Agent\": \"LyrPlay\""))
+                == "GET /stream.mp3?player=aa:bb HTTP/1.0\r\nAuthorization: ***\r\nIcy-MetaData: 0\r\n")
+        #expect(texts[1].scrubbingCredentials == "headers: [\"Authorization\": ***, \"User-Agent\": \"LyrPlay\"]")
+        #expect(texts[3].scrubbingCredentials == "Authorization = (***)")
+    }
+
+    @Test func scrubsAuthorizationOfAnyScheme() {
+        #expect("Authorization: Bearer xyz.abc-123".scrubbingCredentials == "Authorization: ***")
+        #expect("Proxy-Authorization: Bearer xyz".scrubbingCredentials == "Proxy-Authorization: ***")
+        let digest = #"Digest username="eric", realm="lms", response="6629fae49393a05397450978507c4ef1""#
+        for text in ["Authorization: \(digest)\r\nHost: x", "\(["Authorization": digest])"] {
+            let scrubbed = text.scrubbingCredentials
+            #expect(!scrubbed.contains("6629fae4"))
+            #expect(!scrubbed.contains("eric"))
+        }
+        #expect("Authorization: \(digest)\r\nHost: x".scrubbingCredentials == "Authorization: ***\r\nHost: x")
+        #expect("sent Authorization%3A%20Bearer%20abc%2Bd ok".scrubbingCredentials == "sent Authorization%3A%20*** ok")
+        // Not a header: the word inside a longer name, or with no value separator.
+        for text in ["requestSiriAuthorization: granted", "Siri authorization status 3"] {
+            #expect(text.scrubbingCredentials == text)
+        }
+    }
+
+    @Test func scrubsCookies() {
+        #expect("Cookie: sid=secret; other=1\r\nHost: x".scrubbingCredentials == "Cookie: ***\r\nHost: x")
+        #expect("Set-Cookie: sid=secret; Path=/; HttpOnly".scrubbingCredentials == "Set-Cookie: ***")
+        #expect("[\"Cookie\": \"sid=secret\", \"Accept\": \"*/*\"]".scrubbingCredentials
+                == "[\"Cookie\": ***, \"Accept\": \"*/*\"]")
+        #expect(!"x Cookie%3A%20sid%3Dsecret y".scrubbingCredentials.contains("secret"))
+    }
+
+    // The JSON-RPC debug dumps print whole dictionaries (String(describing:)); a
+    // station URL in one can carry its own login.
+    @Test func scrubsAURLInsideADictionaryDump() {
+        let reply: [String: Any] = ["result": ["playlist_loop": [["url": "http://\(Self.user):p%40ss%3Aw%2Frd%25@radio.example.com/live",
+                                                                  "title": "Radio"]]]]
+        let scrubbed = "✅ JSON-RPC response: \(String(describing: reply))".scrubbingCredentials
+        expectClean(scrubbed)
+        #expect(!scrubbed.contains(Self.user))
+        #expect(scrubbed.contains("http://***:***@radio.example.com/live"))
+        #expect(scrubbed.contains("Radio"))
+    }
+
+    // Linear time: every pattern stops at the next / or line end, so repeated
+    // prefixes that never complete a match cannot make it rescan (200 KB each).
+    @Test func scrubTimeStaysLinearOnRepeatedPrefixes() {
+        let units = ["http://u:p ", "://", "http://u:p q ", "http://u:x@", "http://u:@@@",
+                     "authorization ", "authorization:", "cookie=\"", "%3A%2F%2Fa"]
+        for unit in units {
+            let text = String(repeating: unit, count: 200_000 / unit.count)
+            let start = Date()
+            _ = text.scrubbingCredentials
+            let seconds = Date().timeIntervalSince(start)
+            #expect(seconds < 0.5, "\(unit.debugDescription): \(seconds) s")
+        }
     }
 
     // A complete export: several lines, the login in some, nothing else touched.
@@ -96,7 +177,7 @@ struct LogCredentialScrubTests {
         var lines = clean
         lines.insert("12:00:00.500 [AudioStreamDecoder] 📊 Deferred track: \(Self.streamURL) (format: flc)", at: 2)
         lines.insert("12:00:00.600 [SlimProto] Authorization: Basic \(Self.basic)", at: 4)
-        lines.append("http://\(Self.user):\(Self.password)@192.168.1.8:9000/material/")
+        lines.append("http://\(Self.user):p@ss:w rd%@192.168.1.8:9000/material/")
         let scrubbed = lines.joined(separator: "\n").scrubbingCredentials
         expectClean(scrubbed)
         for line in clean {

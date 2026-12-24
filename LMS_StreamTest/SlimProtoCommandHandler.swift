@@ -220,7 +220,7 @@ class SlimProtoCommandHandler: ObservableObject {
             if payload.count > 24 {
                 let httpData = payload.subdata(in: 24..<payload.count)
                 if let httpRequest = String(data: httpData, encoding: .utf8) {
-                    os_log(.info, log: logger, "HTTP request for %{public}s: %{public}s", formatName, httpRequest.scrubbingCredentials)
+                    os_log(.info, log: logger, "HTTP request for %{public}s: %{public}s", formatName, Self.strmRequestSummary(httpRequest))
                     
                     if let extractedURL = extractURLFromHTTPRequest(httpRequest) {
                         // Inject credentials into URL for password-protected LMS servers
@@ -555,8 +555,43 @@ class SlimProtoCommandHandler: ObservableObject {
         let path = parts[1]
         let fullURL = settings.buildURLString(path: path)
         
-        os_log(.info, log: logger, "🔍 Extracted stream URL: %{public}s", fullURL)
+        os_log(.info, log: logger, "🔍 Extracted stream URL: %{public}s",
+               settings.buildURLString(path: Self.pathWithoutQueryValues(path)))
         return fullURL
+    }
+
+    /// What a strm command's HTTP request is logged as: the method, the path with
+    /// its query values removed (names kept) and the names of the headers. Never
+    /// header values or a body: LMS adds Authorization and Cookie lines, and a
+    /// remote station's request can carry tokens. bd 92bz.2
+    static func strmRequestSummary(_ httpRequest: String) -> String {
+        let lines = httpRequest.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let requestLine = (lines.first ?? "").components(separatedBy: " ")
+        let method = requestLine.first ?? ""
+        let path = requestLine.count >= 2 ? pathWithoutQueryValues(requestLine[1]) : ""
+        // Headers end at the first empty line; what follows is a body.
+        let names = lines.dropFirst().prefix { !$0.isEmpty }.compactMap { line -> String? in
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            let name = line[..<colon]
+            let isName = !name.isEmpty && name.count <= 40
+                && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+            return isName ? String(name) : nil
+        }
+        return "\(method) \(path) [headers: \(names.joined(separator: ", "))]"
+    }
+
+    /// A request path for the log: `/stream.mp3?player=…&x=…`. Query values and
+    /// any fragment are dropped, and a login if the path is a whole URL.
+    static func pathWithoutQueryValues(_ path: String) -> String {
+        let beforeFragment = path.prefix { $0 != "#" }
+        guard let mark = beforeFragment.firstIndex(of: "?") else {
+            return String(beforeFragment).maskingURLCredentials
+        }
+        let names = beforeFragment[beforeFragment.index(after: mark)...]
+            .split(separator: "&")
+            .map { String($0.prefix { $0 != "=" }) + "=…" }
+        return String(beforeFragment[..<mark]).maskingURLCredentials + "?" + names.joined(separator: "&")
     }
     
     // MARK: - Public Interface
