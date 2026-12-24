@@ -141,8 +141,11 @@ final class CarPlayHomeLoader {
 
     /// Show Home built from this content.
     var onShowRows: ((Content) -> Void)?
-    /// Nothing arrived before the deadline.
+    /// Nothing arrived before the deadline, and there is no Home to keep.
     var onShowError: (() -> Void)?
+    /// The load got nothing, but Home already shows rows of this server
+    /// from an earlier load: they stay.
+    var onRefreshFailed: (() -> Void)?
     /// New thumbnails for these rows; the rows themselves are unchanged.
     var onThumbnails: ((Set<Part>, Content) -> Void)?
     /// The active server changed while a load was running. The load is
@@ -154,6 +157,9 @@ final class CarPlayHomeLoader {
     private(set) var content = Content()
     /// Server of the last `start()`; nil before the first and after `invalidate()`.
     private(set) var server: String?
+    /// Server of the rows Home shows now; nil when it shows none (before the
+    /// first rows, on the error screen, after `invalidate()`).
+    private(set) var shownServer: String?
     /// Thumbnails already asked for by the current load ("part-albumID").
     private var artworkRequested: Set<String> = []
 
@@ -198,6 +204,7 @@ final class CarPlayHomeLoader {
         content = Content()
         artworkRequested = []
         server = nil
+        shownServer = nil
     }
 
     /// False for a reply of an older load. A reply of the current load that
@@ -225,10 +232,24 @@ final class CarPlayHomeLoader {
         case .ignore, .store:
             break
         case .showRows:
+            // Three empty replies are what a failed refresh looks like too:
+            // not a reason to empty a Home that has rows of this server.
+            if content.isEmpty, shownServer == server {
+                onRefreshFailed?()
+                return
+            }
+            shownServer = server
             onShowRows?(content)
             loadArtwork(id: id)
         case .showError:
-            onShowError?()
+            // The error screen replaces the whole stack; a slow Refresh must
+            // not do that to a Home that is fine.
+            if shownServer == server {
+                onRefreshFailed?()
+            } else {
+                shownServer = nil
+                onShowError?()
+            }
         }
     }
 
@@ -266,5 +287,53 @@ final class CarPlayHomeLoader {
                 self.onThumbnails?(parts, self.content)
             }
         }
+    }
+}
+
+/// What a SlimProto connection means for CarPlay Home, and which Retry timer
+/// may still act (bd 92bz.9). Main thread only.
+struct CarPlayHomeConnection {
+
+    enum ConnectedAction: Equatable {
+        case none
+        /// A Retry was waiting for this connection: load Home now.
+        case startLoad
+        /// Home shows another server's rows: replace them and load again.
+        case reloadForNewServer
+    }
+
+    private var attempt = 0
+    /// A Retry tapped while disconnected has not led to a Home load yet. Stays
+    /// set after its timer gives up, so a later connection still recovers.
+    private(set) var retryPending = false
+
+    /// Retry tapped while disconnected. Returns the id its timer must present.
+    mutating func retryBegan() -> Int {
+        attempt += 1
+        retryPending = true
+        return attempt
+    }
+
+    /// A Home load started: any Retry is done.
+    mutating func loadStarted() {
+        attempt += 1
+        retryPending = false
+    }
+
+    /// The CarPlay scene connected or disconnected.
+    mutating func sceneChanged() {
+        attempt += 1
+        retryPending = false
+    }
+
+    /// False for the timer of a Retry that something newer has superseded.
+    func timerMayAct(_ attempt: Int) -> Bool {
+        attempt == self.attempt
+    }
+
+    func connected(hasLoadedHome: Bool, homeIsForAnotherServer: Bool) -> ConnectedAction {
+        if retryPending { return .startLoad }
+        if hasLoadedHome && homeIsForAnotherServer { return .reloadForNewServer }
+        return .none
     }
 }

@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import CarPlay
 @testable import LMS_StreamTest
 
 /// `CarPlayHomeLoader` — one CarPlay Home load from request to "what Home
@@ -19,7 +20,8 @@ final class CarPlayHomeLoaderTests: XCTestCase {
         var timers: [(due: TimeInterval, block: () -> Void)] = []
         var now: TimeInterval = 0
 
-        /// What the owner was told, in order: "rows", "error", "thumbnails", "server".
+        /// What the owner was told, in order: "rows", "error", "refresh failed",
+        /// "thumbnails", "server".
         var events: [String] = []
         var shown = CarPlayHomeLoader.Content()
         var thumbnailParts: [Set<CarPlayHomeLoader.Part>] = []
@@ -46,6 +48,7 @@ final class CarPlayHomeLoaderTests: XCTestCase {
                 self.shown = content
             }
             loader.onShowError = { [unowned self] in self.events.append("error") }
+            loader.onRefreshFailed = { [unowned self] in self.events.append("refresh failed") }
             loader.onThumbnails = { [unowned self] parts, content in
                 self.events.append("thumbnails")
                 self.thumbnailParts.append(parts)
@@ -73,8 +76,8 @@ final class CarPlayHomeLoaderTests: XCTestCase {
         }
     }
 
-    private func album(_ id: String, year: Int? = nil) -> Album {
-        Album(id: id, name: "Album \(id)", artist: "Artist", artworkTrackId: "t\(id)", artwork: nil, year: year)
+    private func album(_ id: String) -> Album {
+        Album(id: id, name: "Album \(id)", artist: "Artist", artworkTrackId: "t\(id)", artwork: nil)
     }
 
     private func playlist(_ id: String) -> Playlist {
@@ -103,7 +106,7 @@ final class CarPlayHomeLoaderTests: XCTestCase {
     func testThumbnailsLandingTogetherGiveOneUpdateWithoutNewRows() {
         let rig = Rig()
         rig.loader.start()
-        rig.replyNew([album("1", year: 1999), album("2")])
+        rig.replyNew([album("1"), album("2")])
         rig.replyRandom([album("3")])
         rig.replyPlaylists([])
 
@@ -123,7 +126,6 @@ final class CarPlayHomeLoaderTests: XCTestCase {
         rig.advance(CarPlayHomeLoader.thumbnailUpdateDelay)
         XCTAssertEqual(rig.thumbnailParts.last, [.newMusic])
         XCTAssertNotNil(rig.shown.newMusic[0].artwork)
-        XCTAssertEqual(rig.shown.newMusic[0].year, 1999)
         XCTAssertEqual(rig.shown.newMusic[0].artworkTrackId, "t1")
     }
 
@@ -314,5 +316,176 @@ final class CarPlayHomeLoaderTests: XCTestCase {
         XCTAssertFalse(rig.loader.isForAnotherServer)
         rig.server = "b:9000:"
         XCTAssertTrue(rig.loader.isForAnotherServer)
+    }
+
+    // MARK: A slow or failed Refresh
+
+    private func loadedHome(_ rig: Rig) {
+        rig.loader.start()
+        rig.replyNew([album("1")])
+        rig.replyRandom([album("2")])
+        rig.replyPlaylists([playlist("p")])
+        rig.artworkReplies.removeAll()
+        rig.events.removeAll()
+    }
+
+    func testASlowRefreshOnTheSameServerKeepsTheRows() {
+        let rig = Rig()
+        loadedHome(rig)
+        rig.loader.start()                                  // Refresh
+        rig.advance(CarPlayHomeLoader.metadataDeadline)
+        XCTAssertEqual(rig.events, ["refresh failed"])      // no error screen, no new rows
+        XCTAssertEqual(rig.shown.newMusic.map(\.id), ["1"])
+        XCTAssertEqual(rig.loader.shownServer, "a:9000:")
+
+        rig.replyNew([album("9")])                          // it answers after all
+        XCTAssertEqual(rig.events, ["refresh failed", "rows"])
+        XCTAssertEqual(rig.shown.newMusic.map(\.id), ["9"])
+    }
+
+    func testAFailedRefreshOnTheSameServerKeepsTheRows() {
+        let rig = Rig()
+        loadedHome(rig)
+        rig.loader.start()
+        rig.replyNew([])                                    // three failed requests
+        rig.replyRandom([])
+        rig.replyPlaylists([])
+        XCTAssertEqual(rig.events, ["refresh failed"])
+        XCTAssertEqual(rig.shown.newMusic.map(\.id), ["1"])
+    }
+
+    func testAfterAServerSwitchASlowLoadShowsTheError() {
+        let rig = Rig()
+        loadedHome(rig)
+        rig.server = "b:9000:"
+        rig.loader.start()                                  // the load for server b
+        rig.advance(CarPlayHomeLoader.metadataDeadline)
+        XCTAssertEqual(rig.events, ["error"])
+        XCTAssertNil(rig.loader.shownServer)
+    }
+
+    func testAfterRetryASlowLoadShowsTheError() {
+        // Retry put the Connecting screen up: there is no Home to keep.
+        let rig = Rig()
+        loadedHome(rig)
+        rig.loader.invalidate()
+        rig.loader.start()
+        rig.advance(CarPlayHomeLoader.metadataDeadline)
+        XCTAssertEqual(rig.events, ["error"])
+    }
+
+    // MARK: Tapping a row of the old server
+
+    @MainActor
+    private func anyRow() -> CPListImageRowItem {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { _ in }
+        if #available(iOS 26.0, *) {
+            return CPListImageRowItem(text: "Row",
+                                      elements: [CPListImageRowItemRowElement(image: image, title: nil, subtitle: nil)],
+                                      allowsMultipleLines: false)
+        }
+        return CPListImageRowItem(text: "Row", images: [image])
+    }
+
+    /// The reviewer's case: A's row is still on screen after the switch to B,
+    /// B's metadata has not arrived, the driver taps an A cover.
+    @MainActor
+    func testATapOnTheOldServersRowPlaysNothing() {
+        let rig = Rig()
+        loadedHome(rig)
+        var played: [String] = []
+        var completions = 0
+        // The handler the delegate puts on the row, built as the delegate builds it.
+        let handler = CarPlaySceneDelegate.albumRowHandler(
+            albums: rig.shown.newMusic,
+            rowServer: rig.loader.shownServer,
+            activeServer: { [unowned rig] in rig.server },
+            play: { played.append($0.id) }
+        )
+        let row = anyRow()
+
+        handler(row, 0, { completions += 1 })               // same server: plays
+        XCTAssertEqual(played, ["1"])
+        XCTAssertEqual(completions, 1)
+
+        rig.server = "b:9000:"                              // failover
+        rig.loader.start()                                  // B's load, replies held
+        handler(row, 0, { completions += 1 })
+        XCTAssertEqual(played, ["1"], "no request for A's album on server B")
+        XCTAssertEqual(completions, 2, "completion called exactly once per tap")
+        XCTAssertTrue(rig.artworkReplies.isEmpty)
+    }
+
+    @MainActor
+    func testATapOutsideTheRowCompletesOnce() {
+        var played = 0
+        var completions = 0
+        let handler = CarPlaySceneDelegate.albumRowHandler(
+            albums: [album("1")], rowServer: "a", activeServer: { "a" }, play: { _ in played += 1 })
+        handler(anyRow(), 5, { completions += 1 })
+        handler(anyRow(), -1, { completions += 1 })
+        XCTAssertEqual(played, 0)
+        XCTAssertEqual(completions, 2)
+    }
+
+    @MainActor
+    func testARowWithNoServerPlaysNothing() {
+        var played = 0
+        let handler = CarPlaySceneDelegate.albumRowHandler(
+            albums: [album("1")], rowServer: nil, activeServer: { "a" }, play: { _ in played += 1 })
+        handler(anyRow(), 0, {})
+        XCTAssertEqual(played, 0)
+    }
+}
+
+/// `CarPlayHomeConnection` — which connection loads Home after a Retry, and
+/// which Retry timer may still act. The delegate's own use of it (the
+/// notification observer, the 5 s timer) is not covered here.
+final class CarPlayHomeConnectionTests: XCTestCase {
+
+    /// Home had loaded, then timed out, the coordinator dropped, Retry tapped.
+    func testReconnectBeforeTheRetryTimerLoadsAtOnceAndOnlyOnce() {
+        var connection = CarPlayHomeConnection()
+        connection.loadStarted()                            // the earlier good Home
+        let attempt = connection.retryBegan()
+
+        XCTAssertEqual(connection.connected(hasLoadedHome: true, homeIsForAnotherServer: false), .startLoad)
+        connection.loadStarted()                            // the delegate starts the load
+        XCTAssertFalse(connection.timerMayAct(attempt), "the 5 s timer must not start a second load")
+        XCTAssertEqual(connection.connected(hasLoadedHome: true, homeIsForAnotherServer: false), .none)
+    }
+
+    func testReconnectAfterTheRetryTimerStillLoads() {
+        var connection = CarPlayHomeConnection()
+        connection.loadStarted()
+        let attempt = connection.retryBegan()
+
+        XCTAssertTrue(connection.timerMayAct(attempt))      // 5 s: not connected, error shown
+        XCTAssertTrue(connection.retryPending, "recovery stays armed")
+        XCTAssertEqual(connection.connected(hasLoadedHome: true, homeIsForAnotherServer: false), .startLoad)
+    }
+
+    func testANewerRetrySupersedesTheOlderTimer() {
+        var connection = CarPlayHomeConnection()
+        let first = connection.retryBegan()
+        let second = connection.retryBegan()
+        XCTAssertFalse(connection.timerMayAct(first))
+        XCTAssertTrue(connection.timerMayAct(second))
+    }
+
+    func testACarPlayDisconnectDropsThePendingRetry() {
+        var connection = CarPlayHomeConnection()
+        let attempt = connection.retryBegan()
+        connection.sceneChanged()
+        XCTAssertFalse(connection.timerMayAct(attempt))
+        XCTAssertEqual(connection.connected(hasLoadedHome: false, homeIsForAnotherServer: false), .none)
+    }
+
+    func testAConnectionWithNoRetryOnlyReloadsForAnotherServer() {
+        let connection = CarPlayHomeConnection()
+        XCTAssertEqual(connection.connected(hasLoadedHome: true, homeIsForAnotherServer: false), .none)
+        XCTAssertEqual(connection.connected(hasLoadedHome: true, homeIsForAnotherServer: true), .reloadForNewServer)
+        // Before the first load the first-connect path loads Home.
+        XCTAssertEqual(connection.connected(hasLoadedHome: false, homeIsForAnotherServer: true), .none)
     }
 }
