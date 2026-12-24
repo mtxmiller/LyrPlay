@@ -5453,7 +5453,8 @@ extension SlimProtoCoordinator {
             holding: lifeboat.downloadsHeld, playerState: audioManager.getPlayerState(),
             downloadOpen: stream.connected, decodeComplete: stream.completedNaturally,
             playingCopy: playingCopy != nil || lifeboatActive,
-            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered)
+            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered,
+            capacitySeconds: audioManager.outputBufferCapacitySeconds())
         guard hold != lifeboat.downloadsHeld else { return }
         if hold {
             os_log(.default, log: logger, "🛟 Holding copy downloads - %.0fs of audio queued, the stream needs the link", buffered)
