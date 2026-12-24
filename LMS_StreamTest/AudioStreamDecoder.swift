@@ -467,7 +467,7 @@ class AudioStreamDecoder {
     /// This delays BASS_ChannelPlay() until the target time while continuing to buffer audio
     /// data via BASS_StreamPutData(). This allows multiple players to start in sync.
     func startAtJiffies(_ targetJiffies: TimeInterval) {
-        os_log(.info, log: logger, "🎯 Scheduling synchronized start at jiffies: %.3f", targetJiffies)
+        os_log(.info, log: logger, "🎯 Scheduling synchronized start in %.0f ms", (targetJiffies - ProcessInfo.processInfo.systemUptime) * 1000)
 
         // Store target jiffies and set waiting flag
         syncStartJiffies = targetJiffies
@@ -505,7 +505,7 @@ class AudioStreamDecoder {
 
             // Check if we've reached the target time
             if currentJiffies >= targetJiffies {
-                os_log(.info, log: self.logger, "🎯 Target jiffies reached! Current: %.3f >= Target: %.3f", currentJiffies, targetJiffies)
+                os_log(.info, log: self.logger, "🎯 Target jiffies reached! (%.0f ms past the start time)", (currentJiffies - targetJiffies) * 1000)
                 os_log(.info, log: self.logger, "▶️ Starting synchronized playback NOW")
 
                 // Clear waiting flag and start playback
@@ -874,7 +874,7 @@ class AudioStreamDecoder {
         // Decoder loop will continue buffering data via BASS_StreamPutData
         // Timer will call BASS_ChannelPlay when target jiffies is reached
         if isWaitingForUnpause {
-            os_log(.debug, log: logger, "🎯 Buffering for synchronized start (target: %.3f) - NOT starting playback yet", syncStartJiffies ?? 0)
+            os_log(.debug, log: logger, "🎯 Buffering for synchronized start (in %.0f ms) - NOT starting playback yet", ((syncStartJiffies ?? ProcessInfo.processInfo.systemUptime) - ProcessInfo.processInfo.systemUptime) * 1000)
             os_log(.debug, log: logger, "📊 Decoder will continue pushing data, playback will start at target time")
             return true  // Return success - we're ready, just waiting for sync time
         }

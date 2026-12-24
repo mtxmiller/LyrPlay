@@ -568,7 +568,8 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     }
 
     /// Uptime the app's jiffies clock counts from: 1 s before the app first
-    /// reads it, captured once per process. Jiffies sent to LMS are time since
+    /// reads it, captured once per process (the helpers below take the base
+    /// before they read "now", so the first value is never under 1000). Jiffies sent to LMS are time since
     /// this in-app event, never raw system uptime: Apple's boot-time API rule
     /// (35F9.1) forbids sending uptime off the device (bd LMS_StreamTest-92bz.12).
     /// LMS only needs a steady millisecond counter and re-estimates its epoch
@@ -580,17 +581,20 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     /// The jiffies sent in STAT: milliseconds since `jiffiesBaseUptime`,
     /// wrapping at 32 bits. Same `systemUptime` clock as before, so it still
     /// stops while the device sleeps.
-    static func appJiffies(uptimeSeconds: TimeInterval = ProcessInfo.processInfo.systemUptime,
+    static func appJiffies(uptimeSeconds: TimeInterval? = nil,
                            baseUptime: TimeInterval = jiffiesBaseUptime) -> UInt32 {
-        return jiffies(uptimeSeconds: uptimeSeconds - baseUptime)
+        // "now" is read here, after the caller evaluated the base.
+        let now = uptimeSeconds ?? ProcessInfo.processInfo.systemUptime
+        return jiffies(uptimeSeconds: now - baseUptime)
     }
 
     /// Converts a strm 'u' start-at time, given in the `appJiffies` clock, into
     /// a deadline on the `systemUptime` clock (seconds) for the start timers.
     static func appSyncStartDeadline(targetJiffies: UInt32,
-                                     uptimeSeconds: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                     uptimeSeconds: TimeInterval? = nil,
                                      baseUptime: TimeInterval = jiffiesBaseUptime) -> TimeInterval {
-        return baseUptime + syncStartDeadline(targetJiffies: targetJiffies, uptimeSeconds: uptimeSeconds - baseUptime)
+        let now = uptimeSeconds ?? ProcessInfo.processInfo.systemUptime
+        return baseUptime + syncStartDeadline(targetJiffies: targetJiffies, uptimeSeconds: now - baseUptime)
     }
 
     func sendStatus(_ code: String, serverTimestamp: UInt32 = 0) {
@@ -606,6 +610,29 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // Too spammy - uncomment only for debugging STAT sends
         // os_log(.debug, log: logger, "Sending STAT: %{public}s", code)
 
+        let statusData = statusPayload(code, serverTimestamp: serverTimestamp)
+
+        // Create and send the message
+        let command = "STAT".data(using: .ascii)!
+        let length = UInt32(statusData.count).bigEndian
+        let lengthData = withUnsafeBytes(of: length) { Data($0) }
+
+        var fullMessage = Data()
+        fullMessage.append(command)
+        fullMessage.append(lengthData)
+        fullMessage.append(statusData)
+
+        // Too spammy - uncomment only for debugging STAT packets
+        // os_log(.debug, log: logger, "STAT packet: %{public}s", fullMessage.map { String(format: "%02X", $0) }.joined(separator: " "))
+
+        socket.write(fullMessage, withTimeout: 30, tag: 2)
+        offlineEvents.sent(code)
+    }
+
+    /// The STAT body `sendStatus` sends. The clock parameters are for tests.
+    func statusPayload(_ code: String, serverTimestamp: UInt32 = 0,
+                       uptimeSeconds: TimeInterval? = nil,
+                       baseUptime: TimeInterval = SlimProtoClient.jiffiesBaseUptime) -> Data {
         var statusData = Data()
         
         // Event code (4 bytes, space-padded)
@@ -670,7 +697,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // Server calculates player's jiffies epoch based on this value
         // Using wrong time source causes synchronized start to target far future
         // Time since an in-app event, not raw uptime (see jiffiesBaseUptime)
-        let jiffies = SlimProtoClient.appJiffies()
+        let jiffies = SlimProtoClient.appJiffies(uptimeSeconds: uptimeSeconds, baseUptime: baseUptime)
         statusData.append(Data([
             UInt8((jiffies >> 24) & 0xff),
             UInt8((jiffies >> 16) & 0xff),
@@ -753,22 +780,8 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         
         // Error code (2 bytes)
         statusData.append(Data([0x00, 0x00]))
-        
-        // Create and send the message
-        let command = "STAT".data(using: .ascii)!
-        let length = UInt32(statusData.count).bigEndian
-        let lengthData = withUnsafeBytes(of: length) { Data($0) }
-        
-        var fullMessage = Data()
-        fullMessage.append(command)
-        fullMessage.append(lengthData)
-        fullMessage.append(statusData)
 
-        // Too spammy - uncomment only for debugging STAT packets
-        // os_log(.debug, log: logger, "STAT packet: %{public}s", fullMessage.map { String(format: "%02X", $0) }.joined(separator: " "))
-
-        socket.write(fullMessage, withTimeout: 30, tag: 2)
-        offlineEvents.sent(code)
+        return statusData
     }
 
     // MARK: - Public Interface

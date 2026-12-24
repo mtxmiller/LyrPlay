@@ -234,4 +234,70 @@ final class SlimProtoJiffiesTests: XCTestCase {
         XCTAssertEqual(right, uptime + 0.5, accuracy: 0.001)
         XCTAssertNotEqual(wrong, right, accuracy: 1.0)
     }
+
+    // MARK: - The call sites use the app clock (one base for both directions)
+
+    /// STAT body: event(4) crlf(1) mas(2) buffer(4) fullness(4) bytes(8) signal(2), then jiffies.
+    private func jiffiesField(_ stat: Data) -> UInt32 {
+        return stat.subdata(in: 25..<29).reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+
+    func testStatPacket_carriesAppJiffies_notUptime() {
+        let client = SlimProtoClient()
+        let uptime = base + 12.3455
+        for code in ["STMt", "STMp", "STMs"] {
+            let sent = jiffiesField(client.statusPayload(code, uptimeSeconds: uptime, baseUptime: base))
+            XCTAssertEqual(sent, 12345, code)
+            XCTAssertEqual(sent, SlimProtoClient.appJiffies(uptimeSeconds: uptime, baseUptime: base), code)
+            XCTAssertNotEqual(sent, SlimProtoClient.jiffies(uptimeSeconds: uptime), code)
+        }
+    }
+
+    func testStatPacket_asSent_usesTheProcessClock() {
+        // No injected clock: what sendStatus puts on the wire.
+        let before = SlimProtoClient.appJiffies()
+        let sent = jiffiesField(SlimProtoClient().statusPayload("STMt"))
+        let after = SlimProtoClient.appJiffies()
+        XCTAssertGreaterThanOrEqual(sent, before)
+        XCTAssertLessThanOrEqual(sent, after)
+    }
+
+    private final class SyncStartRecorder: SlimProtoCommandHandlerDelegate, SlimProtoSyncStartTarget {
+        var deadlines: [TimeInterval] = []
+        var resumes = 0
+        func startAtJiffies(_ deadline: TimeInterval) { deadlines.append(deadline) }
+        func didResumeStream() { resumes += 1 }
+        func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {}
+        func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) {}
+        func didPauseStream() {}
+        func didStopStream() {}
+        func didReceiveStatusRequest() {}
+    }
+
+    func testUnpauseCommand_handsOverTheAppClockDeadline() {
+        let handler = SlimProtoCommandHandler()
+        let recorder = SyncStartRecorder()
+        handler.delegate = recorder
+
+        // 30 s after the base; LMS asks for a start 500 ms ahead of our jiffies.
+        let uptime = base + 30.0005
+        let startAt = appTarget(msAhead: 500, uptime: uptime)
+        handler.handleUnpauseCommand(jiffies: startAt, uptimeSeconds: uptime, baseUptime: base)
+
+        XCTAssertEqual(recorder.deadlines.count, 1)
+        XCTAssertEqual(recorder.resumes, 0)
+        let deadline = recorder.deadlines.first ?? 0
+        XCTAssertEqual(deadline, SlimProtoClient.appSyncStartDeadline(
+            targetJiffies: startAt, uptimeSeconds: uptime, baseUptime: base))
+        XCTAssertEqual(deadline, uptime + 0.5, accuracy: 0.001)
+    }
+
+    func testUnpauseCommand_zeroIsAnImmediateResume() {
+        let handler = SlimProtoCommandHandler()
+        let recorder = SyncStartRecorder()
+        handler.delegate = recorder
+        handler.handleUnpauseCommand(jiffies: 0, uptimeSeconds: base + 30, baseUptime: base)
+        XCTAssertEqual(recorder.resumes, 1)
+        XCTAssertTrue(recorder.deadlines.isEmpty)
+    }
 }
