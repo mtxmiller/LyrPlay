@@ -775,12 +775,10 @@ def o22_missing_copy_in_plan(oracle, album_id):
     ids = play_order_ids(oracle)
     durations = oracle.playlist_durations()
     nxt = s0["index"] + 1
-    container = subprocess.run(["xcrun", "simctl", "get_app_container", SIM_NAME, "elm.LMS-StreamTest", "data"],
-                               capture_output=True, text=True, check=True).stdout.strip()
     # <id>.audio for an original copy, <id>.<variant>.audio for a transcode
-    copies = glob.glob(os.path.join(container, "Library", "Caches", "Lifeboat", f"{ids[nxt]}.*audio"))
+    copies = glob.glob(os.path.join(lifeboat_dir(), f"{ids[nxt]}.*audio"))
     if not copies:
-        raise CheckFailed(f"no copy of the next track (id {ids[nxt]}) to remove in {container}")
+        raise CheckFailed(f"no copy of the next track (id {ids[nxt]}) to remove in {lifeboat_dir()}")
     victim = copies[0]
     os.remove(victim)
     print(f"   … removed the copy of track {nxt} (id {ids[nxt]})", flush=True)
@@ -1104,10 +1102,34 @@ def download_requests(since):
     return [r for r in reply["requests"] if r["request"].startswith("GET /music/")]
 
 
-def lifeboat_dir():
+def lifeboat_root():
     container = subprocess.run(["xcrun", "simctl", "get_app_container", SIM_NAME, "elm.LMS-StreamTest", "data"],
                                capture_output=True, text=True, check=True).stdout.strip()
     return os.path.join(container, "Library", "Caches", "Lifeboat")
+
+
+# The server the app is given (run.sh): the saved plan must be this one's.
+APP_SERVER = f"{smoke.LMS_HOST}:{os.environ.get('LYRPLAY_APP_SLIM_PORT', os.environ.get('LYRPLAY_SLIM_PORT', '3490'))}"
+
+
+def server_folder_name(server):
+    """LifeboatCache.folderName(for:): all but letters and digits percent-encoded, + ".server"."""
+    return "".join(c if c.isalnum() else "".join(f"%{b:02X}" for b in c.encode()) for c in server) + ".server"
+
+
+def lifeboat_dir():
+    """The folder of the saved plan's server: the only copies the app uses
+    (bd 92bz.3). Not a search of every folder: another server's copies must
+    not count. No plan yet: a folder that does not exist (nothing saved)."""
+    root = lifeboat_root()
+    try:
+        with open(os.path.join(root, "plan.json")) as f:
+            server = json.load(f).get("server")
+    except (OSError, ValueError):
+        return os.path.join(root, "no-plan")
+    if server != APP_SERVER:
+        raise CheckFailed(f"the saved plan is for server {server!r}, the rig's app is on {APP_SERVER!r}")
+    return os.path.join(root, server_folder_name(server))
 
 
 def wait_for_copies(oracle, indexes, timeout=120):
