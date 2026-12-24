@@ -347,11 +347,18 @@ private struct ServerStep: View {
         }
         guard errors.isEmpty else { return }
 
+        // A login untouched here stays with the server it was saved for; it
+        // is not sent to a different address (bd 92bz.13).
+        let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loginEdited = trimmedUsername != settings.serverUsername || password != settings.serverPassword
+        if settings.applyLoginCarry(for: .primary, newHost: trimmedHost, newWebPort: webPortInt,
+                                    loginEdited: loginEdited) == .keep {
+            settings.serverUsername = trimmedUsername
+            settings.serverPassword = password
+        }
         settings.serverHost = trimmedHost
         settings.serverWebPort = webPortInt
         settings.serverSlimProtoPort = slimPortInt
-        settings.serverUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.serverPassword = password
         settings.serverWebUseHTTPS = useHTTPS
         settings.serverAllowSelfSignedCert = useHTTPS ? allowSelfSignedCert : false
         settings.saveSettings()   // credentials go to the Keychain

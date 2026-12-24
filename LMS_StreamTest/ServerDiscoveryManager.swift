@@ -57,10 +57,33 @@ class ServerDiscoveryManager: ObservableObject {
         }
     }
     
+    enum ServerValidation: Equatable {
+        /// Answered the JSON-RPC `version` query like LMS.
+        case lms
+        /// HTTP 401: LMS with password protection on (Settings › Advanced ›
+        /// Security). A real server, but the user has to sign in.
+        case needsSignIn
+        case notLMS
+    }
+
+    /// Classifies the reply to the JSON-RPC `version ?` query. Only a 2xx
+    /// with `{"result": {"_version": "…"}}` is LMS; a 401 is LMS asking for
+    /// a login (same rule as tvOS `ServerSetup.needsSignIn`). Anything else
+    /// (another web server on that port, an error page, no reply) is not.
+    static func classifyValidation(statusCode: Int?, data: Data?) -> ServerValidation {
+        guard let statusCode else { return .notLMS }
+        if statusCode == 401 { return .needsSignIn }
+        guard (200...299).contains(statusCode), let data,
+              let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = reply["result"] as? [String: Any],
+              let version = result["_version"] as? String, !version.isEmpty else { return .notLMS }
+        return .lms
+    }
+
     /// Validate a server is actually LMS
-    func validateServer(_ server: DiscoveredServer, completion: @escaping (Bool) -> Void) {
+    func validateServer(_ server: DiscoveredServer, completion: @escaping (ServerValidation) -> Void) {
         guard let url = URL(string: "http://\(server.host):\(server.port)/jsonrpc.js") else {
-            completion(false)
+            completion(.notLMS)
             return
         }
         
@@ -71,7 +94,7 @@ class ServerDiscoveryManager: ObservableObject {
         ]
         
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
-            completion(false)
+            completion(.notLMS)
             return
         }
         
@@ -82,9 +105,10 @@ class ServerDiscoveryManager: ObservableObject {
         request.timeoutInterval = 3.0
         
         URLSession.shared.dataTask(with: request) { data, response, error in
-            let isValid = (data != nil && error == nil)
+            let statusCode = error == nil ? (response as? HTTPURLResponse)?.statusCode : nil
+            let validation = Self.classifyValidation(statusCode: statusCode, data: data)
             DispatchQueue.main.async {
-                completion(isValid)
+                completion(validation)
             }
         }.resume()
     }

@@ -793,6 +793,12 @@ struct ServerConfigView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
 
+                if loginStaysWithOldServer {
+                    Text("This login was saved for \(settings.serverHost). It is not used for a different server: enter it again if the new server needs it.")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+
                 if !serverUsername.isEmpty {
                     Button("Clear Credentials") {
                         serverUsername = ""
@@ -883,6 +889,23 @@ struct ServerConfigView: View {
     private func testConnection() {
         showingConnectionTest = true
     }
+
+    private var trimmedUsername: String {
+        serverUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var loginEdited: Bool {
+        trimmedUsername != settings.serverUsername || serverPassword != settings.serverPassword
+    }
+
+    /// The saved login is still in the fields but the address is another
+    /// server: Save will not carry it over (bd 92bz.13).
+    private var loginStaysWithOldServer: Bool {
+        !settings.serverUsername.isEmpty && SettingsManager.loginCarry(
+            savedHost: settings.serverHost, savedWebPort: settings.serverWebPort,
+            newHost: serverHost, newWebPort: settings.serverWebPort,
+            loginEdited: loginEdited) == .forget
+    }
     
     private func saveSettings() {
         validateAndSave()
@@ -900,9 +923,15 @@ struct ServerConfigView: View {
 
         // ServerConfigView always edits the primary server. Backup is edited
         // via BackupServerConfigView — keeps the mapping one row → one field.
+        // A login untouched in this edit stays with the server it was saved
+        // for; it is not sent to a different address (bd 92bz.13).
+        let username = trimmedUsername
+        if settings.applyLoginCarry(for: .primary, newHost: trimmedHost, newWebPort: settings.serverWebPort,
+                                    loginEdited: loginEdited) == .keep {
+            settings.serverUsername = username
+            settings.serverPassword = serverPassword
+        }
         settings.serverHost = trimmedHost
-        settings.serverUsername = serverUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.serverPassword = serverPassword
         settings.serverWebUseHTTPS = webUseHTTPS
         settings.serverAllowSelfSignedCert = webUseHTTPS ? allowSelfSignedCert : false
 
@@ -1091,6 +1120,8 @@ struct AdvancedConfigView: View {
             return
         }
         
+        // Another web port on the same host is another server (bd 92bz.13).
+        settings.applyLoginCarry(for: .primary, newHost: settings.serverHost, newWebPort: webPortInt)
         settings.serverWebPort = webPortInt
         settings.serverSlimProtoPort = slimPortInt
         settings.connectionTimeout = connectionTimeout
@@ -1644,11 +1675,17 @@ struct BackupServerConfigView: View {
             return
         }
         
+        // See ServerConfigView.validateAndSave (bd 92bz.13).
+        let username = backupUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loginEdited = username != settings.backupServerUsername || backupPassword != settings.backupServerPassword
+        if settings.applyLoginCarry(for: .backup, newHost: trimmedHost, newWebPort: webPortInt,
+                                    loginEdited: loginEdited) == .keep {
+            settings.backupServerUsername = username
+            settings.backupServerPassword = backupPassword
+        }
         settings.backupServerHost = trimmedHost
         settings.backupServerWebPort = webPortInt
         settings.backupServerSlimProtoPort = slimPortInt
-        settings.backupServerUsername = backupUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.backupServerPassword = backupPassword
         settings.backupServerWebUseHTTPS = backupWebUseHTTPS
         settings.backupServerAllowSelfSignedCert = backupAllowSelfSignedCert
         settings.saveSettings()
@@ -1667,6 +1704,8 @@ struct ServerDiscoverySettingsView: View {
     @Environment(\.presentationMode) var presentationMode
     @State private var showingAlert = false
     @State private var alertMessage = ""
+    @State private var signInAfterAlert = false
+    @State private var showingSignIn = false
     
     var body: some View {
         NavigationView {
@@ -1732,13 +1771,23 @@ struct ServerDiscoverySettingsView: View {
                 
                 Spacer()
             }
+            .background(
+                // Opened after picking a password-protected server.
+                NavigationLink(destination: ServerConfigView(), isActive: $showingSignIn) { EmptyView() }
+                    .hidden()
+            )
             .navigationTitle("Server Discovery")
             .navigationBarItems(trailing: Button("Done") {
                 presentationMode.wrappedValue.dismiss()
             })
         }
         .alert("Server Selected", isPresented: $showingAlert) {
-            Button("OK") { }
+            Button("OK") {
+                if signInAfterAlert {
+                    signInAfterAlert = false
+                    showingSignIn = true
+                }
+            }
         } message: {
             Text(alertMessage)
         }
@@ -1756,24 +1805,35 @@ struct ServerDiscoverySettingsView: View {
     
     private func selectServer(_ server: DiscoveredServer) {
         // Validate server first
-        discoveryManager.validateServer(server) { isValid in
-            if isValid {
-                // Save to settings
-                settings.serverHost = server.host
-                settings.serverWebPort = server.port
-                settings.serverSlimProtoPort = 3483
-                settings.saveSettings()
-                
+        discoveryManager.validateServer(server) { validation in
+            guard validation != .notLMS else {
+                alertMessage = "Unable to connect to server '\(server.name)' at \(server.host). Please try another server."
+                showingAlert = true
+                return
+            }
+
+            // Save to settings. The stored login stays only when this is the
+            // server it was saved for (bd 92bz.13).
+            settings.applyLoginCarry(for: .primary, newHost: server.host, newWebPort: server.port)
+            settings.serverHost = server.host
+            settings.serverWebPort = server.port
+            settings.serverSlimProtoPort = 3483
+            settings.saveSettings()
+
+            if validation == .needsSignIn && settings.serverUsername.isEmpty {
+                // Password-protected server and no login for it: lead the
+                // user to the login fields instead of closing.
+                signInAfterAlert = true
+                alertMessage = "Server '\(server.name)' at \(server.host) has been selected. It has password protection on: enter its username and password on the next screen."
+                showingAlert = true
+            } else {
                 alertMessage = "Server '\(server.name)' at \(server.host) has been selected and saved to your settings."
                 showingAlert = true
-                
+
                 // Auto-dismiss after selection
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                     presentationMode.wrappedValue.dismiss()
                 }
-            } else {
-                alertMessage = "Unable to connect to server '\(server.name)' at \(server.host). Please try another server."
-                showingAlert = true
             }
         }
     }

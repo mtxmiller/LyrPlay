@@ -534,6 +534,60 @@ class SettingsManager: ObservableObject {
         return unreadable ? .keep : .delete
     }
 
+    enum LoginCarry: Equatable { case keep, forget }
+
+    /// True when both addresses are the same LMS server: same host (case and
+    /// surrounding spaces ignored) and same web port. Two servers can share
+    /// one host (lms + lms-demo on one machine), so the port counts.
+    static func isSameServer(host: String, webPort: Int, asHost otherHost: String, webPort otherWebPort: Int) -> Bool {
+        let a = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let b = otherHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return a == b && webPort == otherWebPort
+    }
+
+    /// What happens to a server's stored login when its address is saved
+    /// (bd 92bz.13). A login belongs to one host + web port: it stays for the
+    /// same server and is forgotten for a different one, unless the user
+    /// typed a login in the same edit (`loginEdited`).
+    static func loginCarry(savedHost: String, savedWebPort: Int,
+                           newHost: String, newWebPort: Int,
+                           loginEdited: Bool) -> LoginCarry {
+        if loginEdited { return .keep }
+        return isSameServer(host: savedHost, webPort: savedWebPort, asHost: newHost, webPort: newWebPort) ? .keep : .forget
+    }
+
+    /// Call before writing a new host or web port for `server`. Forgets the
+    /// slot's login when the address is a different server, so the next
+    /// saveSettings() removes it from the Keychain. Also when the item
+    /// couldn't be read at launch (GH #146): it belongs to the old server,
+    /// and must not be adopted for the new one after unlock.
+    @discardableResult
+    func applyLoginCarry(for server: ServerType, newHost: String, newWebPort: Int, loginEdited: Bool = false) -> LoginCarry {
+        let carry: LoginCarry
+        switch server {
+        case .primary:
+            carry = Self.loginCarry(savedHost: serverHost, savedWebPort: serverWebPort,
+                                    newHost: newHost, newWebPort: newWebPort, loginEdited: loginEdited)
+            if carry == .forget {
+                serverUsername = ""
+                serverPassword = ""
+                primaryCredentialsUnreadable = false
+            }
+        case .backup:
+            carry = Self.loginCarry(savedHost: backupServerHost, savedWebPort: backupServerWebPort,
+                                    newHost: newHost, newWebPort: newWebPort, loginEdited: loginEdited)
+            if carry == .forget {
+                backupServerUsername = ""
+                backupServerPassword = ""
+                backupCredentialsUnreadable = false
+            }
+        }
+        if carry == .forget {
+            os_log(.default, log: logger, "🔐 Server address changed - stored login for the old server forgotten")
+        }
+        return carry
+    }
+
     /// The phone unlocked: read credentials a locked launch couldn't. Values
     /// the user typed meanwhile (non-empty) win and were already saved.
     private func reloadUnreadableCredentials() {
