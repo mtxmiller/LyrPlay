@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Combine
 @testable import LMS_StreamTest_tvOS
 
 /// bd 9dtq (GH #103): choosing and controlling another LMS player.
@@ -78,5 +79,34 @@ struct ControlledPlayerTests {
     @Test func status_emptyPlaylistHasNoTrack() {
         let status = PlayerStatus.parse(["mode": "stop", "power": 0])
         #expect(!status.hasTrack && !status.isPoweredOn && !status.isPlaying)
+    }
+
+    /// bd 92bz.10: a poll that brings the same status must not publish.
+    @MainActor @Test func apply_publishesOnlyWhenStatusChanged() {
+        let player = ControlledPlayer.shared
+        // With another player selected the live poll would publish too.
+        guard !player.isRemote else { return }
+
+        var paused = PlayerStatus()
+        paused.mode = "pause"
+        paused.time = 12.5
+        paused.title = "apply_publishesOnlyWhenStatusChanged"
+        paused.hasTrack = true
+
+        var published = 0
+        let observer = player.objectWillChange.sink { published += 1 }
+        defer { observer.cancel() }
+
+        player.apply(paused)
+        #expect(published == 1)
+        player.apply(paused)
+        player.apply(paused)
+        #expect(published == 1)
+
+        var moved = paused
+        moved.time = 13.5
+        player.apply(moved)
+        #expect(published == 2)
+        #expect(player.status == moved)
     }
 }

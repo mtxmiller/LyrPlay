@@ -172,8 +172,11 @@ final class ControlledPlayer: ObservableObject {
         }
     }
 
-    private func apply(_ new: PlayerStatus) {
-        status = new
+    /// Internal for tests.
+    func apply(_ new: PlayerStatus) {
+        // Assigning an equal value still publishes and redraws every
+        // observing view once a second (bd 92bz.10).
+        if new != status { status = new }
         statusAt = Date()
         loadArtworkIfNeeded(for: new)
         // Keep Screen Awake follows the controlled player.
