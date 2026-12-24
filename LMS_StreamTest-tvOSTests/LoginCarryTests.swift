@@ -1,4 +1,5 @@
 import Testing
+import XCTest
 import Foundation
 @testable import LMS_StreamTest_tvOS
 
@@ -114,5 +115,144 @@ struct ServerValidationTests {
 
     @Test func noReplyIsNotLMS() {
         #expect(classify(nil, nil) == .notLMS)
+    }
+}
+
+/// A Keychain under its own service name, so these tests never touch the
+/// app's real logins. Can fail deletes and reads like a locked Apple TV.
+private final class TestKeychain: KeychainManager {
+    var failDeletes = false
+    var unreadable = false
+
+    init() { super.init(service: "LyrPlay-LMS-Auth-UnitTests") }
+
+    @discardableResult
+    override func delete(for serverKey: ServerKey) -> Bool {
+        failDeletes ? false : super.delete(for: serverKey)
+    }
+
+    override func loadResult(for serverKey: ServerKey) -> LoadResult {
+        unreadable ? .unavailable(errSecInteractionNotAllowed) : super.loadResult(for: serverKey)
+    }
+}
+
+/// tvOS saves a picked server through `ServerSetup.commit` (discovery,
+/// manual entry, sign-in). Runs on the shared SettingsManager with a test
+/// Keychain; the app's defaults and in-memory settings are put back.
+@MainActor
+final class ServerSetupCommitLoginTests: XCTestCase {
+
+    private let bundleID = Bundle.main.bundleIdentifier ?? "elm.LMS-StreamTest"
+    private let settings = SettingsManager.shared
+    private let keychain = TestKeychain()
+    private var savedDefaults: [String: Any]?
+    private var saved: (host: String, webPort: Int, slimPort: Int, username: String, password: String)?
+
+    private let serverA = "192.0.2.10"   // documentation addresses
+    private let serverB = "192.0.2.11"
+
+    /// Copy of the app's defaults while a test runs, for `setUp` to put back
+    /// if the run dies before `tearDown`.
+    private let defaultsBackup = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ServerSetupCommitLoginTests-defaults.plist")
+
+    override func setUp() async throws {
+        if let leftover = NSDictionary(contentsOf: defaultsBackup) as? [String: Any] {
+            UserDefaults.standard.setPersistentDomain(leftover, forName: bundleID)
+            let defaults = UserDefaults.standard
+            settings.serverHost = defaults.string(forKey: "ServerHost") ?? ""
+            settings.serverWebPort = defaults.object(forKey: "ServerWebPort") as? Int ?? 9000
+            settings.serverSlimProtoPort = defaults.object(forKey: "ServerSlimProtoPort") as? Int ?? 3483
+        }
+        savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
+        ((savedDefaults ?? [:]) as NSDictionary).write(to: defaultsBackup, atomically: true)
+        saved = (settings.serverHost, settings.serverWebPort, settings.serverSlimProtoPort,
+                 settings.serverUsername, settings.serverPassword)
+
+        keychain.delete(for: .primary)
+        settings.keychain = keychain
+        settings.serverHost = serverA
+        settings.serverWebPort = 9000
+        settings.serverSlimProtoPort = 3483
+        settings.serverUsername = ""
+        settings.serverPassword = ""
+        // A login for server A from a version that stored no server on it.
+        keychain.save(username: "carry-test-user", password: "carry-test-pass", for: .primary)
+    }
+
+    override func tearDown() async throws {
+        keychain.failDeletes = false
+        keychain.unreadable = false
+        keychain.delete(for: .primary)
+        settings.loadStoredLogins()
+        settings.keychain = KeychainManager.shared
+        if let saved {
+            settings.serverHost = saved.host
+            settings.serverWebPort = saved.webPort
+            settings.serverSlimProtoPort = saved.slimPort
+            settings.serverUsername = saved.username
+            settings.serverPassword = saved.password
+        }
+        if let savedDefaults {
+            UserDefaults.standard.setPersistentDomain(savedDefaults, forName: bundleID)
+        }
+        try? FileManager.default.removeItem(at: defaultsBackup)
+    }
+
+    /// The Apple TV started locked: the login for A can't be read. The user
+    /// picks server B (no password). After unlock, A's login must not come
+    /// back as B's.
+    func testCommitToAnotherServerDoesNotAdoptAnUnreadLogin() {
+        keychain.unreadable = true
+        settings.loadStoredLogins()
+
+        ServerSetup.commit(host: serverB, port: 9000, username: "", password: "", settings: settings, onComplete: {})
+
+        keychain.unreadable = false
+        settings.reloadUnreadableCredentials()   // unlock
+        XCTAssertEqual(settings.serverHost, serverB)
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertEqual(settings.serverPassword, "")
+        XCTAssertNil(keychain.load(for: .primary))
+    }
+
+    /// Same, and the locked Keychain refuses the delete too; the app is
+    /// restarted before it reads the item again.
+    func testCommitToAnotherServerWithAFailedDeleteThenRelaunch() {
+        keychain.unreadable = true
+        keychain.failDeletes = true
+        settings.loadStoredLogins()
+
+        ServerSetup.commit(host: serverB, port: 9000, username: "", password: "", settings: settings, onComplete: {})
+        keychain.unreadable = false
+        XCTAssertNotNil(keychain.load(for: .primary), "precondition: the old item is still in the Keychain")
+
+        settings.loadStoredLogins()   // relaunch, deletes still failing
+        XCTAssertEqual(settings.serverUsername, "")
+        keychain.failDeletes = false
+        settings.loadStoredLogins()   // next relaunch removes it
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertNil(keychain.load(for: .primary))
+    }
+
+    /// Picking the saved server again keeps its login, read or not yet read.
+    func testCommitToTheSameServerKeepsTheLogin() {
+        settings.loadStoredLogins()
+        var login = ServerSetup.savedLogin(for: serverA, port: 9000, settings: settings)
+        XCTAssertEqual(login.username, "carry-test-user")
+        ServerSetup.commit(host: serverA, port: 9000, username: login.username, password: login.password,
+                           settings: settings, onComplete: {})
+        XCTAssertEqual(settings.serverUsername, "carry-test-user")
+        XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass")
+
+        keychain.unreadable = true
+        settings.loadStoredLogins()   // locked launch
+        login = ServerSetup.savedLogin(for: serverA, port: 9000, settings: settings)
+        ServerSetup.commit(host: serverA, port: 9000, username: login.username, password: login.password,
+                           settings: settings, onComplete: {})
+        keychain.unreadable = false
+        settings.reloadUnreadableCredentials()   // unlock
+        XCTAssertEqual(settings.serverUsername, "carry-test-user")
+        XCTAssertEqual(settings.serverPassword, "carry-test-pass")
     }
 }

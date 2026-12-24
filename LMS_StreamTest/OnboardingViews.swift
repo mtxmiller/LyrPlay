@@ -324,6 +324,13 @@ private struct ServerStep: View {
     }
 
     private func select(_ server: DiscoveredServer) {
+        // Discovery reports the plain HTTP port: a different server starts
+        // without the saved server's HTTPS settings (bd 92bz.13).
+        if !SettingsManager.isSameServer(host: server.host, webPort: server.port,
+                                         asHost: settings.serverHost, webPort: settings.serverWebPort) {
+            useHTTPS = false
+            allowSelfSignedCert = false
+        }
         host = server.host
         webPort = String(server.port)
     }

@@ -210,9 +210,15 @@ struct ServerLoginFieldsTests {
 /// app's real logins. Can fail deletes and reads like a locked phone.
 private final class TestKeychain: KeychainManager {
     var failDeletes = false
+    var failSaves = false
     var unreadable = false
 
     init() { super.init(service: "LyrPlay-LMS-Auth-UnitTests") }
+
+    @discardableResult
+    override func save(username: String, password: String, for serverKey: ServerKey, endpoint: String? = nil) -> Bool {
+        failSaves ? false : super.save(username: username, password: password, for: serverKey, endpoint: endpoint)
+    }
 
     @discardableResult
     override func delete(for serverKey: ServerKey) -> Bool {
@@ -248,9 +254,31 @@ final class LoginCarryKeychainTests: XCTestCase {
     private let serverA = "192.0.2.10"   // documentation addresses
     private let serverB = "192.0.2.11"
 
+    /// Copy of the app's defaults while a test runs, for `setUp` to put back
+    /// if the run dies before `tearDown`.
+    private let defaultsBackup = FileManager.default.temporaryDirectory
+        .appendingPathComponent("LoginCarryKeychainTests-defaults.plist")
+
     override func setUp() {
         super.setUp()
+        // A run that died mid-test left the test servers in the app's
+        // defaults: put back the copy it made before changing them.
+        if let leftover = NSDictionary(contentsOf: defaultsBackup) as? [String: Any] {
+            UserDefaults.standard.setPersistentDomain(leftover, forName: bundleID)
+            let defaults = UserDefaults.standard
+            settings.serverHost = defaults.string(forKey: "ServerHost") ?? ""
+            settings.serverWebPort = defaults.object(forKey: "ServerWebPort") as? Int ?? 9000
+            settings.serverSlimProtoPort = defaults.object(forKey: "ServerSlimProtoPort") as? Int ?? 3483
+            settings.serverWebUseHTTPS = defaults.bool(forKey: "ServerWebUseHTTPS")
+            settings.serverAllowSelfSignedCert = defaults.bool(forKey: "ServerAllowSelfSignedCert")
+            settings.backupServerHost = defaults.string(forKey: "BackupServerHost") ?? ""
+            settings.backupServerWebPort = defaults.object(forKey: "BackupServerWebPort") as? Int ?? 9000
+            settings.backupServerSlimProtoPort = defaults.object(forKey: "BackupServerSlimProtoPort") as? Int ?? 3483
+            settings.connectionTimeout = defaults.object(forKey: "ConnectionTimeout") as? TimeInterval ?? 10
+            settings.currentActiveServer = defaults.integer(forKey: "CurrentActiveServer") == 1 ? .backup : .primary
+        }
         savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
+        ((savedDefaults ?? [:]) as NSDictionary).write(to: defaultsBackup, atomically: true)
         realPrimary = KeychainManager.shared.load(for: .primary)
         realBackup = KeychainManager.shared.load(for: .backup)
         snapshot = Snapshot(
@@ -286,6 +314,7 @@ final class LoginCarryKeychainTests: XCTestCase {
         // Clear the unreadable flags and the test items while still on the
         // test Keychain, then put the app's state back.
         keychain.failDeletes = false
+        keychain.failSaves = false
         keychain.unreadable = false
         keychain.delete(for: .primary)
         keychain.delete(for: .backup)
@@ -311,6 +340,7 @@ final class LoginCarryKeychainTests: XCTestCase {
         if let savedDefaults {
             UserDefaults.standard.setPersistentDomain(savedDefaults, forName: bundleID)
         }
+        try? FileManager.default.removeItem(at: defaultsBackup)
 
         let primaryNow = KeychainManager.shared.load(for: .primary)
         let backupNow = KeychainManager.shared.load(for: .backup)
@@ -516,6 +546,70 @@ final class LoginCarryKeychainTests: XCTestCase {
         settings.reloadUnreadableCredentials()
         XCTAssertEqual(settings.serverUsername, "")
         settings.loadStoredLogins()   // relaunch
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertNil(keychain.load(for: .primary))
+    }
+
+    /// The server changes and the Keychain refuses to store the new login:
+    /// the old server's item (from an older version, no server on it) must
+    /// not be adopted for the new server at the next launch.
+    func testFailedSaveForANewServerDoesNotLeaveTheOldLoginToAdopt() {
+        keychain.delete(for: .primary)
+        keychain.save(username: "carry-test-user", password: "carry-test-pass", for: .primary)   // no endpoint
+        keychain.failSaves = true
+
+        settings.applyLoginCarry(for: .primary, newHost: serverB, newWebPort: 9000)
+        settings.serverHost = serverB
+        settings.serverUsername = "b-user"
+        settings.serverPassword = "b-pass"
+        settings.saveSettings()
+        XCTAssertEqual(keychain.load(for: .primary)?.username, "carry-test-user", "precondition: the old item is still there")
+
+        keychain.failSaves = false
+        settings.loadStoredLogins()   // relaunch
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertNil(keychain.load(for: .primary))
+    }
+
+    // MARK: Launch before the first unlock
+
+    /// Before the first unlock neither the login nor the saved address can
+    /// be read. After the unlock (same process, host still empty) a valid
+    /// login must not be loaded and must not be deleted: the next launch
+    /// decides, with the address it reads then.
+    func testLoginUnreadableAtLaunchWithoutAHostIsLeftForTheNextLaunch() {
+        settings.serverHost = ""   // as read before the first unlock
+        keychain.unreadable = true
+        settings.loadStoredLogins()
+
+        keychain.unreadable = false
+        settings.reloadUnreadableCredentials()   // unlock
+        XCTAssertEqual(settings.serverUsername, "", "never loaded for a slot without a host")
+        XCTAssertEqual(settings.serverPassword, "")
+        XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass", "and not deleted")
+
+        settings.reloadUnreadableCredentials()   // every later read too
+        settings.saveSettings()                  // and a save in that state
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass")
+
+        settings.serverHost = serverA   // next launch reads the saved address
+        settings.loadStoredLogins()
+        XCTAssertEqual(settings.serverUsername, "carry-test-user")
+        XCTAssertEqual(settings.serverPassword, "carry-test-pass")
+    }
+
+    /// Same start, but the next launch really has no saved host: the item is
+    /// an orphan and goes, as before.
+    func testLoginUnreadableAtLaunchIsDeletedByTheNextLaunchWithoutAHost() {
+        settings.serverHost = ""
+        keychain.unreadable = true
+        settings.loadStoredLogins()
+        keychain.unreadable = false
+        settings.reloadUnreadableCredentials()
+        XCTAssertNotNil(keychain.load(for: .primary))
+
+        settings.loadStoredLogins()   // next launch, host still empty
         XCTAssertEqual(settings.serverUsername, "")
         XCTAssertNil(keychain.load(for: .primary))
     }

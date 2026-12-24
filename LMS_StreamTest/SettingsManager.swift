@@ -577,7 +577,7 @@ class SettingsManager: ObservableObject {
     /// What happens to a server's stored login when its address is saved
     /// (bd 92bz.13). A login belongs to one host + web port: it stays for the
     /// same server and is forgotten for a different one. The editor forms
-    /// empty their login fields for a different server (`ServerLoginForm`),
+    /// empty their login fields for a different server (`ServerLoginFields`),
     /// so what they save is what the user typed for it.
     static func loginCarry(savedHost: String, savedWebPort: Int, newHost: String, newWebPort: Int) -> LoginCarry {
         isSameServer(host: savedHost, webPort: savedWebPort, asHost: newHost, webPort: newWebPort) ? .keep : .forget
@@ -587,7 +587,9 @@ class SettingsManager: ObservableObject {
     /// slot's login when the address is a different server, so the next
     /// saveSettings() removes it from the Keychain. Also when the item
     /// couldn't be read at launch (GH #146): it belongs to the old server,
-    /// and must not be adopted for the new one after unlock.
+    /// and must not be adopted for the new one after unlock. The stored
+    /// item is marked as not to be used until that save replaces or deletes
+    /// it, so it is not picked up later if the Keychain refuses the write.
     @discardableResult
     func applyLoginCarry(for server: ServerType, newHost: String, newWebPort: Int) -> LoginCarry {
         let carry: LoginCarry
@@ -610,6 +612,7 @@ class SettingsManager: ObservableObject {
             }
         }
         if carry == .forget {
+            setDiscardPending(true, for: server)
             os_log(.default, log: logger, "🔐 Server address changed - stored login for the old server forgotten")
         }
         return carry
@@ -719,6 +722,13 @@ class SettingsManager: ObservableObject {
             if case .unavailable = result {
                 unreadOrphans.insert(slot)
                 return result
+            }
+            if unreadOrphans.contains(slot), host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Unreadable at launch and still no host: before the first
+                // unlock the saved address can't be read either, so this may
+                // be a valid login. Not loaded, not deleted: the next launch
+                // decides, with the address it reads then.
+                return .unavailable(errSecInteractionNotAllowed)
             }
             // Remembered until the delete works, so a later host can't adopt it.
             setDiscardPending(!keychain.delete(for: slot), for: server)
