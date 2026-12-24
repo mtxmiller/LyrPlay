@@ -1193,4 +1193,33 @@ extension String {
     var maskingURLCredentials: String {
         replacingOccurrences(of: #"://[^/@]+@"#, with: "://***:***@", options: .regularExpression)
     }
+
+    /// Log text with every login taken out, for the exported diagnostic log and
+    /// for text the server sends that is logged whole: URL user:password@ and
+    /// Authorization: Basic values, raw and percent-encoded. A second line of
+    /// defence behind maskingURLCredentials; it may hide more than the login
+    /// (up to the last @ of a word) but never less. bd 92bz.2
+    var scrubbingCredentials: String {
+        var text = self
+        for (pattern, template) in Self.credentialScrubs {
+            text = text.replacingOccurrences(of: pattern, with: template,
+                                             options: [.regularExpression, .caseInsensitive])
+        }
+        return text
+    }
+
+    private static let credentialScrubs: [(String, String)] = [
+        // Authorization: Basic <base64>, as a header, a dictionary dump or percent-encoded.
+        (#"(authorization(?:["']|%22|%27)?(?:\s|%20)*(?::|=|%3A|%3D)(?:\s|%20|\+)*(?:["']|%22|%27)?Basic(?:\s|%20|\+)+)(?:[A-Za-z0-9+/=._~-]|%2B|%2F|%3D)+"#,
+         "$1***"),
+        // user:password@ with a password written without encoding (it may hold / and @):
+        // to the last @ of the word. host:port/ is not a login.
+        (#"://[^\s/?#@:]*:(?!\d{1,5}(?:[/?#\s"',)\]>]|$))\S*@"#, "://***:***@"),
+        // user:password@ as URLComponents writes it.
+        (#"://[^/\s@"]+@"#, "://***:***@"),
+        // The same two inside a percent-encoded URL (%3A%2F%2F user %3A password %40).
+        (#"%3A%2F%2F(?:(?!%2F|%40|%3A)[^\s&"'])*%3A(?!\d{1,5}(?:%2F|%3F|%23|[\s&"']|$))[^\s&"']*%40"#,
+         "%3A%2F%2F***%3A***%40"),
+        (#"%3A%2F%2F(?:(?!%2F|%40)[^\s&"'])+%40"#, "%3A%2F%2F***%3A***%40"),
+    ]
 }

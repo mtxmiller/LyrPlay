@@ -220,7 +220,7 @@ class SlimProtoCommandHandler: ObservableObject {
             if payload.count > 24 {
                 let httpData = payload.subdata(in: 24..<payload.count)
                 if let httpRequest = String(data: httpData, encoding: .utf8) {
-                    os_log(.info, log: logger, "HTTP request for %{public}s: %{public}s", formatName, httpRequest)
+                    os_log(.info, log: logger, "HTTP request for %{public}s: %{public}s", formatName, httpRequest.scrubbingCredentials)
                     
                     if let extractedURL = extractURLFromHTTPRequest(httpRequest) {
                         // Inject credentials into URL for password-protected LMS servers

@@ -87,10 +87,11 @@ struct SettingsView: View {
                 crumbs += "\n--- This launch: state changes ---\n" + current
             }
             guard !lines.isEmpty else {
-                return "No LyrPlay log entries found in the last 30 minutes of this app session." + crumbs
+                return ("No LyrPlay log entries found in the last 30 minutes of this app session." + crumbs).scrubbingCredentials
             }
             let header = "LyrPlay diagnostic log — \(appDiagnosticVersion()) — exported \(Date())\n"
-            return header + lines.joined(separator: "\n") + crumbs
+            // bd 92bz.2: this text gets posted on GitHub; take logins out whatever the log lines did.
+            return (header + lines.joined(separator: "\n") + crumbs).scrubbingCredentials
         } catch {
             return "Log collection failed: \(error.localizedDescription)"
         }
