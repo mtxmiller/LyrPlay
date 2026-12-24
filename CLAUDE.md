@@ -37,17 +37,19 @@ Unit test targets exist on both platforms (Swift Testing + XCTest). Run them bef
 # tvOS — -only-testing keeps the run to the unit suite (the UI test runner loads too)
 xcodebuild test -workspace LMS_StreamTest.xcworkspace -scheme LMS_StreamTest-tvOS \
   -destination 'platform=tvOS Simulator,name=Apple TV 4K (3rd generation)' \
-  -parallel-testing-enabled NO -only-testing:LMS_StreamTest-tvOSTests
+  -parallel-testing-enabled NO -collect-test-diagnostics never -only-testing:LMS_StreamTest-tvOSTests
 
 # iOS — device name must exist on the LATEST installed iOS runtime
 # (xcodebuild implies OS:latest; a name that only exists on an older runtime
 # fails with "Unable to find a device matching"). Check: xcrun simctl list devices available
 xcodebuild test -workspace LMS_StreamTest.xcworkspace -scheme LMS_StreamTest \
   -destination 'platform=iOS Simulator,name=iPhone 17' \
-  -parallel-testing-enabled NO -only-testing:LMS_StreamTestTests
+  -parallel-testing-enabled NO -collect-test-diagnostics never -only-testing:LMS_StreamTestTests
 ```
 
 Always `-parallel-testing-enabled NO` (the shared schemes have it off too): with parallel testing, xcodebuild runs on a *clone* of the simulator ("Clone 2 of iPhone 17" in `~/Library/Developer/XCTestDevices`) that Xcode 27 does not reliably delete — 93 clones had piled up by 2026-10-25. The suites are small, so nothing is lost. `scripts/smoke/sweep_clones.sh` removes leftovers from interrupted runs; the cut-build gate runs it.
+
+`-collect-test-diagnostics never`: without it xcodebuild sometimes sits for 10 minutes after the tests have passed ("Failure collecting diagnostics from simulator: Timed out after 600.0 sec", seen on both simulators 2026-12-24). A warm run is under a minute per platform; if one takes much longer, look for that line.
 
 The full unit suites pass on both platforms. If a test fails, investigate — don't pre-attribute it to a known-failing list.
 
