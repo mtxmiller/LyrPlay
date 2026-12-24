@@ -415,13 +415,8 @@ class NowPlayingManager: ObservableObject {
         // drops it — cancellation never clears the current cover.
         artworkTask?.cancel()
 
-        // Add HTTP Basic Authentication if configured (for password-protected LMS servers)
-        var request = URLRequest(url: url)
-        if let authHeader = SettingsManager.shared.generateAuthHeader() {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
-
-        let task = URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
+        // The LMS login goes to the active server only, as a header (bd 92bz.1).
+        let task = ArtworkRequest(url: url).dataTask { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self = self else { return }
 

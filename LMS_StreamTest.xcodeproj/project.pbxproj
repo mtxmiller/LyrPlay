@@ -114,6 +114,7 @@
 		6B853A4C2FA97DE800A05440 /* Exceptions for "LMS_StreamTest" folder in "LMS_StreamTest-tvOS" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				ArtworkRequest.swift,
 				AudioManager.swift,
 				AudioPlayer.swift,
 				AudioStreamDecoder.swift,

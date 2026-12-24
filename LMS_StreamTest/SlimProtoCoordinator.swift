@@ -4455,11 +4455,6 @@ extension SlimProtoCoordinator {
                     artworkURL = settings.absoluteServerURL("/music/\(coverid)/cover.jpg")?.absoluteString
                 }
 
-                // Inject credentials for password-protected LMS servers
-                if let url = artworkURL {
-                    artworkURL = settings.injectCredentialsIntoURL(url)
-                }
-
                 // Log final metadata result
                 os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🎵 Material-style: '%{public}s' by %{public}s%{public}s",
                        trackTitle, trackArtist, artworkURL != nil ? " [artwork]" : "")

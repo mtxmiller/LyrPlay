@@ -1,6 +1,5 @@
 import Testing
 import Foundation
-import SwiftUI
 @testable import LMS_StreamTest_tvOS
 
 /// bd dtz: sign-in for LMS servers with password protection on.
@@ -27,17 +26,19 @@ struct ServerSignInTests {
         }
     }
 
-    /// The login header goes to the active LMS server only.
+    /// The login header goes to the active LMS server only, read from the
+    /// shared settings (bd 92bz.1: scheme, host and port must all match).
     @Test func artworkRequest_authorizationOnlyForActiveServer() throws {
         try withLogin {
-            let own = try #require(URL(string: "http://192.0.2.10:9002/music/abc/cover.jpg"))
-            #expect(CachedAsyncImage<EmptyView>.request(for: own).value(forHTTPHeaderField: "Authorization") != nil)
-
-            let otherPort = try #require(URL(string: "http://192.0.2.10:9000/music/abc/cover.jpg"))
-            #expect(CachedAsyncImage<EmptyView>.request(for: otherPort).value(forHTTPHeaderField: "Authorization") == nil)
-
-            let otherHost = try #require(URL(string: "https://images.example.com/cover.jpg"))
-            #expect(CachedAsyncImage<EmptyView>.request(for: otherHost).value(forHTTPHeaderField: "Authorization") == nil)
+            func auth(_ string: String) throws -> String? {
+                let request = ArtworkRequest(url: try #require(URL(string: string))).request
+                #expect(request.url?.user == nil)
+                return request.value(forHTTPHeaderField: "Authorization")
+            }
+            try #expect(auth("http://192.0.2.10:9002/music/abc/cover.jpg") != nil)
+            try #expect(auth("http://192.0.2.10:9000/music/abc/cover.jpg") == nil)
+            try #expect(auth("https://192.0.2.10:9002/music/abc/cover.jpg") == nil)
+            try #expect(auth("https://images.example.com/cover.jpg") == nil)
         }
     }
 
@@ -57,17 +58,19 @@ struct ServerSignInTests {
     private func withLogin<T>(_ body: () throws -> T) rethrows -> T {
         let settings = SettingsManager.shared
         let saved = (settings.currentActiveServer, settings.serverHost, settings.serverWebPort,
-                     settings.serverUsername, settings.serverPassword)
+                     settings.serverUsername, settings.serverPassword, settings.serverWebUseHTTPS)
         defer {
             settings.currentActiveServer = saved.0
             settings.serverHost = saved.1
             settings.serverWebPort = saved.2
             settings.serverUsername = saved.3
             settings.serverPassword = saved.4
+            settings.serverWebUseHTTPS = saved.5
         }
         settings.currentActiveServer = .primary
         settings.serverHost = "192.0.2.10"
         settings.serverWebPort = 9002
+        settings.serverWebUseHTTPS = false
         settings.serverUsername = "tester"
         settings.serverPassword = "secret"
         return try body()

@@ -1003,15 +1003,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// via `favoriteArtworkURL`, …). BASS callbacks aside, this runs on a
     /// URLSession queue; callers marshal `completion` to main as needed.
     private func fetchImage(url: URL, completion: @escaping (UIImage?) -> Void) {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3.0
-
-        // Add HTTP Basic Authentication if configured (for password-protected LMS servers)
-        if let authHeader = SettingsManager.shared.generateAuthHeader() {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
-
-        URLSession.lms.dataTask(with: request) { data, _, _ in
+        // The LMS login goes to the active server only (bd 92bz.1): favorite
+        // icons can be absolute URLs on other hosts.
+        ArtworkRequest(url: url, timeout: 3.0).dataTask { data, _, _ in
             if let data = data, let image = UIImage(data: data) {
                 completion(image)
             } else {
@@ -3016,10 +3010,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             return
         }
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 4.0
-
-        URLSession.lms.dataTask(with: request) { data, _, error in
+        ArtworkRequest(url: url, timeout: 4.0).dataTask { data, _, error in
             DispatchQueue.main.async {
                 if let data = data, error == nil, let image = UIImage(data: data) {
                     completion(image)
@@ -3164,11 +3155,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             let albumCopy = album
             let indexCopy = index
 
-            // Create request with 3s timeout (matches other CarPlay artwork loading)
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 3.0
-
-            URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
+            // 3s timeout (matches other CarPlay artwork loading)
+            ArtworkRequest(url: url, timeout: 3.0).dataTask { [weak self] data, response, error in
                 defer { group.leave() }
 
                 if let error = error {
