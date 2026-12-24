@@ -3862,7 +3862,14 @@ extension SlimProtoCoordinator {
                         }
                     }
                 } else {
-                    os_log(.info, log: self.logger, "✅ JSON-RPC %{public}s command sent successfully", command)
+                    // An answer is not an acceptance (401, a proxy's 502, a body that
+                    // is not LMS's). Not retried: LMS may have run the command.
+                    let status = (response as? HTTPURLResponse)?.statusCode
+                    if Self.jsonRPCReplyAccepted(statusCode: status, data: data) {
+                        os_log(.info, log: self.logger, "✅ JSON-RPC %{public}s command sent successfully", command)
+                    } else {
+                        os_log(.error, log: self.logger, "❌ JSON-RPC %{public}s was answered but not accepted (HTTP %d)", command, status ?? 0)
+                    }
                     
                     // CRITICAL: For play commands, ensure we have a working SlimProto connection
                     if command.lowercased() == "play" {
@@ -3882,6 +3889,17 @@ extension SlimProtoCoordinator {
     
     
     
+    /// Whether a JSON-RPC reply says LMS accepted the command: HTTP 2xx and a
+    /// JSON object with a `result` and no `error` (LMS always writes `result`,
+    /// see Slim/Web/JSONRPC.pm). Says nothing about the link: any HTTP response
+    /// proves that (noteCommandResult).
+    static func jsonRPCReplyAccepted(statusCode: Int?, data: Data?) -> Bool {
+        guard let statusCode = statusCode, (200..<300).contains(statusCode), let data = data,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              json["result"] != nil else { return false }
+        return json["error"] == nil || json["error"] is NSNull
+    }
+
     // Direct JSON-RPC command sender for preference testing and CarPlay services
     public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         sendJSONRPCCommandDirect(jsonRPC, timeout: 5.0, completion: completion)
