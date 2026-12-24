@@ -5,6 +5,7 @@
 // when LMS asks for it (CopyPlaybackDecision); the others stream, and a copy
 // takes over when the stream dies. Owned by SlimProtoCoordinator (main thread).
 import Foundation
+import CryptoKit
 import os.log
 
 final class LifeboatCache {
@@ -230,8 +231,21 @@ final class LifeboatCache {
     /// One folder per server ("host:slimport", as `server`) for its copies
     /// and covers: track and cover ids mean something only on their server,
     /// two servers use the same ids for different songs (bd 92bz.3).
-    private static func folderName(for server: String?) -> String {
-        ((server ?? "").addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "") + ".server"
+    /// A name too long for one path component (255 bytes; a long host name,
+    /// or one in a script that encodes at 9 bytes a character) is cut to its
+    /// readable start plus a hash of the whole server: still one name per
+    /// server, the same every launch. The plan keeps the real "host:slimport".
+    static func folderName(for server: String?) -> String {
+        let server = server ?? ""
+        let encoded = server.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        let suffix = ".server"
+        guard encoded.utf8.count + suffix.utf8.count > 255 else { return encoded + suffix }
+        var start = String(encoded.prefix(160))
+        if let percent = start.lastIndex(of: "%"), start.distance(from: percent, to: start.endIndex) < 3 {
+            start = String(start[..<percent])  // not half an escape
+        }
+        let hash = SHA256.hash(data: Data(server.utf8)).map { String(format: "%02x", $0) }.joined()
+        return start + "~" + hash + suffix  // "~" is never in an encoded name
     }
     /// The folder of the plan's server.
     private var folder: URL {
@@ -360,7 +374,13 @@ final class LifeboatCache {
         self.server = server
         savePlan()
         removeStrays(keepingStaged: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            // Nothing can be saved for this server: say so rather than fail every download silently.
+            os_log(.error, log: logger, "🛟 Can't create the folder for this server's copies: %{public}s",
+                   error.localizedDescription)
+        }
         let keep = Set(wanted.map { fileName(for: $0) } + wanted.compactMap { $0.coverID.map(artFileName) })
         for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         where !keep.contains(name) {

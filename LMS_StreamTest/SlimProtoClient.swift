@@ -165,6 +165,12 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     /// The network changed after this socket was opened; never keep it.
     private var socketStale = false
 
+    /// "host:port" the socket was pointed at when it connected: Settings may
+    /// name another server by now (edited while connected, bd 92bz.3).
+    var connectedEndpoint: String? {
+        socketHost.isEmpty ? nil : "\(socketHost):\(socketPort)"
+    }
+
     /// A socket younger than this is treated as live. At launch and foreground
     /// several triggers call connect() within a second (coordinator foreground,
     /// ContentView, network monitor, app-became-active); each used to tear down

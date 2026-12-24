@@ -372,16 +372,69 @@ struct CopyOwnershipTests {
     }
 }
 
-/// Which queue reply may become the plan (SlimProtoCoordinator.planReplyApplies).
+/// Which queue reply may become the plan (SlimProtoCoordinator.planReply).
 struct PlanReplyTests {
     private let a = "a:3483", b = "b:3483"
     private let connection = Date(timeIntervalSince1970: 1_000)
 
     private func applies(_ stamp: StatusPollGate.Stamp, _ gate: inout StatusPollGate, server: String? = nil,
                          connection: Date? = nil, live: Bool = true, copyActive: Bool = false) -> Bool {
-        SlimProtoCoordinator.planReplyApplies(stamp, gate: &gate, server: server ?? a,
-                                              connection: connection ?? self.connection,
-                                              live: live, copyActive: copyActive)
+        reply(stamp, &gate, session: server ?? a, settings: server ?? a, connection: connection,
+              live: live, copyActive: copyActive) == .apply
+    }
+
+    private func reply(_ stamp: StatusPollGate.Stamp, _ gate: inout StatusPollGate, session: String?, settings: String,
+                       connection: Date? = nil, live: Bool = true,
+                       copyActive: Bool = false) -> SlimProtoCoordinator.PlanReply {
+        SlimProtoCoordinator.planReply(stamp, gate: &gate, session: session, settings: settings,
+                                       connection: connection ?? self.connection, live: live, copyActive: copyActive)
+    }
+
+    // Settings edited to B while the socket is still on A (the sheet is open):
+    // A's frames keep the link live and the connection date is A's. Neither a
+    // reply asked of A nor one asked at B's address becomes the plan, and none
+    // is asked again: the connect that follows the edit plans.
+    @Test func settingsNamingAnotherServerThanTheSocketAcceptNoPlan() {
+        var gate = StatusPollGate()
+        let askedOfA = gate.stamp(server: a, connection: connection)
+        let askedAtB = gate.stamp(server: b, connection: connection)
+        #expect(reply(askedOfA, &gate, session: a, settings: b) == .drop)
+        #expect(reply(askedAtB, &gate, session: a, settings: b) == .drop)
+        #expect(reply(askedAtB, &gate, session: nil, settings: b) == .drop)
+        // Settings back on A: A's own reply still applies (nothing was admitted meanwhile).
+        #expect(reply(askedOfA, &gate, session: a, settings: a) == .apply)
+    }
+
+    @Test func noPlanIsAskedWhileSettingsAndTheSocketDisagree() {
+        #expect(SlimProtoCoordinator.onlineServer(session: a, settings: b) == nil)
+        #expect(SlimProtoCoordinator.onlineServer(session: nil, settings: a) == nil)
+        #expect(SlimProtoCoordinator.onlineServer(session: a, settings: a) == a)
+    }
+
+    // A current reply that arrives while the link is silent or a copy decodes
+    // is asked again once that has passed; one older than the plan in place,
+    // or for another server or connection, is not.
+    @Test func aCurrentReplyRejectedForAPassingReasonIsAskedAgain() {
+        var gate = StatusPollGate()
+        let first = gate.stamp(server: a, connection: connection)
+        let second = gate.stamp(server: a, connection: connection)
+        #expect(reply(second, &gate, session: a, settings: a, live: false) == .retryWhenEligible)
+        #expect(reply(second, &gate, session: a, settings: a, copyActive: true) == .retryWhenEligible)
+        // Not counted as applied: the same reply still applies when eligible.
+        #expect(reply(second, &gate, session: a, settings: a) == .apply)
+        #expect(reply(first, &gate, session: a, settings: a, copyActive: true) == .drop)   // older than the plan
+        let third = gate.stamp(server: a, connection: connection)
+        #expect(reply(third, &gate, session: a, settings: a, connection: connection.addingTimeInterval(5),
+                      live: false) == .drop)                                               // another connection
+    }
+
+    @Test func aPendingPlanIsAskedOnceItMayRun() {
+        typealias C = SlimProtoCoordinator
+        #expect(!C.planRefreshDue(pending: false, live: true, copyActive: false, onlineServer: a))
+        #expect(!C.planRefreshDue(pending: true, live: false, copyActive: false, onlineServer: a))
+        #expect(!C.planRefreshDue(pending: true, live: true, copyActive: true, onlineServer: a))
+        #expect(!C.planRefreshDue(pending: true, live: true, copyActive: false, onlineServer: nil))
+        #expect(C.planRefreshDue(pending: true, live: true, copyActive: false, onlineServer: a))
     }
 
     // A slow link: requests 3 s apart, each reply 4 s after its request, so
@@ -430,5 +483,130 @@ struct PlanReplyTests {
         let notLive = applies(second, &gate, live: false)
         let earlierAfterwards = applies(first, &gate)
         #expect(!duringCopy && !notLive && earlierAfterwards)
+    }
+}
+
+/// Online, the socket's session, Settings and the plan's owner must agree
+/// before a copy is chosen for a strm or LMS is moved to one (bd 92bz.3).
+struct OnlineCopyOwnershipTests {
+    private let a = "server-a:3483", b = "server-b:3483"
+    typealias C = SlimProtoCoordinator
+
+    @Test func allThreeAgree() {
+        #expect(C.copiesUsableOnline(planServer: a, sessionServer: a, settingsServer: a))
+    }
+
+    // Settings edited to B with the socket still on A: A's strm gets no copy
+    // (the status that decides would be asked of B), and B's plan, should one
+    // be in place, is not A's stream's either.
+    @Test func settingsEditedWhileConnectedChooseNoCopy() {
+        #expect(!C.copiesUsableOnline(planServer: a, sessionServer: a, settingsServer: b))
+        #expect(!C.copiesUsableOnline(planServer: b, sessionServer: a, settingsServer: b))
+    }
+
+    @Test func theOldServersPlanIsNotUsedOnTheNewOne() {
+        #expect(!C.copiesUsableOnline(planServer: a, sessionServer: b, settingsServer: b))
+        #expect(!C.copiesUsableOnline(planServer: nil, sessionServer: a, settingsServer: a))
+    }
+
+    // The reads that took A's track or duration for B's song before B's first
+    // plan (reconnect snapshot, "ended and drained", "LMS moved on", the
+    // forgotten-restart fallback) all go through this: nil = unknown track.
+    @Test func aPlanTrackIsUnknownWhileThePlanIsAnotherServers() {
+        let track = LifeboatCache.Track(index: 0, id: "42", title: "", artist: "", album: "", duration: 100,
+                                        remote: false, coverID: nil, sourceType: nil)
+        #expect(C.ownedTrack(track, owned: true)?.duration == 100)
+        #expect(C.ownedTrack(track, owned: false) == nil)
+        #expect(C.ownedTrack(nil, owned: true) == nil)
+    }
+
+    // A recovery step asked on A (queue lookup for the move to the copies, the
+    // forgotten-restart check): its reply is void after a switch, a reconnect
+    // or a Settings edit.
+    @Test func aRecoveryReplyIsForTheSessionItWasAskedOn() {
+        let t = Date(timeIntervalSince1970: 1_000)
+        let started = C.SessionStamp(session: a, settings: a, connection: t)
+        #expect(started == C.SessionStamp(session: a, settings: a, connection: t))
+        #expect(started != C.SessionStamp(session: b, settings: b, connection: t.addingTimeInterval(9)))
+        #expect(started != C.SessionStamp(session: a, settings: a, connection: t.addingTimeInterval(9)))
+        #expect(started != C.SessionStamp(session: a, settings: b, connection: t))
+    }
+
+    // A paused buffer or copy kept across a switch is not resumed as the new server's.
+    @Test func retainedAudioIsResumedOnlyOnItsServer() {
+        #expect(C.retainedAudioBelongs(origin: a, session: a))
+        #expect(!C.retainedAudioBelongs(origin: a, session: b))
+        #expect(C.retainedAudioBelongs(origin: nil, session: a))   // unknown origin: as before
+        #expect(C.CopySource(index: 0, id: "42", server: a) != C.CopySource(index: 0, id: "42", server: b))
+    }
+}
+
+/// The saved recovery position belongs to the server it was saved on.
+struct SavedPositionOwnerTests {
+    private let primary = "lan:3483", backup = "vpn:3483", other = "elsewhere:3483"
+    private var pair: Set<String> { [primary, backup] }
+    typealias C = SlimProtoCoordinator
+
+    @Test func theSameServersPositionIsUsed() {
+        #expect(C.savedPositionUsable(owner: primary, connected: primary, previousSession: nil, failoverPair: pair))
+    }
+
+    // Written by the shipped version: no owner. Keeps working for the configured server.
+    @Test func aPositionWithNoOwnerIsUsed() {
+        #expect(C.savedPositionUsable(owner: nil, connected: primary, previousSession: nil, failoverPair: pair))
+        #expect(C.savedPositionUsable(owner: nil, connected: backup, previousSession: primary, failoverPair: pair))
+    }
+
+    // Session-only failover to the backup, then a relaunch on the primary.
+    @Test func aRelaunchOnTheOtherServerDoesNotUseIt() {
+        #expect(!C.savedPositionUsable(owner: backup, connected: primary, previousSession: nil, failoverPair: pair))
+    }
+
+    // Failover inside one launch resumes on the other address, as before.
+    @Test func failoverInsideOneLaunchKeepsIt() {
+        #expect(C.savedPositionUsable(owner: primary, connected: backup, previousSession: primary, failoverPair: pair))
+    }
+
+    // The primary address edited to another server, in one launch or across two.
+    @Test func anEditedAddressDoesNotUseIt() {
+        #expect(!C.savedPositionUsable(owner: other, connected: primary, previousSession: other, failoverPair: pair))
+        #expect(!C.savedPositionUsable(owner: other, connected: primary, previousSession: nil, failoverPair: pair))
+        #expect(!C.savedPositionUsable(owner: primary, connected: other, previousSession: primary, failoverPair: [other]))
+    }
+}
+
+/// One folder per server, whatever the host name's length.
+struct ServerFolderNameTests {
+    @Test func aUsualServerKeepsItsReadableName() {
+        #expect(LifeboatCache.folderName(for: "192.168.1.8:3483") == "192%2E168%2E1%2E8%3A3483.server")
+        #expect(LifeboatCache.folderName(for: "münchen:3483") == "m%C3%BCnchen%3A3483.server")
+    }
+
+    @Test func aLongHostGetsABoundedNameOfItsOwn() {
+        let long = String(repeating: "a", count: 300) + ":3483"
+        let other = String(repeating: "a", count: 300) + ":3484"
+        let name = LifeboatCache.folderName(for: long)
+        #expect(name.utf8.count <= 255)
+        #expect(name.hasSuffix(".server"))
+        #expect(name == LifeboatCache.folderName(for: long))       // the same every launch
+        #expect(name != LifeboatCache.folderName(for: other))      // differs only past the cut
+        // 9 encoded bytes a character: the cut never splits an escape.
+        let wide = String(repeating: "\u{1F3B5}", count: 40) + ":3483"
+        let wideName = LifeboatCache.folderName(for: wide)
+        #expect(wideName.utf8.count <= 255)
+        let start = wideName.components(separatedBy: "~")[0]
+        #expect(start.range(of: "^(%[0-9A-F]{2})+$", options: .regularExpression) != nil)
+    }
+
+    // The real cache with such a server: the copy lands in a folder that exists.
+    @Test @MainActor func copiesOfALongHostAreSavedAndFound() async {
+        let rig = ScopeRig()
+        let long = String(repeating: "h", count: 300) + ":3483"
+        rig.connected = long
+        let cache = rig.cache()
+        rig.plan(cache, server: long, [ScopeRig.track(0, id: "42")])
+        await rig.finish(0, byte: 0x41)
+        #expect(cache.fileURL(forIndex: 0) != nil)
+        #expect(rig.cache().fileURL(forIndex: 0) != nil)           // and after a relaunch
     }
 }
