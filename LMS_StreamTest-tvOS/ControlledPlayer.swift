@@ -45,6 +45,13 @@ final class ControlledPlayer: ObservableObject {
         }
     }
 
+    /// For tests: controls `selectedID` without reading saved settings or
+    /// starting the poll timer.
+    init(testingSelectedID selectedID: String) {
+        self.selectedID = selectedID
+        self.selectedName = selectedID
+    }
+
     var isRemote: Bool { selectedID != nil }
 
     /// The player id every command, Browse and Queue request uses.
@@ -158,18 +165,24 @@ final class ControlledPlayer: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.pollInFlight = false
-                guard self.selectedID == selectedID else { return }
-                guard let result, !result.isEmpty else {
-                    self.statusFailed = true
-                    return
-                }
-                // A status that left before a command was sent can show the
-                // old state; skip it, the next poll has the new one.
-                guard generation == self.commandGeneration else { return }
-                self.statusFailed = false
-                self.apply(PlayerStatus.parse(result))
+                self.handlePollResult(result, for: selectedID, generation: generation)
             }
         }
+    }
+
+    /// Applies one poll reply. Internal for tests.
+    func handlePollResult(_ result: [String: Any]?, for selectedID: String, generation: Int) {
+        guard self.selectedID == selectedID else { return }
+        // Assign only on change: an equal value still publishes.
+        guard let result, !result.isEmpty else {
+            if !self.statusFailed { self.statusFailed = true }
+            return
+        }
+        // A status that left before a command was sent can show the
+        // old state; skip it, the next poll has the new one.
+        guard generation == self.commandGeneration else { return }
+        if self.statusFailed { self.statusFailed = false }
+        self.apply(PlayerStatus.parse(result))
     }
 
     /// Internal for tests.
