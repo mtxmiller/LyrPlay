@@ -126,16 +126,24 @@ final class SlimProtoJiffiesTests: XCTestCase {
         XCTAssertFalse(isDue(target: 0, uptime: uptime(ms: wrapMs - 500)))
     }
 
-    func testImplausiblyFarTarget_startsNow() {
-        for uptime in [oneDay, 60 * oneDay] {
-            // At the limit: still waits.
-            XCTAssertFalse(isDue(target: target(msAhead: 10_000, ofUptime: uptime), uptime: uptime))
-            // Past it: start immediately, like squeezelite's `start_at > now + 10000`.
-            for msAhead: Int64 in [10_001, 60_000, 3_600_000] {
-                let startAt = target(msAhead: msAhead, ofUptime: uptime)
-                XCTAssertEqual(SlimProtoClient.syncStartDeadline(targetJiffies: startAt, uptimeSeconds: uptime), uptime)
-                XCTAssertTrue(isDue(target: startAt, uptime: uptime))
-            }
+    func testLongStartDelay_keepsItsDeadline() {
+        // LMS start delays are prefs (syncStartDelay plus per-player delays):
+        // 9000 + 2500 ms is a legitimate start 11.5 s ahead and must be kept.
+        let uptimes = [oneDay + 0.25, 60 * oneDay + 0.25, uptime(ms: wrapMs - 200)]
+        for uptime in uptimes {
+            let startAt = target(msAhead: 11_500, ofUptime: uptime)
+            let deadline = SlimProtoClient.syncStartDeadline(targetJiffies: startAt, uptimeSeconds: uptime)
+            let expected = TimeInterval(Int64(uptime * 1000) + 11_500) / 1000.0
+
+            XCTAssertEqual(deadline, expected)
+            XCTAssertFalse(isDue(target: startAt, uptime: uptime))
+            XCTAssertFalse(uptime + 11.4 >= deadline)
+            XCTAssertTrue(uptime + 11.501 >= deadline)
         }
+        // Below the wrap that is exactly the old conversion's value.
+        let dayOne = uptimes[0]
+        let startAt = target(msAhead: 11_500, ofUptime: dayOne)
+        XCTAssertEqual(SlimProtoClient.syncStartDeadline(targetJiffies: startAt, uptimeSeconds: dayOne),
+                       TimeInterval(startAt) / 1000.0)
     }
 }
