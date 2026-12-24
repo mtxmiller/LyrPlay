@@ -467,9 +467,7 @@ class SlimProtoCommandHandler: ObservableObject {
             // Synchronized unpause - start at specific jiffies time
             // Convert wrapping 32-bit jiffies (milliseconds) to a deadline on the
             // unwrapped systemUptime clock (seconds) that the start timers compare with
-            let startAtJiffies = SlimProtoClient.syncStartDeadline(
-                targetJiffies: jiffies,
-                uptimeSeconds: ProcessInfo.processInfo.systemUptime)
+            let startAtJiffies = SlimProtoClient.appSyncStartDeadline(targetJiffies: jiffies)
 
             os_log(.info, log: logger, "🎯 Synchronized unpause - start at jiffies %.3f seconds", startAtJiffies)
 

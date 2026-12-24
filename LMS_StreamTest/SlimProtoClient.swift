@@ -567,6 +567,32 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         return TimeInterval(nowMs + Int64(waitMs)) / 1000.0
     }
 
+    /// Uptime the app's jiffies clock counts from: 1 s before the app first
+    /// reads it, captured once per process. Jiffies sent to LMS are time since
+    /// this in-app event, never raw system uptime: Apple's boot-time API rule
+    /// (35F9.1) forbids sending uptime off the device (bd LMS_StreamTest-92bz.12).
+    /// LMS only needs a steady millisecond counter and re-estimates its epoch
+    /// on every HELO (Slimproto.pm, Player.pm trackJiffiesEpoch). The 1 s head
+    /// start keeps the first values away from 0, which in a strm 'u' means
+    /// "unpause now".
+    static let jiffiesBaseUptime: TimeInterval = ProcessInfo.processInfo.systemUptime - 1.0
+
+    /// The jiffies sent in STAT: milliseconds since `jiffiesBaseUptime`,
+    /// wrapping at 32 bits. Same `systemUptime` clock as before, so it still
+    /// stops while the device sleeps.
+    static func appJiffies(uptimeSeconds: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                           baseUptime: TimeInterval = jiffiesBaseUptime) -> UInt32 {
+        return jiffies(uptimeSeconds: uptimeSeconds - baseUptime)
+    }
+
+    /// Converts a strm 'u' start-at time, given in the `appJiffies` clock, into
+    /// a deadline on the `systemUptime` clock (seconds) for the start timers.
+    static func appSyncStartDeadline(targetJiffies: UInt32,
+                                     uptimeSeconds: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                     baseUptime: TimeInterval = jiffiesBaseUptime) -> TimeInterval {
+        return baseUptime + syncStartDeadline(targetJiffies: targetJiffies, uptimeSeconds: uptimeSeconds - baseUptime)
+    }
+
     func sendStatus(_ code: String, serverTimestamp: UInt32 = 0) {
         guard isConnected else {
             if offlineEvents.hold(code) {
@@ -640,11 +666,11 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // Signal strength (2 bytes)
         statusData.append(Data([0xFF, 0xFF])) // Like C reference: 0xffff
         
-        // Jiffies (4 bytes) - CRITICAL: Must use system uptime, NOT Unix epoch time
+        // Jiffies (4 bytes) - CRITICAL: a steady millisecond counter, NOT Unix epoch time
         // Server calculates player's jiffies epoch based on this value
         // Using wrong time source causes synchronized start to target far future
-        // squeezelite: gettime_ms() = system uptime in milliseconds
-        let jiffies = SlimProtoClient.jiffies(uptimeSeconds: ProcessInfo.processInfo.systemUptime)
+        // Time since an in-app event, not raw uptime (see jiffiesBaseUptime)
+        let jiffies = SlimProtoClient.appJiffies()
         statusData.append(Data([
             UInt8((jiffies >> 24) & 0xff),
             UInt8((jiffies >> 16) & 0xff),
