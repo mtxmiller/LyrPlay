@@ -3879,7 +3879,11 @@ extension SlimProtoCoordinator {
     /// Same as above with a caller-chosen timeout, for server commands that hold
     /// the request open while they work (e.g. HitsPlaylist waits on Last.fm).
     public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) {
-        os_log(.debug, log: logger, "🌐 Sending JSON-RPC command: %{public}s", String(describing: jsonRPC))
+        // os_log builds its arguments before it checks the level, so only
+        // describe the request when debug logging is on (bd 92bz.10).
+        if logger.isEnabled(type: .debug) {
+            os_log(.debug, log: logger, "🌐 Sending JSON-RPC command: %{public}s", String(describing: jsonRPC))
+        }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
             os_log(.error, log: logger, "❌ Failed to create JSON-RPC command")
@@ -3934,7 +3938,9 @@ extension SlimProtoCoordinator {
 
             do {
                 if let jsonResult = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    os_log(.debug, log: self.logger, "✅ JSON-RPC response: %{public}s", String(describing: jsonResult))
+                    if self.logger.isEnabled(type: .debug) {
+                        os_log(.debug, log: self.logger, "✅ JSON-RPC response: %{public}s", String(describing: jsonResult))
+                    }
                     completion(jsonResult)
                 } else {
                     os_log(.error, log: self.logger, "❌ Invalid JSON-RPC response format")

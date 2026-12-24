@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Combine
 @testable import LMS_StreamTest_tvOS
 
 /// bd 9dtq (GH #103): choosing and controlling another LMS player.
@@ -78,5 +79,49 @@ struct ControlledPlayerTests {
     @Test func status_emptyPlaylistHasNoTrack() {
         let status = PlayerStatus.parse(["mode": "stop", "power": 0])
         #expect(!status.hasTrack && !status.isPoweredOn && !status.isPlaying)
+    }
+
+    /// bd 92bz.10: a poll reply that changes nothing must not publish, or
+    /// every observing view redraws once a second for a paused player.
+    @MainActor @Test func pollResult_unchangedPausedStatusPublishesNothing() {
+        let id = "11:11:11:11:11:11"
+        let player = ControlledPlayer(testingSelectedID: id)
+        let paused: [String: Any] = [
+            "mode": "pause", "time": 12.5, "duration": 278.0, "mixer volume": 62, "power": 1,
+            "playlist_loop": [["title": "Coastline Static", "artist": "Marisol Vega"]]
+        ]
+
+        var published = 0
+        let observer = player.objectWillChange.sink { published += 1 }
+        defer { observer.cancel() }
+
+        player.handlePollResult(paused, for: id, generation: 0)
+        #expect(player.status?.title == "Coastline Static")
+        #expect(published > 0)
+
+        published = 0
+        player.handlePollResult(paused, for: id, generation: 0)
+        player.handlePollResult(paused, for: id, generation: 0)
+        #expect(published == 0)
+
+        var moved = paused
+        moved["time"] = 13.5
+        player.handlePollResult(moved, for: id, generation: 0)
+        #expect(published == 1)
+        #expect(player.status?.time == 13.5)
+    }
+
+    /// A failing poll publishes once, not on every failed poll.
+    @MainActor @Test func pollResult_repeatedFailurePublishesOnce() {
+        let id = "11:11:11:11:11:11"
+        let player = ControlledPlayer(testingSelectedID: id)
+        var published = 0
+        let observer = player.objectWillChange.sink { published += 1 }
+        defer { observer.cancel() }
+
+        player.handlePollResult(nil, for: id, generation: 0)
+        player.handlePollResult([:], for: id, generation: 0)
+        #expect(player.statusFailed)
+        #expect(published == 1)
     }
 }
