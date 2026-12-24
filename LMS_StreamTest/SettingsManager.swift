@@ -354,7 +354,7 @@ class SettingsManager: ObservableObject {
     static let shared = SettingsManager()
 
     private init() {
-        loadSettings()
+        loadAtLaunch()
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
             object: nil, queue: .main
@@ -369,6 +369,32 @@ class SettingsManager: ObservableObject {
         ) { [weak self] _ in
             self?.reloadUnreadableCredentials()
         }
+    }
+
+    /// Whether files protected until the first unlock can be read. A
+    /// property so tests can imitate a launch before the first unlock.
+    var isProtectedDataAvailable: () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
+
+    /// True from a launch before the first unlock until the settings are
+    /// read again: UserDefaults read as empty then, like the Keychain. While
+    /// true nothing is saved (it would replace the stored server addresses
+    /// with the empty ones in memory) and no stored login is judged.
+    private(set) var settingsStoreUnreadable = false
+
+    /// `SettingsVersion` and the player ID are written by `saveSettings()` at
+    /// the end of every launch (since before 1.6.2), so a store without them
+    /// has never been read by this app: a fresh install, or not readable yet.
+    /// The two differ by whether protected data is available. A locked launch
+    /// after the first unlock (GH #146, CarPlay) reads its defaults fine and
+    /// has the markers, so it is never in this state.
+    static func settingsStoreLooksUnreadable(protectedDataAvailable: Bool, hasHost: Bool, hasLaunchMarkers: Bool) -> Bool {
+        !protectedDataAvailable && !hasHost && !hasLaunchMarkers
+    }
+
+    /// What a launch reads and writes. Runs again when a store that couldn't
+    /// be read at launch becomes readable.
+    func loadAtLaunch() {
+        loadSettings()
         reloadUnreadableCredentials()   // unlocked between the read and the observer
         if playerMACAddress.isEmpty {
             generateMACAddress()
@@ -431,8 +457,17 @@ class SettingsManager: ObservableObject {
     // MARK: - Settings Persistence
     private func loadSettings() {
         os_log(.info, log: logger, "Loading settings from UserDefaults")
-        
-        migrateSettingsIfNeeded()
+
+        settingsStoreUnreadable = Self.settingsStoreLooksUnreadable(
+            protectedDataAvailable: isProtectedDataAvailable(),
+            hasHost: !(UserDefaults.standard.string(forKey: Keys.serverHost) ?? "").isEmpty,
+            hasLaunchMarkers: UserDefaults.standard.object(forKey: Keys.settingsVersion) != nil
+                || !(UserDefaults.standard.string(forKey: Keys.playerMACAddress) ?? "").isEmpty)
+        if settingsStoreUnreadable {
+            os_log(.default, log: logger, "🔒 Settings can't be read yet (before the first unlock) - nothing is saved until they are read again")
+        }
+
+        if !settingsStoreUnreadable { migrateSettingsIfNeeded() }
         persistDeveloperSwitchesFromLaunchArguments()
         
         serverHost = UserDefaults.standard.string(forKey: Keys.serverHost) ?? ""
@@ -674,6 +709,7 @@ class SettingsManager: ObservableObject {
     }
 
     private func setDiscardPending(_ pending: Bool, for server: ServerType) {
+        guard !settingsStoreUnreadable else { return }
         let key = server == .primary ? Keys.serverLoginDiscardPending : Keys.backupServerLoginDiscardPending
         if pending {
             UserDefaults.standard.set(true, forKey: key)
@@ -688,6 +724,8 @@ class SettingsManager: ObservableObject {
     /// `storedLoginUse`) and tries to delete it. Used at launch and at the
     /// read after unlock, so neither can bring such an item into memory.
     private func storedLogin(for server: ServerType) -> KeychainManager.LoadResult {
+        // The saved addresses aren't known yet, so no item can be judged.
+        if settingsStoreUnreadable { return .unavailable(errSecInteractionNotAllowed) }
         let slot: KeychainManager.ServerKey = server == .primary ? .primary : .backup
         let host = server == .primary ? serverHost : backupServerHost
         let webPort = server == .primary ? serverWebPort : backupServerWebPort
@@ -739,6 +777,14 @@ class SettingsManager: ObservableObject {
     /// The phone unlocked: read credentials a locked launch couldn't. Values
     /// the user typed meanwhile (non-empty) win and were already saved.
     func reloadUnreadableCredentials() {
+        if settingsStoreUnreadable {
+            guard isProtectedDataAvailable() else { return }
+            // Read the settings first, then the logins for the real addresses.
+            os_log(.default, log: logger, "🔓 Settings readable now - loading them again")
+            loadAtLaunch()
+            shouldReloadWebView = true
+            return
+        }
         if primaryCredentialsUnreadable && serverUsername.isEmpty {
             switch storedLogin(for: .primary) {
             case let .found(username, password, _):
@@ -770,6 +816,10 @@ class SettingsManager: ObservableObject {
     }
 
     func saveSettings() {
+        guard !settingsStoreUnreadable else {
+            os_log(.default, log: logger, "🔒 Settings not read yet - not saved")
+            return
+        }
         os_log(.info, log: logger, "Saving settings to UserDefaults")
 
         // Self-signed trust is meaningless without HTTPS; normalize here so no
@@ -1358,6 +1408,7 @@ class SettingsManager: ObservableObject {
     /// Persist ONLY the active-server choice. Called by user-initiated switches and the
     /// full-reset path — never by automatic failover, so failover stays session-only.
     private func persistActiveServer() {
+        guard !settingsStoreUnreadable else { return }
         UserDefaults.standard.set(currentActiveServer == .backup ? 1 : 0, forKey: Keys.currentActiveServer)
     }
 

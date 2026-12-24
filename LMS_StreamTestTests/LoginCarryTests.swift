@@ -68,6 +68,17 @@ struct StoredLoginBindingTests {
 
     /// A slot without a saved host has no login: whatever the Keychain
     /// holds for it is an orphan (reinstall), with or without an endpoint.
+    @Test func settingsStoreIsUnreadableOnlyBeforeTheFirstUnlock() {
+        func unreadable(_ available: Bool, host: Bool, markers: Bool) -> Bool {
+            SettingsManager.settingsStoreLooksUnreadable(protectedDataAvailable: available, hasHost: host, hasLaunchMarkers: markers)
+        }
+        #expect(unreadable(false, host: false, markers: false))    // before the first unlock
+        #expect(!unreadable(true, host: false, markers: false))    // fresh install or reinstall, unlocked
+        #expect(!unreadable(false, host: true, markers: true))     // locked later (GH #146): defaults read fine
+        #expect(!unreadable(false, host: false, markers: true))    // locked later, never configured or reset
+        #expect(!unreadable(false, host: true, markers: false))
+    }
+
     @Test func slotWithoutAHostNeverGetsALogin() {
         #expect(use(nil, host: "") == .discard)
         #expect(use(nil, host: "  ") == .discard)
@@ -247,6 +258,9 @@ final class LoginCarryKeychainTests: XCTestCase {
     private let settings = SettingsManager.shared
     private let keychain = TestKeychain()
     private var savedDefaults: [String: Any]?
+    private var lockedAwayDefaults: [String: Any]?
+    private var launchesImitated = false
+    private var protectedDataCheck: (() -> Bool)?
     private var snapshot: Snapshot?
     private var realPrimary: (username: String, password: String)?
     private var realBackup: (username: String, password: String)?
@@ -293,6 +307,8 @@ final class LoginCarryKeychainTests: XCTestCase {
         keychain.delete(for: .primary)
         keychain.delete(for: .backup)
         settings.keychain = keychain
+        protectedDataCheck = settings.isProtectedDataAvailable
+        settings.isProtectedDataAvailable = { true }
 
         settings.currentActiveServer = .primary
         settings.serverHost = serverA
@@ -318,6 +334,7 @@ final class LoginCarryKeychainTests: XCTestCase {
         keychain.unreadable = false
         keychain.delete(for: .primary)
         keychain.delete(for: .backup)
+        settings.isProtectedDataAvailable = { true }
         settings.loadStoredLogins()
         settings.keychain = KeychainManager.shared
 
@@ -341,6 +358,13 @@ final class LoginCarryKeychainTests: XCTestCase {
             UserDefaults.standard.setPersistentDomain(savedDefaults, forName: bundleID)
         }
         try? FileManager.default.removeItem(at: defaultsBackup)
+        if let protectedDataCheck { settings.isProtectedDataAvailable = protectedDataCheck }
+        // Tests that imitate a launch replace all settings in memory: read
+        // the app's own back, as its launch did.
+        if launchesImitated {
+            launchesImitated = false
+            settings.loadAtLaunch()
+        }
 
         let primaryNow = KeychainManager.shared.load(for: .primary)
         let backupNow = KeychainManager.shared.load(for: .backup)
@@ -573,41 +597,177 @@ final class LoginCarryKeychainTests: XCTestCase {
 
     // MARK: Launch before the first unlock
 
-    /// Before the first unlock neither the login nor the saved address can
-    /// be read. After the unlock (same process, host still empty) a valid
-    /// login must not be loaded and must not be deleted: the next launch
-    /// decides, with the address it reads then.
-    func testLoginUnreadableAtLaunchWithoutAHostIsLeftForTheNextLaunch() {
-        settings.serverHost = ""   // as read before the first unlock
-        keychain.unreadable = true
-        settings.loadStoredLogins()
-
-        keychain.unreadable = false
-        settings.reloadUnreadableCredentials()   // unlock
-        XCTAssertEqual(settings.serverUsername, "", "never loaded for a slot without a host")
-        XCTAssertEqual(settings.serverPassword, "")
-        XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass", "and not deleted")
-
-        settings.reloadUnreadableCredentials()   // every later read too
-        settings.saveSettings()                  // and a save in that state
-        XCTAssertEqual(settings.serverUsername, "")
-        XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass")
-
-        settings.serverHost = serverA   // next launch reads the saved address
-        settings.loadStoredLogins()
-        XCTAssertEqual(settings.serverUsername, "carry-test-user")
-        XCTAssertEqual(settings.serverPassword, "carry-test-pass")
+    /// Call before `loadAtLaunch()`. The stored settings say "not set up",
+    /// so the running app's views don't start a connection at each
+    /// imitated launch.
+    private func imitateLaunches() {
+        launchesImitated = true
+        settings.isConfigured = false
+        UserDefaults.standard.set(false, forKey: "IsConfigured")
     }
 
-    /// Same start, but the next launch really has no saved host: the item is
-    /// an orphan and goes, as before.
+    /// Imitates the device before its first unlock: the app's defaults read
+    /// as empty and the Keychain can't be read.
+    private func lockBeforeFirstUnlock() {
+        imitateLaunches()
+        lockedAwayDefaults = UserDefaults.standard.persistentDomain(forName: bundleID) ?? [:]
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
+        settings.isProtectedDataAvailable = { false }
+        keychain.unreadable = true
+    }
+
+    /// The first unlock: the stored defaults are readable again. Anything
+    /// written while locked lies on top, as a write then replaces what was
+    /// stored.
+    private func firstUnlock() {
+        var domain = lockedAwayDefaults ?? [:]
+        for (key, value) in UserDefaults.standard.persistentDomain(forName: bundleID) ?? [:] { domain[key] = value }
+        UserDefaults.standard.setPersistentDomain(domain, forName: bundleID)
+        lockedAwayDefaults = nil
+        settings.isProtectedDataAvailable = { true }
+        keychain.unreadable = false
+    }
+
+    private func assertBothServersAndLoginsIntact(_ step: String, file: StaticString = #filePath, line: UInt = #line) {
+        let stored = UserDefaults.standard
+        XCTAssertEqual(stored.string(forKey: "ServerHost"), serverA, "\(step): stored primary host", file: file, line: line)
+        XCTAssertEqual(stored.string(forKey: "BackupServerHost"), "192.0.2.20", "\(step): stored backup host", file: file, line: line)
+        XCTAssertEqual(stored.integer(forKey: "BackupServerWebPort"), 9002, "\(step)", file: file, line: line)
+        XCTAssertEqual(settings.serverHost, serverA, step, file: file, line: line)
+        XCTAssertEqual(settings.backupServerHost, "192.0.2.20", step, file: file, line: line)
+        XCTAssertEqual(settings.serverUsername, "carry-test-user", step, file: file, line: line)
+        XCTAssertEqual(settings.serverPassword, "carry-test-pass", step, file: file, line: line)
+        XCTAssertEqual(settings.backupServerUsername, "carry-test-backup-user", step, file: file, line: line)
+        XCTAssertEqual(settings.backupServerPassword, "carry-test-backup-pass", step, file: file, line: line)
+        XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass", step, file: file, line: line)
+        XCTAssertEqual(keychain.load(for: .backup)?.password, "carry-test-backup-pass", step, file: file, line: line)
+    }
+
+    /// Launch before the first unlock (neither the addresses nor the logins
+    /// can be read), a save in that state, the unlock, then two more
+    /// launches that read what is stored. Addresses and logins of both
+    /// servers must survive.
+    @MainActor   // settings are published to the running app's views
+    private func runLaunchBeforeFirstUnlock(legacyItems: Bool, unlockSeenByThisProcess: Bool) {
+        if legacyItems {   // from a version that stored no server on the item
+            for slot in [KeychainManager.ServerKey.primary, .backup] { keychain.delete(for: slot) }
+            keychain.save(username: "carry-test-user", password: "carry-test-pass", for: .primary)
+            keychain.save(username: "carry-test-backup-user", password: "carry-test-backup-pass", for: .backup)
+        }
+        lockBeforeFirstUnlock()
+        settings.loadAtLaunch()   // launch 1
+        XCTAssertTrue(settings.settingsStoreUnreadable)
+        XCTAssertEqual(settings.serverHost, "")
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertEqual(settings.backupServerUsername, "")
+        settings.saveSettings()   // any later save
+        settings.switchToPrimaryServer()
+        XCTAssertNil(UserDefaults.standard.persistentDomain(forName: bundleID)?["ServerHost"], "nothing is written while unreadable")
+        XCTAssertNil(UserDefaults.standard.persistentDomain(forName: bundleID)?["CurrentActiveServer"])
+
+        firstUnlock()
+        if unlockSeenByThisProcess {
+            settings.reloadUnreadableCredentials()   // protectedDataDidBecomeAvailable / app to the front
+            XCTAssertFalse(settings.settingsStoreUnreadable)
+            assertBothServersAndLoginsIntact("after unlock")
+            // Entering the same address again is the same server.
+            XCTAssertEqual(settings.applyLoginCarry(for: .primary, newHost: serverA, newWebPort: 9000), .keep)
+        }
+
+        settings.loadAtLaunch()   // launch 2
+        XCTAssertFalse(settings.settingsStoreUnreadable)
+        assertBothServersAndLoginsIntact("launch 2")
+        settings.loadAtLaunch()   // launch 3
+        assertBothServersAndLoginsIntact("launch 3")
+    }
+
+    @MainActor
+    func testLaunchBeforeFirstUnlockKeepsAddressesAndLogins() {
+        runLaunchBeforeFirstUnlock(legacyItems: false, unlockSeenByThisProcess: true)
+    }
+
+    @MainActor
+    func testLaunchBeforeFirstUnlockKeepsLoginsFromAnOlderVersion() {
+        runLaunchBeforeFirstUnlock(legacyItems: true, unlockSeenByThisProcess: true)
+    }
+
+    /// The process ends before it sees the unlock.
+    @MainActor
+    func testLaunchBeforeFirstUnlockThenRelaunchKeepsAddressesAndLogins() {
+        runLaunchBeforeFirstUnlock(legacyItems: false, unlockSeenByThisProcess: false)
+        runLaunchBeforeFirstUnlock(legacyItems: true, unlockSeenByThisProcess: false)
+    }
+
+    /// GH #146: locked after the first unlock (CarPlay). The defaults read
+    /// fine, only the Keychain doesn't. Unchanged: settings are saved, the
+    /// login is read after unlock.
+    @MainActor
+    func testLockedLaunchWithReadableSettingsIsNotTheUnreadableState() {
+        imitateLaunches()
+        settings.isProtectedDataAvailable = { false }
+        keychain.unreadable = true
+        settings.loadAtLaunch()
+
+        XCTAssertFalse(settings.settingsStoreUnreadable)
+        XCTAssertEqual(settings.serverHost, serverA)
+        XCTAssertEqual(settings.serverUsername, "")
+        settings.connectionTimeout = 21
+        settings.saveSettings()
+        XCTAssertEqual(UserDefaults.standard.double(forKey: "ConnectionTimeout"), 21, "saves go through")
+
+        settings.isProtectedDataAvailable = { true }
+        keychain.unreadable = false
+        settings.reloadUnreadableCredentials()
+        assertBothServersAndLoginsIntact("after unlock")
+    }
+
+    /// A new install started while locked: nothing stored, nothing written,
+    /// and an ordinary first run after the unlock.
+    @MainActor
+    func testFreshInstallLaunchedBeforeFirstUnlockIsAFirstRunAfterUnlock() {
+        for slot in [KeychainManager.ServerKey.primary, .backup] { keychain.delete(for: slot) }
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
+        lockBeforeFirstUnlock()
+        settings.loadAtLaunch()
+        XCTAssertTrue(settings.settingsStoreUnreadable)
+        XCTAssertNil(UserDefaults.standard.persistentDomain(forName: bundleID)?["SettingsVersion"])
+
+        firstUnlock()
+        settings.reloadUnreadableCredentials()
+        XCTAssertFalse(settings.settingsStoreUnreadable)
+        XCTAssertFalse(settings.isConfigured)
+        XCTAssertEqual(settings.serverHost, "")
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertFalse(settings.playerMACAddress.isEmpty)
+        XCTAssertNotNil(UserDefaults.standard.persistentDomain(forName: bundleID)?["SettingsVersion"], "saved as on any first run")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "PlayerMACAddress"), settings.playerMACAddress)
+    }
+
+    /// Reinstall: empty defaults, readable Keychain with the old logins.
+    /// They are orphans and still go (round 2).
+    @MainActor
+    func testReinstallOrphansAreStillDiscarded() {
+        imitateLaunches()
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
+        settings.loadAtLaunch()
+
+        XCTAssertFalse(settings.settingsStoreUnreadable)
+        XCTAssertEqual(settings.serverUsername, "")
+        XCTAssertEqual(settings.backupServerUsername, "")
+        XCTAssertNil(keychain.load(for: .primary))
+        XCTAssertNil(keychain.load(for: .backup))
+    }
+
+    /// Unreadable at launch with settings that do read and have no host:
+    /// left alone at the read after unlock, and gone at the next launch.
     func testLoginUnreadableAtLaunchIsDeletedByTheNextLaunchWithoutAHost() {
         settings.serverHost = ""
         keychain.unreadable = true
         settings.loadStoredLogins()
         keychain.unreadable = false
         settings.reloadUnreadableCredentials()
-        XCTAssertNotNil(keychain.load(for: .primary))
+        XCTAssertEqual(settings.serverUsername, "", "never loaded for a slot without a host")
+        XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass", "and not deleted at that read")
 
         settings.loadStoredLogins()   // next launch, host still empty
         XCTAssertEqual(settings.serverUsername, "")

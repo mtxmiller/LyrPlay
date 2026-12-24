@@ -330,6 +330,9 @@ private struct ServerStep: View {
                                          asHost: settings.serverHost, webPort: settings.serverWebPort) {
             useHTTPS = false
             allowSelfSignedCert = false
+        } else {
+            useHTTPS = settings.serverWebUseHTTPS
+            allowSelfSignedCert = settings.serverAllowSelfSignedCert
         }
         host = server.host
         webPort = String(server.port)

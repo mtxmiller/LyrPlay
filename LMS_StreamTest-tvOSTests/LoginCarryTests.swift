@@ -67,6 +67,17 @@ struct StoredLoginBindingTests {
 
     /// A slot without a saved host has no login: whatever the Keychain
     /// holds for it is an orphan (reinstall), with or without an endpoint.
+    @Test func settingsStoreIsUnreadableOnlyBeforeTheFirstUnlock() {
+        func unreadable(_ available: Bool, host: Bool, markers: Bool) -> Bool {
+            SettingsManager.settingsStoreLooksUnreadable(protectedDataAvailable: available, hasHost: host, hasLaunchMarkers: markers)
+        }
+        #expect(unreadable(false, host: false, markers: false))    // before the first unlock
+        #expect(!unreadable(true, host: false, markers: false))    // fresh install or reinstall, unlocked
+        #expect(!unreadable(false, host: true, markers: true))     // locked later (GH #146): defaults read fine
+        #expect(!unreadable(false, host: false, markers: true))    // locked later, never configured or reset
+        #expect(!unreadable(false, host: true, markers: false))
+    }
+
     @Test func slotWithoutAHostNeverGetsALogin() {
         #expect(use(nil, host: "") == .discard)
         #expect(use(nil, host: "  ") == .discard)
