@@ -548,6 +548,25 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         return UInt32(truncatingIfNeeded: Int64(uptimeSeconds * 1000))
     }
 
+    /// Milliseconds from `now` until `target`, both wrapping 32-bit jiffies.
+    /// Negative when the target has passed. Correct across the 2^32 wrap.
+    static func jiffiesUntil(_ target: UInt32, now: UInt32) -> Int32 {
+        return Int32(bitPattern: target &- now)
+    }
+
+    /// Converts a strm 'u' start-at time (wrapping 32-bit jiffies) into a
+    /// deadline on the unwrapped `systemUptime` clock, in seconds. LMS sends the
+    /// target in the same wrapped clock as our STAT jiffies, so comparing it
+    /// with raw uptime made every target look overdue past ~49.7 days of
+    /// uptime (bd LMS_StreamTest-92bz.7). A passed target gives a deadline in
+    /// the past. No upper limit here: LMS start delays are server and player
+    /// prefs and can legitimately exceed 10 s (StreamingController _syncStart).
+    static func syncStartDeadline(targetJiffies: UInt32, uptimeSeconds: TimeInterval) -> TimeInterval {
+        let nowMs = Int64(uptimeSeconds * 1000)
+        let waitMs = jiffiesUntil(targetJiffies, now: UInt32(truncatingIfNeeded: nowMs))
+        return TimeInterval(nowMs + Int64(waitMs)) / 1000.0
+    }
+
     func sendStatus(_ code: String, serverTimestamp: UInt32 = 0) {
         guard isConnected else {
             if offlineEvents.hold(code) {
