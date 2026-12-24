@@ -39,7 +39,7 @@ LyrPlay connects to:
 
 - **Your LMS server**, at the address you configure (or the one found on your local network), to stream music, control playback and show your library. The app sends the server what a player and remote control need to send: its player name and ID, playback status and timing, playback commands, search terms and player preferences. If you have set a login for the server, it is sent with these requests. If you set up a backup server, the same applies to it.
 - **Your local network**, to find LMS servers (a discovery broadcast).
-- **Hosts your LMS server points to.** Cover art and icons for online sources such as radio stations and streaming services can have addresses outside your server, and the server's web interface can load content from other sites. The app fetches these directly, so those hosts see your device's IP address and the request, as with any web image.
+- **Hosts your LMS server points to.** Cover art and icons for online sources such as radio stations and streaming services can have addresses outside your server, and the server's web interface can load content from other sites. The app fetches these directly, so those hosts see your device's IP address and the request, as with any web image. The app does not attach your LMS login to the cover art and icon requests it sends to these hosts.
 - **Apple**, for the optional in-app purchase (see below) and for Siri requests on iPhone and iPad if you enable Siri for LyrPlay.
 
 How your LMS server and its plugins handle data is up to the server and the services you add to it.
