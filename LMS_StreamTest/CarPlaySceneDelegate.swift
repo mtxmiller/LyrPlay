@@ -941,9 +941,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     // MARK: - LMS Data Fetching Helpers
 
     private func fetchPlaylists(completion: @escaping ([Playlist]) -> Void) {
+        fetchPlaylistsResult { completion($0 ?? []) }
+    }
+
+    /// nil: the request failed (an empty array is a real, empty answer).
+    private func fetchPlaylistsResult(completion: @escaping ([Playlist]?) -> Void) {
         guard let coordinator = AudioManager.shared.slimClient else {
             os_log(.error, log: logger, "❌ No coordinator available for playlists")
-            completion([])
+            completion(nil)
             return
         }
 
@@ -955,7 +960,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
             guard let self = self else {
-                completion([])
+                completion(nil)
                 return
             }
 
@@ -963,7 +968,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 guard let result = response["result"] as? [String: Any],
                       let playlistsLoop = result["playlists_loop"] as? [[String: Any]] else {
                     os_log(.error, log: self.logger, "❌ Invalid playlists response format")
-                    completion([])
+                    completion(nil)
                     return
                 }
 
@@ -1647,7 +1652,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             },
             fetchPlaylists: { [weak self] completion in
                 guard let self = self else { return }
-                self.fetchPlaylists(completion: completion)
+                self.fetchPlaylistsResult(completion: completion)
             },
             fetchArtwork: { [weak self] album, completion in
                 guard let self = self else { return }
@@ -1714,6 +1719,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         cachedHomeServer = nil
         homeNewMusicRow = nil
         homeRandomReleasesRow = nil
+        homeLoader.rowsRemoved()
         browseTemplate?.updateSections(buildImmediateHomeTemplate().sections)
     }
 
@@ -3088,10 +3094,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     // MARK: - Fast Metadata Fetch (No Artwork)
 
     /// Fetch album metadata without downloading artwork images.
-    /// Returns Album objects with nil artwork for immediate template display.
-    private func fetchAlbumMetadata(sort: String, completion: @escaping ([Album]) -> Void) {
+    /// Returns Album objects with nil artwork for immediate template display,
+    /// or nil when the request failed (an empty array is a real, empty answer).
+    private func fetchAlbumMetadata(sort: String, completion: @escaping ([Album]?) -> Void) {
         guard let coordinator = AudioManager.shared.slimClient else {
-            completion([])
+            completion(nil)
             return
         }
 
@@ -3105,7 +3112,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             DispatchQueue.main.async {
                 guard let result = response["result"] as? [String: Any],
                       let albumsLoop = result["albums_loop"] as? [[String: Any]] else {
-                    completion([])
+                    completion(nil)
                     return
                 }
 

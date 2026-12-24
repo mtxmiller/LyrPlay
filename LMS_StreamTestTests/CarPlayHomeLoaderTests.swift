@@ -14,8 +14,8 @@ final class CarPlayHomeLoaderTests: XCTestCase {
         var server = "a:9000:"
         var maxImagesPerRow = 6
         /// Pending album replies per sort, oldest load first.
-        var albumReplies: [String: [([Album]) -> Void]] = [:]
-        var playlistReplies: [([Playlist]) -> Void] = []
+        var albumReplies: [String: [([Album]?) -> Void]] = [:]
+        var playlistReplies: [([Playlist]?) -> Void] = []
         var artworkReplies: [(album: Album, reply: (UIImage?) -> Void)] = []
         var timers: [(due: TimeInterval, block: () -> Void)] = []
         var now: TimeInterval = 0
@@ -65,10 +65,10 @@ final class CarPlayHomeLoaderTests: XCTestCase {
             due.forEach { $0.block() }
         }
 
-        /// Answers the oldest pending request of each kind.
-        func replyNew(_ albums: [Album]) { albumReplies["new"]!.removeFirst()(albums) }
-        func replyRandom(_ albums: [Album]) { albumReplies["random"]!.removeFirst()(albums) }
-        func replyPlaylists(_ playlists: [Playlist]) { playlistReplies.removeFirst()(playlists) }
+        /// Answers the oldest pending request of each kind. nil: the request failed.
+        func replyNew(_ albums: [Album]?) { albumReplies["new"]!.removeFirst()(albums) }
+        func replyRandom(_ albums: [Album]?) { albumReplies["random"]!.removeFirst()(albums) }
+        func replyPlaylists(_ playlists: [Playlist]?) { playlistReplies.removeFirst()(playlists) }
 
         func replyArtwork(for albumID: String, _ image: UIImage? = UIImage()) {
             let index = artworkReplies.firstIndex { $0.album.id == albumID }!
@@ -347,11 +347,76 @@ final class CarPlayHomeLoaderTests: XCTestCase {
         let rig = Rig()
         loadedHome(rig)
         rig.loader.start()
-        rig.replyNew([])                                    // three failed requests
-        rig.replyRandom([])
-        rig.replyPlaylists([])
+        rig.replyNew(nil)                                   // three failed requests
+        rig.replyRandom(nil)
+        rig.replyPlaylists(nil)
         XCTAssertEqual(rig.events, ["refresh failed"])
         XCTAssertEqual(rig.shown.newMusic.map(\.id), ["1"])
+    }
+
+    func testOneFailedRequestAmongEmptyAnswersKeepsTheRows() {
+        let rig = Rig()
+        loadedHome(rig)
+        rig.loader.start()
+        rig.replyNew([])
+        rig.replyRandom(nil)
+        rig.replyPlaylists([])
+        XCTAssertEqual(rig.events, ["refresh failed"])
+    }
+
+    /// The library was emptied: three real, empty answers replace Home.
+    func testAnEmptiedLibraryClearsTheRows() {
+        let rig = Rig()
+        loadedHome(rig)
+        rig.loader.start()
+        rig.replyNew([])
+        rig.replyRandom([])
+        rig.replyPlaylists([])
+        XCTAssertEqual(rig.events, ["rows"])
+        XCTAssertTrue(rig.shown.isEmpty)
+        XCTAssertTrue(rig.artworkReplies.isEmpty)
+    }
+
+    // MARK: A → B → A
+
+    /// Home showed A, B connected (the owner swapped Home for the loading
+    /// rows), then A came back before B's metadata. A's rows are not on
+    /// screen any more, so a failure must not "keep" them.
+    private func backOnAAfterB(_ rig: Rig) {
+        loadedHome(rig)
+        rig.server = "b:9000:"
+        rig.loader.start()                                  // B's load, never answered
+        rig.server = "a:9000:"
+        rig.loader.start()                                  // A again
+    }
+
+    func testBackOnTheFirstServerATimeoutShowsTheError() {
+        let rig = Rig()
+        backOnAAfterB(rig)
+        rig.advance(CarPlayHomeLoader.metadataDeadline)
+        XCTAssertEqual(rig.events, ["error"])               // Retry is reachable
+    }
+
+    func testBackOnTheFirstServerThreeFailedRequestsShowAUsableHome() {
+        let rig = Rig()
+        backOnAAfterB(rig)
+        rig.albumReplies["new"]!.removeFirst()              // B's requests, unanswered
+        rig.albumReplies["random"]!.removeFirst()
+        rig.playlistReplies.removeFirst()
+        rig.replyNew(nil)
+        rig.replyRandom(nil)
+        rig.replyPlaylists(nil)
+        XCTAssertEqual(rig.events, ["rows"])                // Home with Refresh, not Loading
+        XCTAssertTrue(rig.shown.isEmpty)
+    }
+
+    func testRowsTakenOffHomeAreNotKept() {
+        let rig = Rig()
+        loadedHome(rig)
+        rig.loader.rowsRemoved()                            // the owner shows the loading rows
+        rig.loader.start()
+        rig.advance(CarPlayHomeLoader.metadataDeadline)
+        XCTAssertEqual(rig.events, ["error"])
     }
 
     func testAfterAServerSwitchASlowLoadShowsTheError() {

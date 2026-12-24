@@ -123,9 +123,10 @@ final class CarPlayHomeLoader {
     }
 
     struct Environment {
-        /// Albums for a sort ("new" / "random"), without artwork.
-        var fetchAlbums: (_ sort: String, _ completion: @escaping ([Album]) -> Void) -> Void
-        var fetchPlaylists: (_ completion: @escaping ([Playlist]) -> Void) -> Void
+        /// Albums for a sort ("new" / "random"), without artwork. nil: the
+        /// request failed (an empty array is a real, empty answer).
+        var fetchAlbums: (_ sort: String, _ completion: @escaping ([Album]?) -> Void) -> Void
+        var fetchPlaylists: (_ completion: @escaping ([Playlist]?) -> Void) -> Void
         var fetchArtwork: (_ album: Album, _ completion: @escaping (UIImage?) -> Void) -> Void
         /// Identity of the active server (`SettingsManager.serverToken`).
         var currentServer: () -> String
@@ -160,6 +161,8 @@ final class CarPlayHomeLoader {
     /// Server of the rows Home shows now; nil when it shows none (before the
     /// first rows, on the error screen, after `invalidate()`).
     private(set) var shownServer: String?
+    /// A metadata request of the current load failed.
+    private var requestFailed = false
     /// Thumbnails already asked for by the current load ("part-albumID").
     private var artworkRequested: Set<String> = []
 
@@ -181,14 +184,27 @@ final class CarPlayHomeLoader {
         artworkRequested = []
         server = environment.currentServer()
 
+        requestFailed = false
+        // Rows of another server are not this load's to keep (and the owner
+        // has taken them off Home): a failure must end in the error screen.
+        if shownServer != server {
+            shownServer = nil
+        }
+
         environment.fetchAlbums("new") { [weak self] albums in
-            self?.metadataArrived(.newMusic, isEmpty: albums.isEmpty, id: id) { $0.newMusic = albums }
+            self?.metadataArrived(.newMusic, failed: albums == nil, isEmpty: albums?.isEmpty ?? true, id: id) {
+                $0.newMusic = albums ?? []
+            }
         }
         environment.fetchAlbums("random") { [weak self] albums in
-            self?.metadataArrived(.randomReleases, isEmpty: albums.isEmpty, id: id) { $0.randomReleases = albums }
+            self?.metadataArrived(.randomReleases, failed: albums == nil, isEmpty: albums?.isEmpty ?? true, id: id) {
+                $0.randomReleases = albums ?? []
+            }
         }
         environment.fetchPlaylists { [weak self] playlists in
-            self?.metadataArrived(.playlists, isEmpty: playlists.isEmpty, id: id) { $0.playlists = playlists }
+            self?.metadataArrived(.playlists, failed: playlists == nil, isEmpty: playlists?.isEmpty ?? true, id: id) {
+                $0.playlists = playlists ?? []
+            }
         }
         environment.after(Self.metadataDeadline) { [weak self] in
             guard let self = self, self.stillValid(id) else { return }
@@ -207,6 +223,11 @@ final class CarPlayHomeLoader {
         shownServer = nil
     }
 
+    /// The owner took the rows off Home (it shows the loading rows instead).
+    func rowsRemoved() {
+        shownServer = nil
+    }
+
     /// False for a reply of an older load. A reply of the current load that
     /// finds another server active cancels the load and tells the owner.
     private func stillValid(_ id: Int) -> Bool {
@@ -219,10 +240,11 @@ final class CarPlayHomeLoader {
         return true
     }
 
-    private func metadataArrived(_ part: Part, isEmpty: Bool, id: Int, store: (inout Content) -> Void) {
+    private func metadataArrived(_ part: Part, failed: Bool, isEmpty: Bool, id: Int, store: (inout Content) -> Void) {
         guard stillValid(id) else { return }
         let action = refresh.metadataArrived(part, isEmpty: isEmpty, id: id)
         guard action != .ignore else { return }
+        if failed { requestFailed = true }
         store(&content)
         apply(action, id: id)
     }
@@ -232,9 +254,10 @@ final class CarPlayHomeLoader {
         case .ignore, .store:
             break
         case .showRows:
-            // Three empty replies are what a failed refresh looks like too:
-            // not a reason to empty a Home that has rows of this server.
-            if content.isEmpty, shownServer == server {
+            // A refresh whose requests failed is not a reason to empty a Home
+            // that has rows of this server. Three real, empty answers are:
+            // the library was emptied.
+            if content.isEmpty, requestFailed, shownServer == server {
                 onRefreshFailed?()
                 return
             }
