@@ -1210,6 +1210,7 @@ class AudioStreamDecoder {
                    Int(BASS_GetConfig(0x10800)), Int(BASS_GetConfig(0x10801)))
         }
         let createError: Int32
+        var lostStreamToSupersededOpen = false
         decoderIsLocalFile = Self.localFilePath(url) != nil
         if let localPath = Self.localFilePath(url) {
             // A downloaded copy (offline playback): decode the file directly.
@@ -1220,6 +1221,7 @@ class AudioStreamDecoder {
                 BASS_ChannelSetPosition(decoderStream, BASS_ChannelSeconds2Bytes(decoderStream, startTime), DWORD(BASS_POS_BYTE))
             }
         } else {
+            let openBegan = ProcessInfo.processInfo.systemUptime
             BASS_SetConfig(DWORD(BASS_CONFIG_NET_TIMEOUT) | DWORD(BASS_CONFIG_THREAD), 15000)
             decoderStream = BASS_StreamCreateURL(
                 urlCString,
@@ -1230,10 +1232,24 @@ class AudioStreamDecoder {
             )
             createError = BASS_ErrorGetCode()  // read before the next BASS call overwrites it
             BASS_SetConfig(DWORD(BASS_CONFIG_NET_TIMEOUT) | DWORD(BASS_CONFIG_THREAD), 0)  // back to global
+            // This request was on the wire. Superseded meanwhile: the next
+            // open may get what this one left. Still current: it answers for
+            // any superseded one before it, once (bd 92bz.30).
+            stateLock.lock()
+            if generation == decodeGeneration {
+                lostStreamToSupersededOpen = decoderStream == 0 && Self.openLostStreamToSupersededOpen(
+                    error: createError, wasGaplessStart: isNewTrack,
+                    openBegan: openBegan, supersededOpenEnded: supersededOpenEndedAt)
+                supersededOpenEndedAt = nil
+            } else {
+                supersededOpenEndedAt = ProcessInfo.processInfo.systemUptime
+            }
+            stateLock.unlock()
         }
 
         guard decoderStream != 0 else {
             let error = createError
+            let lostStream = lostStreamToSupersededOpen
             os_log(.error, log: logger, "❌ Decoder stream creation failed: %d", error)
             // BASS not initialized (a media services re-init failed, bd 27ye):
             // the track is fine, our output isn't. STMn would make LMS fail
@@ -1268,7 +1284,8 @@ class AudioStreamDecoder {
                     let stillCurrentOnMain = (generation == self.decodeGeneration)
                     self.stateLock.unlock()
                     guard stillCurrentOnMain else { return }
-                    self.delegate?.audioStreamDecoderDidFailToOpenStream(self, error: Int(error), wasGaplessStart: isNewTrack)
+                    self.delegate?.audioStreamDecoderDidFailToOpenStream(self, error: Int(error), wasGaplessStart: isNewTrack,
+                                                                         lostStreamToSupersededOpen: lostStream)
                 }
             }
             return
@@ -1590,6 +1607,33 @@ class AudioStreamDecoder {
     /// error is checked again with this on main, where a stop or a new start
     /// queued ahead of the delivery has already run: reporting then would
     /// send the old track's STMd or STMn for the new one (bd 92bz.6).
+    /// When the last network open that was superseded while in flight came
+    /// back (system uptime), until an open that is still current comes back.
+    /// LMS serves a player's stream to whichever /stream connection asks, in
+    /// the order the requests reach it (Slim/Web/HTTP.pm addStreamingResponse:
+    /// the request names the player, not the song), and BASS_StreamCreateURL
+    /// cannot be cancelled: a superseded request that reaches LMS after the
+    /// next strm takes the start of the new song, and the open for that strm
+    /// gets what is left. Guarded by stateLock. bd 92bz.30
+    private var supersededOpenEndedAt: TimeInterval?
+
+    /// An open for the current strm starting this long after a superseded one
+    /// came back may have lost the song's start to it.
+    static let supersededOpenWindow: TimeInterval = 5
+
+    /// Whether a failed open of the current strm is the mark of a superseded
+    /// request having taken the stream (bd 92bz.30), and not the song's fault:
+    /// the answer had no decodable start (BASS_ERROR_FILEFORM: an empty body,
+    /// or the song from somewhere in the middle), the open was not a gapless
+    /// next song (a skip or seek flushes; LMS streams the next song only
+    /// after our STMd), and it began right after a superseded open came back.
+    static func openLostStreamToSupersededOpen(error: Int32, wasGaplessStart: Bool,
+                                               openBegan: TimeInterval, supersededOpenEnded: TimeInterval?) -> Bool {
+        guard error == BASS_ERROR_FILEFORM, !wasGaplessStart, let ended = supersededOpenEnded else { return false }
+        let gap = openBegan - ended
+        return gap >= 0 && gap <= supersededOpenWindow
+    }
+
     private func isCurrentGeneration(_ generation: Int) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -2726,7 +2770,10 @@ protocol AudioStreamDecoderDelegate: AnyObject {
     /// Called when BASS_StreamCreateURL fails, before any of the track reached
     /// the push stream. wasGaplessStart: the previous track's tail is still in
     /// the buffer and must keep playing (GH #102, bd LMS_StreamTest-eiwd).
-    func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool)
+    /// lostStreamToSupersededOpen: the song is not at fault, a superseded
+    /// request took its stream (openLostStreamToSupersededOpen, bd 92bz.30).
+    func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool,
+                                               lostStreamToSupersededOpen: Bool)
 
     /// Called when a deferred track (from format mismatch) starts playing
     /// This allows coordinator to send STMs notification to server
