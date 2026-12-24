@@ -24,6 +24,26 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private var cachedRandomReleases: [Album] = []
     private var cachedPlaylists: [Playlist] = []
 
+    // One Home load at a time, for one server, may change what Home shows
+    // (bd 92bz.9). The caches above are what Home shows now; the loader holds
+    // the working copy of the load in progress.
+    private lazy var homeLoader = makeHomeLoader()
+    private var homeRefreshStartTime: CFAbsoluteTime = 0
+    /// Reloads Home when the app reconnects to a different server.
+    private var homeServerObserver: NSObjectProtocol?
+    /// Bumped when the CarPlay scene connects or disconnects: timers and
+    /// completions from an earlier scene do nothing.
+    private var sceneSession = 0
+    /// Which Retry is pending and what a new connection should do about Home.
+    private var homeConnection = CarPlayHomeConnection()
+    /// Server the rows on Home were fetched from. A row whose server is no
+    /// longer the active one does nothing when tapped.
+    private var cachedHomeServer: String?
+    private weak var homeRefreshItem: CPListItem?
+    /// The image rows on Home now; thumbnails are set on these in place.
+    private weak var homeNewMusicRow: CPListImageRowItem?
+    private weak var homeRandomReleasesRow: CPListImageRowItem?
+
     // Connection observer for event-driven data loading
     private var connectionObserver: NSObjectProtocol?
     private var hasLoadedData = false
@@ -96,6 +116,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         os_log(.info, log: logger, "🚗 CARPLAY WILL CONNECT")
 
         self.interfaceController = interfaceController
+        sceneSession += 1
+        homeConnection.sceneChanged()
+        let session = sceneSession
 
         let configuration = CPSessionConfiguration(delegate: self)
         sessionConfiguration = configuration
@@ -149,6 +172,31 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         // EVENT-DRIVEN DATA LOADING: Load data as soon as coordinator is connected.
         // No hardcoded delays. If already connected, load immediately.
         hasLoadedData = false
+        // A reconnect to another server (failover, server switch): the rows on
+        // Home belong to the old one, and playing one would send its ids to the new.
+        if let observer = homeServerObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        homeServerObserver = NotificationCenter.default.addObserver(
+            forName: .slimProtoDidConnect,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            switch self.homeConnection.connected(hasLoadedHome: self.hasLoadedData,
+                                                 homeIsForAnotherServer: self.homeLoader.isForAnotherServer) {
+            case .none:
+                break
+            case .startLoad:
+                // The first-connect observer is gone once Home has loaded, so
+                // this is what brings Home back after a Retry.
+                os_log(.info, log: self.logger, "✅ Connected after Retry - loading CarPlay home")
+                self.showHomeAndRefreshData()
+            case .reloadForNewServer:
+                os_log(.info, log: self.logger, "🔄 Connected to a different server - reloading CarPlay home")
+                self.showHomeLoadingRows()
+                self.refreshHomeTemplateData()
+            }
+        }
         if let coordinator = AudioManager.shared.slimClient, coordinator.isConnected {
             os_log(.info, log: logger, "✅ Coordinator already connected - loading data immediately")
             loadCarPlayData()
@@ -167,7 +215,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
             // Timeout fallback: show error but keep observer alive for late recovery
             DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
-                guard let self = self, !self.hasLoadedData else { return }
+                guard let self = self, self.sceneSession == session, !self.hasLoadedData else { return }
                 // One more check in case connection happened without notification
                 if let coordinator = AudioManager.shared.slimClient, coordinator.isConnected {
                     os_log(.info, log: self.logger, "✅ Coordinator connected (timeout check) - loading data")
@@ -191,6 +239,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         os_log(.info, log: logger, "  Interface Controller: %{public}s", String(describing: interfaceController))
 
         self.interfaceController = nil
+        sceneSession += 1
+        homeConnection.sceneChanged()
         pushesInFlight = 0  // a push cut off by the disconnect never completes
         // Clean up connection observer
         if let observer = connectionObserver {
@@ -202,6 +252,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         sessionConfiguration = nil
         refreshableLists = []
         hasLoadedData = false
+        if let observer = homeServerObserver {
+            NotificationCenter.default.removeObserver(observer)
+            homeServerObserver = nil
+        }
+        // Replies still on their way belong to this session, and so does the data.
+        homeLoader.invalidate()
+        cachedNewMusic = []
+        cachedRandomReleases = []
+        cachedPlaylists = []
+        cachedHomeServer = nil
         os_log(.info, log: logger, "  ✅ Interface controller cleared")
         os_log(.info, log: logger, "🚗 CARPLAY DISCONNECTED")
     }
@@ -211,6 +271,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func loadCarPlayData() {
         guard !hasLoadedData else { return }
         hasLoadedData = true
+        homeConnection.loadStarted()  // a Retry still waiting is done
         // Clean up observer since we no longer need it
         if let observer = connectionObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -880,9 +941,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     // MARK: - LMS Data Fetching Helpers
 
     private func fetchPlaylists(completion: @escaping ([Playlist]) -> Void) {
+        fetchPlaylistsResult { completion($0 ?? []) }
+    }
+
+    /// nil: the request failed (an empty array is a real, empty answer).
+    private func fetchPlaylistsResult(completion: @escaping ([Playlist]?) -> Void) {
         guard let coordinator = AudioManager.shared.slimClient else {
             os_log(.error, log: logger, "❌ No coordinator available for playlists")
-            completion([])
+            completion(nil)
             return
         }
 
@@ -894,15 +960,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
             guard let self = self else {
-                completion([])
+                completion(nil)
                 return
             }
 
             DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let playlistsLoop = result["playlists_loop"] as? [[String: Any]] else {
+                guard let playlistsLoop = CarPlaySceneDelegate.loop("playlists_loop", in: response) else {
                     os_log(.error, log: self.logger, "❌ Invalid playlists response format")
-                    completion([])
+                    completion(nil)
                     return
                 }
 
@@ -1394,6 +1459,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             return
         }
 
+        // The previous load is over: a reply still on its way must not replace
+        // the Connecting screen, and only this Retry's timer may act on it.
+        // If the timer gives up, the Retry stays pending and the connection
+        // observer loads Home whenever the connection does come.
+        homeLoader.invalidate()
+        let attempt = homeConnection.retryBegan()
+
         // Show loading state while reconnecting
         let loadingItem = CPListItem(
             text: "Connecting...",
@@ -1418,7 +1490,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Socket connect timeout is 15s — give it 5s before giving up
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-            guard let self = self else { return }
+            // Superseded by a newer Retry, a load the connection already
+            // started, or a CarPlay disconnect.
+            guard let self = self, self.homeConnection.timerMayAct(attempt) else { return }
 
             if let coordinator = AudioManager.shared.slimClient, coordinator.isConnected {
                 os_log(.info, log: self.logger, "✅ Retry successful - connection established")
@@ -1558,85 +1632,94 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         return CPListTemplate(title: "LyrPlay", sections: [section])
     }
 
-    /// Two-phase home data loading:
-    /// Fetch metadata + artwork together, then show template once (fully loaded).
-    /// With 200x200 thumbnails this completes in ~1s on LAN — no placeholder flash.
+    /// Home data loading (bd 92bz.9): rows are shown as soon as the three
+    /// metadata replies are in, thumbnails are set on the rows as they arrive.
+    /// Main thread only. `CarPlayHomeLoader` decides what each reply may do;
+    /// a reply for an older load or another server changes nothing.
     private func refreshHomeTemplateData() {
-        let fetchStartTime = CFAbsoluteTimeGetCurrent()
-        os_log(.info, log: logger, "🔄 Fetching metadata + artwork for CarPlay home")
+        homeRefreshStartTime = CFAbsoluteTimeGetCurrent()
+        let refreshID = homeLoader.start()
+        os_log(.info, log: logger, "🔄 Fetching metadata for CarPlay home (load %d)", refreshID)
+    }
 
-        let metadataGroup = DispatchGroup()
-
-        // Fetch metadata (fast JSON-RPC)
-        metadataGroup.enter()
-        fetchAlbumMetadata(sort: "new") { [weak self] albums in
-            self?.cachedNewMusic = albums
-            metadataGroup.leave()
-        }
-
-        metadataGroup.enter()
-        fetchAlbumMetadata(sort: "random") { [weak self] albums in
-            self?.cachedRandomReleases = albums
-            metadataGroup.leave()
-        }
-
-        metadataGroup.enter()
-        fetchPlaylists { [weak self] playlists in
-            self?.cachedPlaylists = playlists
-            metadataGroup.leave()
-        }
-
-        DispatchQueue.global().async { [weak self] in
-            let metaResult = metadataGroup.wait(timeout: .now() + 5.0)
-
+    private func makeHomeLoader() -> CarPlayHomeLoader {
+        let loader = CarPlayHomeLoader(environment: .init(
+            // Completions of all three fetches arrive on main.
+            fetchAlbums: { [weak self] sort, completion in
+                guard let self = self else { return }
+                self.fetchAlbumMetadata(sort: sort, completion: completion)
+            },
+            fetchPlaylists: { [weak self] completion in
+                guard let self = self else { return }
+                self.fetchPlaylistsResult(completion: completion)
+            },
+            fetchArtwork: { [weak self] album, completion in
+                guard let self = self else { return }
+                self.loadSingleArtwork(album: album, settings: SettingsManager.shared, completion: completion)
+            },
+            currentServer: { SettingsManager.shared.serverToken },
+            after: { delay, block in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: block)
+            },
+            maxImagesPerRow: Int(CPMaximumNumberOfGridImages)
+        ))
+        loader.onShowRows = { [weak self] content in
             guard let self = self else { return }
-
-            if metaResult == .timedOut {
-                DispatchQueue.main.async {
-                    if self.cachedNewMusic.isEmpty && self.cachedRandomReleases.isEmpty && self.cachedPlaylists.isEmpty {
-                        os_log(.error, log: self.logger, "⚠️ Metadata fetch timed out - showing error")
-                        self.showConnectionError()
-                        return
-                    }
-                }
-            }
-
-            // Now load all artwork (200x200 thumbnails, ~1s on LAN)
-            let artworkGroup = DispatchGroup()
-            let settings = SettingsManager.shared
-
-            for (index, album) in self.cachedNewMusic.enumerated() {
-                artworkGroup.enter()
-                self.loadSingleArtwork(album: album, settings: settings) { [weak self] image in
-                    if let self = self, let image = image, index < self.cachedNewMusic.count {
-                        self.cachedNewMusic[index] = Album(id: album.id, name: album.name, artist: album.artist, artworkTrackId: album.artworkTrackId, artwork: image)
-                    }
-                    artworkGroup.leave()
-                }
-            }
-
-            for (index, album) in self.cachedRandomReleases.enumerated() {
-                artworkGroup.enter()
-                self.loadSingleArtwork(album: album, settings: settings) { [weak self] image in
-                    if let self = self, let image = image, index < self.cachedRandomReleases.count {
-                        self.cachedRandomReleases[index] = Album(id: album.id, name: album.name, artist: album.artist, artworkTrackId: album.artworkTrackId, artwork: image)
-                    }
-                    artworkGroup.leave()
-                }
-            }
-
-            let artResult = artworkGroup.wait(timeout: .now() + 6.0)
-
-            DispatchQueue.main.async {
-                let elapsed = CFAbsoluteTimeGetCurrent() - fetchStartTime
-                if artResult == .timedOut {
-                    os_log(.info, log: self.logger, "🎨 Artwork timed out after %.3fs - showing what we have", elapsed)
-                } else {
-                    os_log(.info, log: self.logger, "✅ Metadata + artwork loaded in %.3fs", elapsed)
-                }
-                self.updateHomeTemplateWithData()
-            }
+            os_log(.info, log: self.logger, "✅ Home rows shown %.3fs after the load started",
+                   CFAbsoluteTimeGetCurrent() - self.homeRefreshStartTime)
+            self.showHomeContent(content)
+            self.updateHomeTemplateWithData()
         }
+        loader.onShowError = { [weak self] in
+            guard let self = self else { return }
+            os_log(.error, log: self.logger, "⚠️ Metadata fetch timed out - showing error")
+            self.showConnectionError()
+        }
+        loader.onThumbnails = { [weak self] parts, content in
+            guard let self = self else { return }
+            self.showHomeContent(content)
+            if parts.contains(.newMusic), let row = self.homeNewMusicRow {
+                self.setAlbumRowImages(row, albums: content.newMusic)
+            }
+            if parts.contains(.randomReleases), let row = self.homeRandomReleasesRow {
+                self.setAlbumRowImages(row, albums: content.randomReleases)
+            }
+            os_log(.info, log: self.logger, "🎨 Home thumbnails updated %.3fs after the load started",
+                   CFAbsoluteTimeGetCurrent() - self.homeRefreshStartTime)
+        }
+        loader.onRefreshFailed = { [weak self] in
+            guard let self = self else { return }
+            // Home keeps its rows (same server) and the stack is left alone.
+            os_log(.error, log: self.logger, "⚠️ Home refresh got no data - keeping the current rows")
+            self.homeRefreshItem?.setDetailText("Couldn't refresh. Tap to try again")
+        }
+        loader.onServerChanged = { [weak self] in
+            guard let self = self, self.interfaceController != nil else { return }
+            os_log(.info, log: self.logger, "🔄 Server changed during the CarPlay home load - loading again")
+            self.showHomeLoadingRows()
+            self.refreshHomeTemplateData()
+        }
+        return loader
+    }
+
+    private func showHomeContent(_ content: CarPlayHomeLoader.Content) {
+        cachedNewMusic = content.newMusic
+        cachedRandomReleases = content.randomReleases
+        cachedPlaylists = content.playlists
+        cachedHomeServer = homeLoader.shownServer
+    }
+
+    /// Takes the old server's rows off Home at once (in place, the stack is
+    /// untouched) while the load for the new server runs.
+    private func showHomeLoadingRows() {
+        cachedNewMusic = []
+        cachedRandomReleases = []
+        cachedPlaylists = []
+        cachedHomeServer = nil
+        homeNewMusicRow = nil
+        homeRandomReleasesRow = nil
+        homeLoader.rowsRemoved()
+        browseTemplate?.updateSections(buildImmediateHomeTemplate().sections)
     }
 
     /// Build the home screen sections from cached data.
@@ -1660,12 +1743,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         items.append(resumeItem)
 
         // Add New Music row if we have albums
-        if let newMusicRow = buildAlbumImageRow(cachedNewMusic, title: "New Music") {
+        let newMusicRow = buildAlbumImageRow(cachedNewMusic, title: "New Music", server: cachedHomeServer)
+        homeNewMusicRow = newMusicRow
+        if let newMusicRow = newMusicRow {
             items.append(newMusicRow)
         }
 
         // Add Random Releases row if we have albums
-        if let randomRow = buildAlbumImageRow(cachedRandomReleases, title: "Random Releases") {
+        let randomRow = buildAlbumImageRow(cachedRandomReleases, title: "Random Releases", server: cachedHomeServer)
+        homeRandomReleasesRow = randomRow
+        if let randomRow = randomRow {
             items.append(randomRow)
         }
 
@@ -1740,6 +1827,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             self?.showHomeAndRefreshData()
             completion()
         }
+        homeRefreshItem = refreshItem
         items.append(refreshItem)
 
         return [CPListSection(items: items)]
@@ -1770,8 +1858,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             // there, rebuild the stack as Home > Now Playing so they stay put.
             if interfaceController.rootTemplate !== browseTemplate {
                 let wasPastErrorScreen = interfaceController.templates.count > 1
+                let session = sceneSession
                 interfaceController.setRootTemplate(browseTemplate, animated: !wasPastErrorScreen) { [weak self] _, error in
-                    guard let self = self else { return }
+                    // Not for a CarPlay session that has ended since.
+                    guard let self = self, self.sceneSession == session else { return }
                     if let error = error {
                         os_log(.error, log: self.logger, "❌ Failed to restore home template: %{public}s", error.localizedDescription)
                         return
@@ -1822,14 +1912,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             guard let self = self else { return }
 
             // Add New Music row
-            if let newMusicRow = self.buildAlbumImageRow(newMusicAlbums, title: "New Music") {
+            if let newMusicRow = self.buildAlbumImageRow(newMusicAlbums, title: "New Music", server: SettingsManager.shared.serverToken) {
                 items.append(newMusicRow)
             }
 
             // Then fetch Random Releases
             self.fetchRandomReleasesWithArtwork { randomAlbums in
                 // Add Random Releases row
-                if let randomRow = self.buildAlbumImageRow(randomAlbums, title: "Random Releases") {
+                if let randomRow = self.buildAlbumImageRow(randomAlbums, title: "Random Releases", server: SettingsManager.shared.serverToken) {
                     items.append(randomRow)
                 }
 
@@ -1870,33 +1960,30 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    private func buildAlbumImageRow(_ albums: [Album], title: String) -> CPListImageRowItem? {
+    /// `server`: the server the albums were fetched from (`serverToken`).
+    private func buildAlbumImageRow(_ albums: [Album], title: String, server: String?) -> CPListImageRowItem? {
         guard !albums.isEmpty else { return nil }
 
-        // Create grid images (up to 6 items for CPListImageRowItem)
-        // Render each image into a new bitmap context to ensure unique UIImage instances
-        let gridImages = albums.prefix(6).map { album -> UIImage in
-            if let artwork = album.artwork {
-                // Render into a new graphics context to create a fresh UIImage
-                let renderer = UIGraphicsImageRenderer(size: artwork.size)
-                return renderer.image { context in
-                    artwork.draw(at: .zero)
-                }
-            }
-            return createPlaceholderImage()
+        // iOS 26 deprecates the image-array initializer and marks updateImages
+        // "No longer supported"; rows there are built from elements. Row
+        // elements without titles are what the old initializer makes on iOS 26.
+        let images = albumGridImages(albums)
+        let imageRowItem: CPListImageRowItem
+        if #available(iOS 26.0, *) {
+            imageRowItem = CPListImageRowItem(text: title,
+                                              elements: albumRowElements(images),
+                                              allowsMultipleLines: false)
+        } else {
+            imageRowItem = CPListImageRowItem(text: title, images: images)
         }
-
-        let imageRowItem = CPListImageRowItem(text: title, images: gridImages)
 
         // Set up tap handler for each image
-        imageRowItem.listImageRowHandler = { [weak self] (item: CPListImageRowItem, index: Int, completion: @escaping () -> Void) in
-            guard index < albums.count else {
-                completion()
-                return
-            }
-            self?.playAlbum(albums[index])
-            completion()
-        }
+        imageRowItem.listImageRowHandler = CarPlaySceneDelegate.albumRowHandler(
+            albums: albums,
+            rowServer: server,
+            activeServer: { SettingsManager.shared.serverToken },
+            play: { [weak self] album in self?.playAlbum(album) }
+        )
 
         // Handler for tapping the title text - show full list
         imageRowItem.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
@@ -1909,6 +1996,53 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         return imageRowItem
+    }
+
+    /// The tap handler of a Home album row. The albums' ids belong to the
+    /// server they were fetched from: once another server is active a tap
+    /// does nothing (it would play whatever has that id there). `completion`
+    /// is called exactly once either way.
+    static func albumRowHandler(albums: [Album], rowServer: String?,
+                                activeServer: @escaping () -> String,
+                                play: @escaping (Album) -> Void)
+        -> (CPListImageRowItem, Int, @escaping () -> Void) -> Void {
+        return { _, index, completion in
+            defer { completion() }
+            guard albums.indices.contains(index), rowServer == activeServer() else { return }
+            play(albums[index])
+        }
+    }
+
+    /// Replaces the images of an album row already in a template (the row
+    /// reloads itself; sections are not rebuilt).
+    private func setAlbumRowImages(_ row: CPListImageRowItem, albums: [Album]) {
+        let images = albumGridImages(albums)
+        if #available(iOS 26.0, *) {
+            row.elements = albumRowElements(images)
+        } else {
+            row.update(images)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func albumRowElements(_ images: [UIImage]) -> [CPListImageRowItemRowElement] {
+        images.map { CPListImageRowItemRowElement(image: $0, title: nil, subtitle: nil) }
+    }
+
+    /// The images of an album row: artwork where loaded, a placeholder otherwise.
+    private func albumGridImages(_ albums: [Album]) -> [UIImage] {
+        // Create grid images (as many as a CPListImageRowItem shows)
+        // Render each image into a new bitmap context to ensure unique UIImage instances
+        return albums.prefix(Int(CPMaximumNumberOfGridImages)).map { album -> UIImage in
+            if let artwork = album.artwork {
+                // Render into a new graphics context to create a fresh UIImage
+                let renderer = UIGraphicsImageRenderer(size: artwork.size)
+                return renderer.image { context in
+                    artwork.draw(at: .zero)
+                }
+            }
+            return createPlaceholderImage()
+        }
     }
 
     private func buildPlaylistImageRow(_ playlists: [Playlist]) -> CPListImageRowItem? {
@@ -2959,10 +3093,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     // MARK: - Fast Metadata Fetch (No Artwork)
 
     /// Fetch album metadata without downloading artwork images.
-    /// Returns Album objects with nil artwork for immediate template display.
-    private func fetchAlbumMetadata(sort: String, completion: @escaping ([Album]) -> Void) {
+    /// Returns Album objects with nil artwork for immediate template display,
+    /// or nil when the request failed (an empty array is a real, empty answer).
+    private func fetchAlbumMetadata(sort: String, completion: @escaping ([Album]?) -> Void) {
         guard let coordinator = AudioManager.shared.slimClient else {
-            completion([])
+            completion(nil)
             return
         }
 
@@ -2974,23 +3109,31 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { response in
             DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let albumsLoop = result["albums_loop"] as? [[String: Any]] else {
-                    completion([])
-                    return
-                }
-
-                let albums = albumsLoop.compactMap { albumData -> Album? in
-                    guard let id = albumData["id"] as? String ?? (albumData["id"] as? Int).map(String.init),
-                          let name = albumData["album"] as? String else {
-                        return nil
-                    }
-                    let artist = albumData["artist"] as? String ?? "Unknown Artist"
-                    let artworkTrackId = albumData["artwork_track_id"] as? String
-                    return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
-                }
-                completion(albums)
+                completion(CarPlaySceneDelegate.homeAlbums(fromResponse: response))
             }
+        }
+    }
+
+    /// The rows of a JSON-RPC list reply. nil only when the request failed
+    /// (no `result`: `sendJSONRPCCommandDirect` hands back an empty dictionary
+    /// for a network, HTTP or JSON error). LMS leaves the loop key out of an
+    /// empty answer (`{"result":{"count":0}}`, `{"result":{}}`): that is `[]`.
+    static func loop(_ key: String, in response: [String: Any]) -> [[String: Any]]? {
+        guard let result = response["result"] as? [String: Any] else { return nil }
+        return result[key] as? [[String: Any]] ?? []
+    }
+
+    /// The Home albums of an `albums` reply, without artwork. nil: the request failed.
+    static func homeAlbums(fromResponse response: [String: Any]) -> [Album]? {
+        guard let albumsLoop = loop("albums_loop", in: response) else { return nil }
+        return albumsLoop.compactMap { albumData -> Album? in
+            guard let id = albumData["id"] as? String ?? (albumData["id"] as? Int).map(String.init),
+                  let name = albumData["album"] as? String else {
+                return nil
+            }
+            let artist = albumData["artist"] as? String ?? "Unknown Artist"
+            let artworkTrackId = albumData["artwork_track_id"] as? String
+            return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
         }
     }
 
@@ -3199,8 +3342,15 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Fetch album tracks and show track list (similar to playlist behavior)
         let openedFrom = interfaceController?.topTemplate
+        let server = SettingsManager.shared.serverToken
         fetchAlbumTracks(album: album) { [weak self] tracks in
             guard let self = self else { return }
+            // The album id belongs to the server it was asked on: after a
+            // switch, neither show these tracks nor load the id on the new one.
+            guard server == SettingsManager.shared.serverToken else {
+                os_log(.error, log: self.logger, "↩️ Server changed while opening %{public}s; dropped", album.name)
+                return
+            }
 
             if tracks.isEmpty {
                 // Fallback: just load the album directly if no tracks found
