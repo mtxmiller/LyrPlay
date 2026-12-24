@@ -27,7 +27,15 @@ class SlimProtoConnectionManager {
     var connectionState: ConnectionState = .disconnected
     var isInBackground: Bool = false
     var networkStatus: NetworkStatus = .unknown
-    var backgroundTimeRemaining: TimeInterval = 0
+    /// Read on demand; only the debug summary below uses it (bd 92bz.10).
+    var backgroundTimeRemaining: TimeInterval {
+        #if os(iOS)
+        guard isInBackground && backgroundTaskID != .invalid else { return 0 }
+        return UIApplication.shared.backgroundTimeRemaining
+        #else
+        return 0
+        #endif
+    }
     
     // MARK: - Delegation
     weak var delegate: SlimProtoConnectionManagerDelegate?
@@ -44,7 +52,6 @@ class SlimProtoConnectionManager {
     #if os(iOS)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     #endif
-    private var backgroundTimer: Timer?
     private var backgroundStartTime: Date?
     
     // MARK: - Reconnection Logic
@@ -292,9 +299,6 @@ class SlimProtoConnectionManager {
         #if os(iOS)
         // Start enhanced background task
         startEnhancedBackgroundTask()
-
-        // Start background timer to track remaining time
-        startBackgroundTimer()
         #endif
         
         // Adjust health check frequency for background
@@ -313,9 +317,8 @@ class SlimProtoConnectionManager {
         isInBackground = false
         
         #if os(iOS)
-        // End background task and timer
+        // End background task
         stopEnhancedBackgroundTask()
-        stopBackgroundTimer()
         #endif
         
         // Resume normal health check frequency
@@ -370,7 +373,6 @@ class SlimProtoConnectionManager {
             let timeDescription = timeRemaining.isInfinite ? "unlimited (active audio)" : String(format: "%.0f sec", timeRemaining)
             os_log(.info, log: logger, "🎯 Enhanced background task started (ID: %{public}d, time: %{public}s)",
                    backgroundTaskID.rawValue, timeDescription)
-            backgroundTimeRemaining = timeRemaining
         } else {
             os_log(.error, log: logger, "❌ Failed to start background task")
         }
@@ -384,33 +386,6 @@ class SlimProtoConnectionManager {
         os_log(.info, log: logger, "🏁 Ending enhanced background task (ID: %{public}d)", backgroundTaskID.rawValue)
         UIApplication.shared.endBackgroundTask(backgroundTaskID)
         backgroundTaskID = .invalid
-        backgroundTimeRemaining = 0
-    }
-    
-    private func startBackgroundTimer() {
-        stopBackgroundTimer()
-        
-        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.updateBackgroundTimeRemaining()
-        }
-    }
-    
-    private func stopBackgroundTimer() {
-        backgroundTimer?.invalidate()
-        backgroundTimer = nil
-    }
-    
-    private func updateBackgroundTimeRemaining() {
-        if isInBackground && backgroundTaskID != .invalid {
-            backgroundTimeRemaining = UIApplication.shared.backgroundTimeRemaining
-            
-            // Log when we're getting close to suspension
-            if backgroundTimeRemaining < 30 && backgroundTimeRemaining > 25 {
-                // REMOVED: Noisy background time logs - os_log(.error, log: logger, "⏰ Background time running low: %.0f seconds remaining", backgroundTimeRemaining)
-            }
-        } else {
-            backgroundTimeRemaining = 0
-        }
     }
     
     private func prepareForBackgroundSuspension() {
@@ -729,7 +704,6 @@ class SlimProtoConnectionManager {
         stopHealthMonitoring()
         #if os(iOS)
         stopEnhancedBackgroundTask()
-        stopBackgroundTimer()
         #endif
         networkMonitor.cancel()
         os_log(.info, log: logger, "Enhanced SlimProtoConnectionManager deinitialized")
