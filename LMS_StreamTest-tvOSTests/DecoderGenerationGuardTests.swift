@@ -309,6 +309,42 @@ final class DecoderGenerationGuardTests {
         }
     }
 
+    /// A stop cancels the open in flight (BASS_StreamCancel): the start behind
+    /// it runs without the server ever answering, well inside the 15 s open
+    /// timeout, and the cancelled open reports nothing.
+    @Test func aStopCancelsTheOpenInFlight() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let silent = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            decoder.startDecodingFromURL("http://127.0.0.1:\(silent.port)/stream.wav", format: "wav")
+            #expect(await silent.waitForRequest())     // the open is waiting for an answer that never comes
+            let stopped = Date()
+            decoder.stopDecoding()                     // strm q
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+            await decodeWorkDelivered(decoder)
+            #expect(Date().timeIntervalSince(stopped) < 5)
+            #expect(recorder.completed == 1)
+            #expect(recorder.errors == 0)
+            #expect(recorder.lostStreams == 0)
+        }
+    }
+
+    /// So does a newer start with no stop before it.
+    @Test func aNewerStartCancelsTheOpenInFlight() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let silent = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            decoder.startDecodingFromURL("http://127.0.0.1:\(silent.port)/stream.wav", format: "wav")
+            #expect(await silent.waitForRequest())
+            let superseded = Date()
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+            await decodeWorkDelivered(decoder)
+            #expect(Date().timeIntervalSince(superseded) < 5)
+            #expect(recorder.completed == 1)
+            #expect(recorder.errors == 0)
+        }
+    }
+
     @Test func anOpenThatFailsOnItsOwnIsTheSongsFault() async throws {
         try await scenario {
             let (decoder, recorder) = makeDecoder()

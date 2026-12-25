@@ -133,6 +133,15 @@ class AudioStreamDecoder {
     /// state. Guarded by stateLock.
     private var decodeGeneration: Int = 0
 
+    /// The network open blocking decodeQueue right now: its generation and the
+    /// token BASS_StreamCancel knows it by (BASS_StreamCreateURL's `user`,
+    /// which names the request even with no download callback). Guarded by
+    /// stateLock. bd 92bz.30
+    private var openInFlight: (generation: Int, token: UnsafeMutableRawPointer)?
+    /// Source of open tokens: never null, never reused, never dereferenced.
+    /// Guarded by stateLock.
+    private var lastOpenToken: UInt = 0
+
     /// Track total bytes decoded and pushed (for debugging)
     private var totalBytesPushed: UInt64 = 0
 
@@ -1111,6 +1120,7 @@ class AudioStreamDecoder {
         decodeGeneration += 1
         let generation = decodeGeneration
         stateLock.unlock()
+        cancelSupersededOpen()
 
         // Store the track start time offset SYNCHRONOUSLY (pre-433.2.2 timing).
         // Position reporting (getCurrentPosition → STAT elapsed → server time →
@@ -1217,18 +1227,35 @@ class AudioStreamDecoder {
             decoderStream = BASS_StreamCreateFile(DWORD(BASS_FILE_NAME), localPath, 0, 0,
                                                   DWORD(BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT))
             createError = BASS_ErrorGetCode()
+            stateLock.lock()
+            supersededOpenEndedAt = nil  // only the network open right after it can have lost its stream
+            stateLock.unlock()
             if decoderStream != 0 && startTime > 0 {
                 BASS_ChannelSetPosition(decoderStream, BASS_ChannelSeconds2Bytes(decoderStream, startTime), DWORD(BASS_POS_BYTE))
             }
         } else {
             let openBegan = ProcessInfo.processInfo.systemUptime
+            // Name the request, so a stop or a newer start can cancel it while
+            // it blocks here. Superseded before it got this far: don't send it.
+            stateLock.lock()
+            lastOpenToken += 1
+            let openToken = UnsafeMutableRawPointer(bitPattern: lastOpenToken)
+            let supersededBeforeOpen = (generation != decodeGeneration) || openToken == nil
+            if let openToken = openToken, !supersededBeforeOpen {
+                openInFlight = (generation, openToken)
+            }
+            stateLock.unlock()
+            guard !supersededBeforeOpen else {
+                os_log(.info, log: logger, "⏭️ Superseded before the open - not requesting %{public}s", url.maskingURLCredentials)
+                return
+            }
             BASS_SetConfig(DWORD(BASS_CONFIG_NET_TIMEOUT) | DWORD(BASS_CONFIG_THREAD), 15000)
             decoderStream = BASS_StreamCreateURL(
                 urlCString,
                 0,
                 DWORD(BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT),
                 nil,
-                nil
+                openToken
             )
             createError = BASS_ErrorGetCode()  // read before the next BASS call overwrites it
             BASS_SetConfig(DWORD(BASS_CONFIG_NET_TIMEOUT) | DWORD(BASS_CONFIG_THREAD), 0)  // back to global
@@ -1236,6 +1263,7 @@ class AudioStreamDecoder {
             // open may get what this one left. Still current: it answers for
             // any superseded one before it, once (bd 92bz.30).
             stateLock.lock()
+            openInFlight = nil
             if generation == decodeGeneration {
                 lostStreamToSupersededOpen = decoderStream == 0 && Self.openLostStreamToSupersededOpen(
                     error: createError, wasGaplessStart: isNewTrack,
@@ -1470,7 +1498,9 @@ class AudioStreamDecoder {
         statStreamConnected = false
         lastDecodeEndSeconds = nil
         abandonNetworkRequested = false
+        supersededOpenEndedAt = nil  // a stop ends the skip a superseded open belonged to
         stateLock.unlock()
+        cancelSupersededOpen()
 
         // Clean up sync start monitoring
         if isWaitingForUnpause {
@@ -1611,11 +1641,36 @@ class AudioStreamDecoder {
     /// back (system uptime), until an open that is still current comes back.
     /// LMS serves a player's stream to whichever /stream connection asks, in
     /// the order the requests reach it (Slim/Web/HTTP.pm addStreamingResponse:
-    /// the request names the player, not the song), and BASS_StreamCreateURL
-    /// cannot be cancelled: a superseded request that reaches LMS after the
-    /// next strm takes the start of the new song, and the open for that strm
-    /// gets what is left. Guarded by stateLock. bd 92bz.30
+    /// the request names the player, not the song): a superseded request that
+    /// reaches LMS after the next strm takes the start of the new song, and
+    /// the open for that strm gets what is left. cancelSupersededOpen() closes
+    /// the superseded connection at once, but a request already on the wire
+    /// can still be answered first. Guarded by stateLock. bd 92bz.30
     private var supersededOpenEndedAt: TimeInterval?
+
+    /// Cancel the network open a generation bump just superseded, so its
+    /// socket closes now (squeezelite closes the stream socket on strm 'q',
+    /// slimproto.c:287-294 → stream.c stream_disconnect) and the start queued
+    /// behind it does not wait out the 15 s open timeout. Call right after
+    /// bumping decodeGeneration, outside stateLock. The cancelled open comes
+    /// back with BASS_ERROR_CANCEL and is dropped by its generation check
+    /// like any superseded open. BASS_StreamCancel only signals; it does not
+    /// wait. bd 92bz.30
+    private func cancelSupersededOpen() {
+        stateLock.lock()
+        var token: UnsafeMutableRawPointer?
+        if let open = openInFlight, open.generation != decodeGeneration { token = open.token }
+        stateLock.unlock()
+        guard let token = token else { return }
+        if BASS_StreamCancel(token) != 0 {
+            os_log(.default, log: logger, "✂️ Cancelled the superseded stream open")
+        } else {
+            // BASS_ERROR_HANDLE: no pending request has this token - the open
+            // came back in the meantime, or BASS had not registered it yet.
+            let error = BASS_ErrorGetCode()
+            os_log(.default, log: logger, "✂️ Superseded stream open was not pending (BASS error %d)", error)
+        }
+    }
 
     /// An open for the current strm starting this long after a superseded one
     /// came back may have lost the song's start to it.
@@ -2585,6 +2640,7 @@ class AudioStreamDecoder {
         skippedSecondsThisTrack = 0
         stmlBaselineBytes = 0  // totalBytesPushed was just reset above
         stateLock.unlock()
+        cancelSupersededOpen()
 
         // Use the EXISTING decoder (already connected, at position 0:00!)
         // This preserves the HTTP connection so we get the track from the
