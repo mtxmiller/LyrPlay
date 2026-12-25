@@ -787,6 +787,8 @@ class SettingsManager: ObservableObject {
             os_log(.default, log: logger, "🔓 Settings readable now - loading them again")
             loadAtLaunch()
             shouldReloadWebView = true
+            // A login may be there now: whoever waited for one asks the server again.
+            NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             return
         }
         if primaryCredentialsUnreadable && serverUsername.isEmpty {
@@ -797,6 +799,7 @@ class SettingsManager: ObservableObject {
                 primaryCredentialsUnreadable = false
                 os_log(.default, log: logger, "🔓 Primary server credentials read after unlock (username: %{public}s)", username)
                 shouldReloadWebView = true   // Material may have loaded without them
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             case .notFound:
                 primaryCredentialsUnreadable = false
             case .unavailable:
@@ -811,6 +814,7 @@ class SettingsManager: ObservableObject {
                 backupCredentialsUnreadable = false
                 os_log(.default, log: logger, "🔓 Backup server credentials read after unlock (username: %{public}s)", username)
                 shouldReloadWebView = true   // Material may have loaded without them
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             case .notFound:
                 backupCredentialsUnreadable = false
             case .unavailable:
