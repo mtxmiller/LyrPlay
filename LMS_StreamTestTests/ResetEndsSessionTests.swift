@@ -444,6 +444,110 @@ final class ResetEndsSessionTests: XCTestCase {
         XCTAssertEqual(String(decoding: helo.prefix(4), as: UTF8.self), "HELO")
         XCTAssertEqual(helo[32] & 0x40, 0, "the HELO after a reset has the reconnect bit (0x4000) set")
     }
+
+    // MARK: - Saved copies and the server they belong to (bd 92bz.3), through the coordinator
+
+    private static let serverA = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"   // made up
+    private static let serverB = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+
+    private func serverStatus(uuid: String, listsUs: Bool) -> String {
+        let players = listsUs ? #","players_loop":[{"playerid":"\#(settings.playerMACAddress)","connected":1}]"# : ""
+        return #"{"result":{"uuid":"\#(uuid)"\#(players)}}"#
+    }
+
+    /// The socket's server names the copies' session, not Settings as they
+    /// are when it connects; and an edit of the web port alone counts as
+    /// another address, so the connection is replaced.
+    func testASocketOpenedBeforeSettingsChangedDoesNotNameTheNewAddressForTheCopies() throws {
+        let coordinator = hostCoordinator()
+        coordinator.endSessionForReset()
+        let webPort = web.port
+        coordinator.connect()                     // the attempt is under way, to the server in Settings now
+        settings.serverWebPort = webPort + 1      // Settings move on before it connects
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.isConnected }, "precondition: the socket connected")
+        XCTAssertNil(coordinator.serverConnectionToken, "the server's identity must not be asked at the new address for the old socket")
+        XCTAssertNil(coordinator.lifeboatConnection.endpoint,
+                     "the copies recorded for the new address would be exposed for a socket opened to the old one")
+        XCTAssertTrue(coordinator.connectionIsToAnotherAddressThanSettings,
+                      "an edit of the web port alone must replace the connection: no identity is asked on this one")
+
+        // Settings name the socket's server again: it is the copies' server.
+        settings.serverWebPort = webPort
+        XCTAssertFalse(coordinator.connectionIsToAnotherAddressThanSettings)
+        XCTAssertEqual(coordinator.lifeboatConnection.endpoint, ServerEndpoint(host: "127.0.0.1", webPort: webPort))
+    }
+
+    /// An address recorded as server A answers as B without listing us, then
+    /// the probe gives up and the connection drops: A's copies are not
+    /// exposed for the address again (they were, from the old record).
+    func testAnAddressThatAnswersAsAnotherServerIsNotUsedForTheCopiesAfterTheConnectionDrops() throws {
+        let a = try XCTUnwrap(ServerIdentity(uuid: Self.serverA))
+        web.holdRequests(containing: "serverstatus")
+        let coordinator = try openSession()
+        coordinator.clearSavedMusic()
+        defer { coordinator.clearSavedMusic() }
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount >= 1 }, "the server's identity was not asked")
+        web.releaseHeld(with: serverStatus(uuid: Self.serverA, listsUs: true))
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.verifiedServerIdentity == a }, "precondition: A is verified")
+        XCTAssertEqual(coordinator.savedCopiesServer, a)
+
+        // The connection drops (an outage): A's copies are still this address's.
+        coordinator.disconnect()
+        XCTAssertTrue(runMain(upTo: 5) { !coordinator.isConnected })
+        drainMain()
+        XCTAssertEqual(coordinator.savedCopiesServer, a, "precondition: in an outage the session's server's copies stay exposed")
+
+        // Reconnected: the web port answers as B and does not list us.
+        web.holdRequests(containing: "serverstatus")
+        try connect(coordinator, expectedConnections: 2)
+        XCTAssertEqual(coordinator.savedCopiesServer, a, "precondition: while the probe is out, play only")
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount >= 1 }, "the server's identity was not asked on the new connection")
+        web.releaseHeld(with: serverStatus(uuid: Self.serverB, listsUs: false))
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.savedCopiesServer == nil },
+                      "A's copies stayed exposed at an address that answers as B")
+        XCTAssertNil(coordinator.verifiedServerIdentity)
+
+        // The probe's later attempts get nothing usable; the connection drops.
+        coordinator.disconnect()
+        XCTAssertTrue(runMain(upTo: 5) { !coordinator.isConnected })
+        drainMain()
+        XCTAssertNil(coordinator.savedCopiesServer, "the old record came back once the connection was gone")
+    }
+
+    /// A copy of a server that is not exposed any more: its push stream is
+    /// freed, not paused (a pause leaves buffered audio the next unpause
+    /// plays), and the stop put off to the next turn leaves alone what
+    /// started in between.
+    func testAStaleCopyIsFreedAndTheLateStopLeavesTheNextStreamAlone() throws {
+        let coordinator = try openSession()
+        let audio = AudioManager.shared
+        let url = "http://127.0.0.1:\(web.port)/stream.wav"
+        audio.startPushStreamPlayback(url: url, format: "wav")
+        XCTAssertTrue(runMain(upTo: 10) { audio.getPlayerState() == "Playing" },
+                      "precondition: the push stream plays (state \(audio.getPlayerState()))")
+
+        // What the cache's change of server does while a copy plays.
+        coordinator.copyOwnership.serverChanged(to: nil, copyInUse: true, offlineState: true)
+        XCTAssertNotNil(coordinator.copyOwnership.stale)
+        coordinator.stopStaleCopies()
+        XCTAssertFalse(audio.hasPushStream(), "the other server's audio was left paused: an unpause would play it")
+        audio.play()   // LMS's 'u', a lock-screen Play
+        drainMain()
+        XCTAssertFalse(audio.hasPushStream(), "an unpause resumed the other server's audio")
+        XCTAssertNotEqual(audio.getPlayerState(), "Playing")
+
+        // Marked again, stopped at once (as before any start), and then
+        // another stream starts before the deferred stop has run.
+        coordinator.copyOwnership.serverChanged(to: nil, copyInUse: true, offlineState: true)
+        coordinator.stopStaleCopies()
+        audio.startPushStreamPlayback(url: url, format: "wav")
+        XCTAssertTrue(runMain(upTo: 10) { audio.getPlayerState() == "Playing" }, "precondition: the next stream plays")
+        coordinator.stopStaleCopies()   // the deferred one
+        drainMain()
+        XCTAssertTrue(audio.hasPushStream(), "the late stop freed the stream that started after it")
+        XCTAssertEqual(audio.getPlayerState(), "Playing")
+        coordinator.endSessionForReset()
+    }
 }
 
 // MARK: - Local servers

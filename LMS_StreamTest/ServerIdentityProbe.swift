@@ -120,6 +120,10 @@ final class ServerIdentityProbe {
         var schedule: (TimeInterval, @escaping () -> Void) -> Void
         /// The result for the connection that is still the current one.
         var deliver: (Token, Outcome) -> Void
+        /// Every usable reply on the current connection, as it arrives:
+        /// the uuid the web port answers with, whether or not it lists our
+        /// player (a reply that is asked again is otherwise not reported).
+        var observe: (Token, ServerIdentity) -> Void = { _, _ in }
     }
 
     static let maxAttempts = 4
@@ -173,6 +177,10 @@ final class ServerIdentityProbe {
             self.task = nil
             let parsed = Self.parse(statusCode: transport.statusCode, json: transport.json,
                                     playerMAC: self.environment.playerMAC(), redirected: transport.redirected)
+            if case .reply(let reply) = parsed {
+                self.environment.observe(token, reply.identity)
+                guard self.isCurrent(token, run: run) else { return }
+            }
             switch parsed {
             case .reply(let reply) where reply.verified:
                 self.environment.deliver(token, .identified(reply))

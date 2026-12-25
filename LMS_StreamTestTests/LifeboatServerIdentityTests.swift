@@ -32,14 +32,12 @@ private final class Rig {
         let finish: (Data?, URLResponse?, Error?) -> Void
     }
 
-    // The two rig servers' real uuids.
-    static let a = ServerIdentity(uuid: "d71510ba-4436-4eaa-b612-c536c0fe77e9")!
-    static let b = ServerIdentity(uuid: "cbd154e6-251a-41fe-b584-e386ac870b80")!
+    // Made-up uuids: no installation's.
+    static let a = ServerIdentity(uuid: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa")!
+    static let b = ServerIdentity(uuid: "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb")!
     static let primary = ServerEndpoint(host: "192.0.2.10", webPort: 9000)      // documentation addresses
     static let backup = ServerEndpoint(host: "192.0.2.20", webPort: 9000)
     static let vpn = ServerEndpoint(host: "lms.example.net", webPort: 9443)
-    static let primaryLegacyName = "192.0.2.10:3483"
-    static let backupLegacyName = "192.0.2.20:3483"
 
     let base = FileManager.default.temporaryDirectory.appendingPathComponent("lifeboat-\(UUID().uuidString)")
     var root: URL { base.appendingPathComponent("Lifeboat", isDirectory: true) }
@@ -72,31 +70,27 @@ private final class Rig {
             url: { URL(string: "http://server.invalid\($0)") })
         let cache = LifeboatCache(root: root, defaults: defaults, maxBytes: maxBytes, transport: transport,
                                   connection: { [unowned self] in self.connection })
-        cache.onServerChange = { [weak self] in self?.serverChanges += 1 }
+        cache.onServerChange = { [weak self] _ in self?.serverChanges += 1 }
         return cache
     }
 
     /// Settings name `endpoint` (primary and backup as given) and nothing is verified.
-    func settings(_ endpoint: ServerEndpoint?, legacyName: String? = nil,
-                  configured: Set<ServerEndpoint>? = nil, configuredLegacyNames: Set<String> = []) {
+    func settings(_ endpoint: ServerEndpoint?, configured: Set<ServerEndpoint>? = nil) {
         connection = LifeboatCache.Connection(
-            endpoint: endpoint, legacyName: legacyName, verified: nil, unverified: nil,
-            configured: configured ?? Set([endpoint].compactMap { $0 }),
-            configuredLegacyNames: configuredLegacyNames)
+            endpoint: endpoint, verified: nil,
+            configured: configured ?? Set([endpoint].compactMap { $0 }))
     }
 
     /// A new connection to the server in Settings verified `identity`.
     func verify(_ identity: ServerIdentity) {
         epoch += 1
         connection.verified = LifeboatCache.Connection.Verified(identity: identity, connectionEpoch: epoch)
-        connection.unverified = nil
     }
 
     /// The connection is gone (an outage, or before the probe answers).
     func disconnect() {
         epoch += 1
         connection.verified = nil
-        connection.unverified = nil
     }
 
     static func track(_ index: Int, id: String, cover: String? = nil, duration: Double = 5,
@@ -120,17 +114,18 @@ private final class Rig {
     }
 
     /// Download number `n` comes back with `count` bytes of `byte`.
-    func finish(_ n: Int, byte: UInt8, count: Int = 20_000, status: Int = 200) async {
+    /// `answeredBy`: the URL the answer came from, when not the one asked (a redirect).
+    func finish(_ n: Int, byte: UInt8, count: Int = 20_000, status: Int = 200, answeredBy: URL? = nil) async {
         let incoming = base.appendingPathComponent("incoming-\(UUID().uuidString)")
         try? Data(repeating: byte, count: count).write(to: incoming)
-        let response = HTTPURLResponse(url: started[n].request.url!, statusCode: status, httpVersion: nil, headerFields: nil)
+        let response = HTTPURLResponse(url: answeredBy ?? started[n].request.url!, statusCode: status, httpVersion: nil, headerFields: nil)
         started[n].finish(incoming, response, nil)
         try? FileManager.default.removeItem(at: incoming)   // as URLSession does with its temporary file
         await settle()
     }
 
-    func finishCover(_ n: Int, bytes: Int = 64) async {
-        let response = HTTPURLResponse(url: covers[n].request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)
+    func finishCover(_ n: Int, bytes: Int = 64, answeredBy: URL? = nil) async {
+        let response = HTTPURLResponse(url: answeredBy ?? covers[n].request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)
         covers[n].finish(Data(repeating: 0xC0, count: bytes), response, nil)
         await settle()
     }
@@ -153,7 +148,8 @@ private final class Rig {
     /// The servers' folders, by name.
     var serverFolders: [String] { children(root).filter { $0 != "staging" && ServerIdentity(uuid: $0) != nil } }
     /// Files directly in the root (the layout before per-server folders).
-    var flatFiles: [String] { children(root).filter { $0 != "staging" && ServerIdentity(uuid: $0) == nil } }
+    var flatFiles: [String] { children(root).filter { $0 != "staging" && $0 != "addresses.json" && ServerIdentity(uuid: $0) == nil } }
+    var addressesFile: URL { root.appendingPathComponent("addresses.json") }
     var staged: [String] { children(root.appendingPathComponent("staging")) }
     func files(of identity: ServerIdentity) -> [String] { children(root.appendingPathComponent(identity.uuid)) }
 
@@ -210,7 +206,7 @@ struct LifeboatServerIdentityTests {
         #expect(rig.bytes(cache, index: 0) == Rig.audio(0xBB))
 
         // Both servers are in Settings: failing back finds the primary's copies.
-        #expect(rig.serverFolders == [Rig.b.uuid, Rig.a.uuid])
+        #expect(rig.serverFolders == [Rig.a.uuid, Rig.b.uuid])
         rig.settings(Rig.primary, configured: both)
         #expect(cache.server == Rig.a)             // recorded for this address: playable before it verifies
         #expect(rig.bytes(cache, index: 0) == Rig.audio(0xAA))
@@ -368,106 +364,169 @@ struct LifeboatServerIdentityTests {
         #expect(rig.cache().server == nil)
     }
 
-    @Test func anAddressThatAnswersAsAnotherLMSWithoutVerifyingPlaysNothingAndDeletesNothing() async {
+    @Test func anAddressThatAnswersAsAnotherLMSIsNotUsedAgainUntilAServerIsVerifiedThere() async {
         let rig = Rig()
         let cache = rig.cache()
         rig.settings(Rig.primary)
         rig.verify(Rig.a)
         rig.plan(cache, [Rig.track(0, id: "42")])
         await rig.finish(0, byte: 0xAA)
-
-        // The web port says B but does not list our player (SlimProto may lead elsewhere).
         rig.disconnect()
-        rig.connection.unverified = Rig.b
+        #expect(cache.verifiedEarlierThisLaunch)
+
+        // The same uuid in a reply that does not list us is no reason to stop.
+        cache.noteObserved(Rig.a, at: Rig.primary)
+        #expect(cache.server == Rig.a)
+        #expect(rig.bytes(cache, index: 0) == Rig.audio(0xAA))
+
+        // The web port says B, without listing our player (SlimProto may lead elsewhere).
+        let changes = rig.serverChanges
+        cache.noteObserved(Rig.b, at: Rig.primary)
+        #expect(rig.serverChanges == changes + 1)   // told inside the call
         #expect(cache.server == nil)
         #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(!cache.verifiedEarlierThisLaunch)   // no start of a copy on the next reconnect either
+        #expect(rig.serverFolders == [Rig.a.uuid])  // neither folder is deleted
+
+        // The probe then times out and the connection drops: the old record does not come back.
+        rig.disconnect()
+        #expect(cache.server == nil)
+        rig.disconnect()
+        #expect(cache.server == nil)
+        #expect(cache.fileURL(forIndex: 0) == nil)
+
+        // Nor at the next launch with no network.
+        let offline = rig.cache()
+        #expect(offline.server == nil)
+        #expect(!offline.hasSavedCopies)
         #expect(rig.serverFolders == [Rig.a.uuid])
 
-        // The same uuid unverified is no reason to stop playing its copies.
-        rig.connection.unverified = Rig.a
-        #expect(cache.server == Rig.a)
-        #expect(cache.token == nil)
-        #expect(rig.bytes(cache, index: 0) == Rig.audio(0xAA))
+        // A verified here again: usable again, also offline.
+        rig.verify(Rig.a)
+        #expect(offline.server == Rig.a)
+        #expect(rig.bytes(offline, index: 0) == Rig.audio(0xAA))
+        rig.disconnect()
+        #expect(rig.bytes(rig.cache(), index: 0) == Rig.audio(0xAA))
+    }
+
+    @Test func everyUsableReplyOfTheProbeIsReportedAlsoOnesItAsksAgain() async {
+        // B answers three times without listing us, then nothing: only the
+        // last attempt's result used to be reported, and that is "unknown".
+        let rig = Rig()
+        let cache = rig.cache()
+        rig.settings(Rig.primary)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(0, byte: 0xAA)
+        rig.disconnect()   // reconnected to the same address: the probe below is this connection's
+
+        let token = ServerIdentityProbe.Token(
+            connectionEpoch: 7,
+            target: ServerIdentityProbe.Target(host: Rig.primary.host, webPort: Rig.primary.webPort, slimProtoPort: 3483, webUseHTTPS: false))
+        var replies: [(ServerIdentityProbe.Transport) -> Void] = []
+        var retries: [() -> Void] = []
+        var observed: [ServerIdentity] = []
+        var outcomes: [ServerIdentityProbe.Outcome] = []
+        let probe = ServerIdentityProbe(environment: ServerIdentityProbe.Environment(
+            token: { token },
+            playerMAC: { "02:00:00:00:00:01" },
+            send: { _, _, completion in replies.append(completion); return nil },
+            schedule: { _, work in retries.append(work) },
+            deliver: { _, outcome in outcomes.append(outcome) },
+            observe: { token, identity in
+                observed.append(identity)
+                cache.noteObserved(identity, at: token.endpoint)
+            }))
+        probe.start()
+        let unlisted: [String: Any] = ["result": ["uuid": Rig.b.uuid]]
+        replies[0](ServerIdentityProbe.Transport(statusCode: 200, json: unlisted))
+        #expect(observed == [Rig.b])
+        #expect(outcomes.isEmpty)          // asked again, nothing delivered
+        #expect(cache.server == nil)       // and A's copies are already not this address's
+        retries[0]()
+        replies[1](ServerIdentityProbe.Transport(statusCode: 200, json: unlisted))
+        retries[1]()
+        replies[2](ServerIdentityProbe.Transport(statusCode: 200, json: unlisted))
+        retries[2]()
+        replies[3](ServerIdentityProbe.Transport(statusCode: nil, json: nil))   // a timeout
+        #expect(outcomes == [.unknown(.noUsableReply)])
+        #expect(observed == [Rig.b, Rig.b, Rig.b])
+
+        rig.disconnect()
+        #expect(cache.server == nil)
+        #expect(rig.cache().server == nil)
+        #expect(rig.serverFolders == [Rig.a.uuid])
+    }
+
+    @Test func aRecordThatCannotBeReadDeletesNothing() async {
+        let rig = Rig()
+        let both: Set = [Rig.primary, Rig.backup]
+        rig.settings(Rig.primary, configured: both)
+        let cache = rig.cache()
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(0, byte: 0xAA)
+        #expect(FileManager.default.fileExists(atPath: rig.addressesFile.path))
+
+        // addresses.json is damaged; the next launch fails over to the backup, another LMS.
+        try? Data("{ not json".utf8).write(to: rig.addressesFile)
+        rig.settings(Rig.backup, configured: both)
+        let relaunched = rig.cache()
+        #expect(relaunched.server == nil)          // nothing plays on a record that cannot be read
+        rig.verify(Rig.b)
+        #expect(relaunched.server == Rig.b)
+        #expect(rig.serverFolders == [Rig.a.uuid]) // A's folder may be the primary's: kept
+        #expect(relaunched.fileURL(forIndex: 0) == nil)
+
+        // The same with the file gone, and with the backup switched off:
+        // a folder no record names is never deleted for whose it might be.
+        try? FileManager.default.removeItem(at: rig.addressesFile)
+        rig.settings(Rig.backup)
+        let again = rig.cache()
+        rig.verify(Rig.b)
+        #expect(again.server == Rig.b)
+        #expect(rig.serverFolders == [Rig.a.uuid])
+
+        // Back on the primary, verified: its copies are its own again.
+        rig.settings(Rig.primary, configured: both)
+        rig.verify(Rig.a)
+        #expect(rig.bytes(again, index: 0) == Rig.audio(0xAA))
     }
 
     // MARK: - Copies saved before per-server folders
 
-    @Test func legacyCopiesAreAdoptedOnceByTheServerVerifiedAtTheirAddress() async {
+    @Test func copiesOfBuildsBeforePerServerFoldersAreDeletedNotAdopted() async {
         let rig = Rig()
-        rig.writeLegacy(server: Rig.primaryLegacyName, ids: ["42", "43"])
-        rig.defaults.set([Rig.primaryLegacyName: "opus"], forKey: "LifeboatFlacVariants")
-        rig.settings(Rig.primary, legacyName: Rig.primaryLegacyName)
+        rig.writeLegacy(server: "192.0.2.10:3483", ids: ["42", "43"])
+        try? FileManager.default.createDirectory(at: rig.root.appendingPathComponent("staging"), withIntermediateDirectories: true)
+        try? Data(count: 10).write(to: rig.root.appendingPathComponent("staging/left.part"))
+        #expect(rig.staged == ["left.part"])
+        rig.defaults.set(["192.0.2.10:3483": "opus", Rig.b.uuid: "mp3"], forKey: "LifeboatFlacVariants")
+        #expect(rig.flatFiles.count == 5)
+        rig.settings(Rig.primary)
         let cache = rig.cache()
 
-        // Not before the server is verified: they are nobody's yet.
+        // Gone at the first run, before any server is known...
+        #expect(rig.flatFiles.isEmpty)
+        #expect(rig.staged.isEmpty)
+        #expect(rig.serverFolders.isEmpty)
         #expect(cache.server == nil)
         #expect(cache.fileURL(forIndex: 0) == nil)
-        #expect(rig.flatFiles.count == 5)
+        #expect(!cache.hasSavedCopies)
+        // ...with what was learned under the old server name; a uuid's entry stays.
+        #expect(rig.defaults.dictionary(forKey: "LifeboatFlacVariants") as? [String: String] == [Rig.b.uuid: "mp3"])
 
+        // The server at their address verifies: nothing of them is its copy.
         rig.verify(Rig.a)
         #expect(cache.server == Rig.a)
-        #expect(rig.bytes(cache, index: 0) == Rig.audio(0x1E))
-        #expect(rig.bytes(cache, index: 1) == Rig.audio(0x1E))
-        #expect(cache.artworkURL(forIndex: 0) != nil)
-        #expect(rig.flatFiles.isEmpty)   // the flat layout is gone
-        #expect(rig.files(of: Rig.a) == ["42.audio", "43.audio", "c42.art", "c43.art", "plan.json"])
-        #expect(rig.defaults.dictionary(forKey: "LifeboatFlacVariants") as? [String: String] == [Rig.a.uuid: "opus"])
-        // Nothing is fetched again.
-        rig.plan(cache, [Rig.track(0, id: "42", cover: "c42"), Rig.track(1, id: "43", cover: "c43")])
-        #expect(rig.started.isEmpty)
-
-        // A relaunch offline plays them; another server never gets them.
-        rig.disconnect()
-        #expect(rig.bytes(rig.cache(), index: 0) == Rig.audio(0x1E))
-        rig.settings(Rig.backup, legacyName: Rig.backupLegacyName, configured: [Rig.primary, Rig.backup])
-        rig.verify(Rig.b)
+        #expect(cache.plan.isEmpty)
         #expect(cache.fileURL(forIndex: 0) == nil)
-        rig.plan(cache, [Rig.track(0, id: "42")])
-        #expect(cache.fileURL(forIndex: 0) == nil)
-        #expect(rig.started.count == 1)   // B's own download of its track 42
-    }
-
-    @Test func legacyCopiesFromAnAddressThatIsNotThisConnectionsAreNotAdopted() async {
-        // Saved at an address Settings do not name any more: deleted.
-        var rig = Rig()
-        rig.writeLegacy(server: "192.0.2.99:3483", ids: ["42"])
-        rig.settings(Rig.primary, legacyName: Rig.primaryLegacyName,
-                     configuredLegacyNames: [Rig.primaryLegacyName])
-        var cache = rig.cache()
-        rig.verify(Rig.a)
-        #expect(cache.fileURL(forIndex: 0) == nil)
-        #expect(rig.flatFiles.isEmpty)
         #expect(rig.serverFolders.isEmpty)
-
-        // A plan that names no server (older still): deleted.
-        rig = Rig()
-        rig.writeLegacy(server: nil, ids: ["42"])
-        rig.settings(Rig.primary, legacyName: Rig.primaryLegacyName, configuredLegacyNames: [Rig.primaryLegacyName])
-        cache = rig.cache()
-        rig.verify(Rig.a)
-        #expect(cache.fileURL(forIndex: 0) == nil)
-        #expect(rig.flatFiles.isEmpty)
-
-        // Saved at the primary, and the first connection after the update is
-        // a failover to a backup that is another LMS: they wait for the primary.
-        rig = Rig()
-        rig.writeLegacy(server: Rig.primaryLegacyName, ids: ["42"])
-        let names: Set = [Rig.primaryLegacyName, Rig.backupLegacyName]
-        rig.settings(Rig.backup, legacyName: Rig.backupLegacyName, configured: [Rig.primary, Rig.backup],
-                     configuredLegacyNames: names)
-        cache = rig.cache()
-        rig.verify(Rig.b)
-        #expect(cache.server == Rig.b)
-        #expect(cache.fileURL(forIndex: 0) == nil)
-        #expect(rig.flatFiles.count == 3)
-        rig.plan(cache, [Rig.track(0, id: "42")])
-        #expect(cache.fileURL(forIndex: 0) == nil)   // B plans its 42; the flat 42 is not it
-        rig.settings(Rig.primary, legacyName: Rig.primaryLegacyName, configured: [Rig.primary, Rig.backup],
-                     configuredLegacyNames: names)
-        #expect(cache.fileURL(forIndex: 0) == nil)   // nor before the primary verifies
-        rig.verify(Rig.a)
-        #expect(rig.bytes(cache, index: 0) == Rig.audio(0x1E))
-        #expect(rig.flatFiles.isEmpty)
+        // The queue is downloaded again, from the verified server.
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c42"), Rig.track(1, id: "43", cover: "c43")])
+        #expect(rig.started.count == 1)
+        await rig.finish(0, byte: 0xAA)
+        #expect(rig.bytes(cache, index: 0) == Rig.audio(0xAA))   // not the old file's 0x1E
     }
 
     // MARK: - Results that arrive late
@@ -568,6 +627,182 @@ struct LifeboatServerIdentityTests {
         #expect(cache.artworkURL(forIndex: 0) != nil)
     }
 
+    @Test func anAnswerFromAnotherServerThanTheOneAskedIsNotKept() async {
+        let rig = Rig()
+        let cache = rig.cache()
+        rig.settings(Rig.primary)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c1"), Rig.track(1, id: "43", cover: "c1")])
+        #expect(rig.started[0].request.cachePolicy == .reloadIgnoringLocalCacheData)
+
+        // The download was redirected to another host: its bytes are that host's.
+        await rig.finish(0, byte: 0xEE, answeredBy: URL(string: "http://elsewhere.invalid/music/42/download")!)
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(rig.staged.isEmpty)
+        // Another port of the same host is another origin too.
+        await rig.finish(1, byte: 0xEE, answeredBy: URL(string: "http://server.invalid:9001/music/43/download")!)
+        #expect(cache.fileURL(forIndex: 1) == nil)
+        // Not asked again this launch.
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c1"), Rig.track(1, id: "43", cover: "c1")])
+        #expect(rig.started.count == 2)
+
+        // A cover: the same.
+        rig.plan(cache, [Rig.track(0, id: "44", cover: "c1")])
+        await rig.finish(2, byte: 0xAA)
+        #expect(rig.covers.count == 1)
+        #expect(rig.covers[0].request.cachePolicy == .reloadIgnoringLocalCacheData)
+        await rig.finishCover(0, answeredBy: URL(string: "https://server.invalid/music/c1/cover_600x600.jpg")!)
+        #expect(cache.artworkURL(forIndex: 0) == nil)
+        rig.plan(cache, [Rig.track(0, id: "44", cover: "c1")])
+        await rig.finishCover(1)
+        #expect(cache.artworkURL(forIndex: 0) != nil)
+    }
+
+    @Test func anOldCoverRequestEndingLeavesANewerOneForTheSameCoverInFlight() async {
+        let rig = Rig()
+        let cache = rig.cache()
+        rig.settings(Rig.primary)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c1")])
+        await rig.finish(0, byte: 0xAA)
+        #expect(rig.covers.count == 1)      // request 0, on the first connection
+
+        rig.disconnect()
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c1")])
+        #expect(rig.covers.count == 2)      // request 1: the first one's connection is gone
+        await rig.finishCover(0)            // the old one ends: not kept...
+        #expect(cache.artworkURL(forIndex: 0) == nil)
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c1")])
+        #expect(rig.covers.count == 2)      // ...and request 1 still counts as in flight
+        await rig.finishCover(1)
+        #expect(cache.artworkURL(forIndex: 0) != nil)
+
+        // removeAll() forgets what was in flight: asked again afterwards, and the old answer is not kept.
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c2")])
+        #expect(rig.covers.count == 3)
+        cache.removeAll()
+        rig.plan(cache, [Rig.track(0, id: "42", cover: "c2")])
+        await rig.finish(1, byte: 0xAB)
+        #expect(rig.covers.count == 4)
+        await rig.finishCover(2)
+        #expect(cache.artworkURL(forIndex: 0) == nil)
+        await rig.finishCover(3)
+        #expect(cache.artworkURL(forIndex: 0) != nil)
+    }
+
+    @Test func aCopyThatCannotBePlayedIsRememberedForItsServerOnly() async {
+        let rig = Rig()
+        let both: Set = [Rig.primary, Rig.backup]
+        let cache = rig.cache()
+        rig.settings(Rig.primary, configured: both)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(0, byte: 0xAA)
+        cache.markCopyUnusable(forIndex: 0)
+        #expect(cache.copyIsUnusable(forIndex: 0))
+
+        // The other server's track 42 is another song, and its copy is not marked.
+        rig.settings(Rig.backup, configured: both)
+        rig.verify(Rig.b)
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(1, byte: 0xBB)
+        #expect(!cache.copyIsUnusable(forIndex: 0))
+        rig.settings(Rig.primary, configured: both)
+        rig.verify(Rig.a)
+        #expect(cache.copyIsUnusable(forIndex: 0))
+        // Removed with the copies.
+        cache.removeAll()
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(2, byte: 0xAA)
+        #expect(!cache.copyIsUnusable(forIndex: 0))
+    }
+
+    // MARK: - Which server the coordinator names
+
+    @Test func theServerNamedForTheCopiesFollowsTheSocketNotOnlySettings() {
+        typealias Target = ServerIdentityProbe.Target
+        let a = Target(host: "192.0.2.10", webPort: 9000, slimProtoPort: 3483, webUseHTTPS: false)
+        let b = Target(host: "192.0.2.20", webPort: 9000, slimProtoPort: 3483, webUseHTTPS: false)
+        let both: Set = [a.endpoint, b.endpoint]
+        func endpoint(settings: Target?, session: Target?, verified: ServerIdentity? = nil) -> ServerEndpoint? {
+            LifeboatCache.Connection.resolve(
+                settings: settings, session: session,
+                verified: verified.map { .init(identity: $0, connectionEpoch: 1) }, configured: both).endpoint
+        }
+        // A launch with no connection yet: the server in Settings.
+        #expect(endpoint(settings: a, session: nil) == a.endpoint)
+        // An outage, or a reconnect whose probe is out: the session's server, which Settings still name.
+        #expect(endpoint(settings: a, session: a) == a.endpoint)
+        // A socket opened to A connected after Settings moved to B: its session
+        // is A's, and B's copies are not exposed for it (nor A's for B).
+        #expect(endpoint(settings: b, session: a) == nil)
+        // A failover or an edit while the session was on A: the same.
+        #expect(endpoint(settings: b, session: a) == nil)
+        // Only the web port or the scheme edited: not the address the session is on.
+        #expect(endpoint(settings: Target(host: "192.0.2.10", webPort: 9002, slimProtoPort: 3483, webUseHTTPS: false), session: a) == nil)
+        #expect(endpoint(settings: Target(host: "192.0.2.10", webPort: 9000, slimProtoPort: 3483, webUseHTTPS: true), session: a) == nil)
+        // Verified on the current connection (which is to the server in Settings): that one.
+        #expect(endpoint(settings: b, session: b, verified: Rig.b) == b.endpoint)
+        // No server set.
+        #expect(endpoint(settings: nil, session: a) == nil)
+        #expect(LifeboatCache.Connection.resolve(settings: nil, session: a, verified: nil, configured: both).configured.isEmpty)
+    }
+
+    // MARK: - Whose copy is in use
+
+    @Test func aCopyOfAServerThatIsNotExposedAnyMoreIsStaleAtOnceAndStoppedOnce() {
+        var ownership = CopyOwnership()
+        let claimA = ownership.started(for: Rig.a)
+        #expect(ownership.holds(claimA))
+
+        // Still A (a disconnect in an outage): nothing to stop.
+        ownership.serverChanged(to: Rig.a, copyInUse: true, offlineState: true)
+        #expect(ownership.stale == nil)
+        #expect(ownership.holds(claimA))
+
+        // Another server, or none: the claim is void in the same call.
+        ownership.serverChanged(to: Rig.b, copyInUse: true, offlineState: false)
+        #expect(!ownership.holds(claimA))
+        #expect(ownership.stale == CopyOwnership.Stale(audio: true))
+
+        // The stop runs before B's copy starts (every start settles first)...
+        #expect(ownership.settle() == CopyOwnership.Stale(audio: true))
+        let claimB = ownership.started(for: Rig.b)
+        // ...so the stop that was put off to the next turn finds nothing, and B's copy plays on.
+        #expect(ownership.settle() == nil)
+        #expect(ownership.holds(claimB))
+        #expect(!ownership.holds(claimA))   // a late result for A's copy is still not acted on
+    }
+
+    @Test func aLateResultForAnEarlierCopyIsNotTheCurrentOnes() {
+        var ownership = CopyOwnership()
+        // A splice into a copy is under way; the server changes and changes back.
+        let first = ownership.started(for: Rig.a)
+        ownership.serverChanged(to: nil, copyInUse: true, offlineState: true)
+        ownership.serverChanged(to: Rig.a, copyInUse: true, offlineState: true)
+        #expect(!ownership.holds(first))
+        #expect(ownership.stale?.audio == true)   // it is stopped all the same
+        _ = ownership.settle()
+        // The same server's copy started again is another claim.
+        let second = ownership.started(for: Rig.a)
+        #expect(second != first)
+        #expect(!ownership.holds(first))
+        // The session ends (Reset All Settings): no claim is held, and none made before comes back.
+        ownership.ended()
+        #expect(!ownership.holds(second))
+        #expect(ownership.started(for: Rig.a) != second)
+
+        // Only the offline bookkeeping was in use (paused offline, no copy decoding): stopped without touching the audio.
+        var paused = CopyOwnership()
+        paused.serverChanged(to: nil, copyInUse: false, offlineState: true)
+        #expect(paused.settle() == CopyOwnership.Stale(audio: false))
+        // Nothing in use: nothing to stop.
+        var idle = CopyOwnership()
+        idle.serverChanged(to: Rig.b, copyInUse: false, offlineState: false)
+        #expect(idle.stale == nil)
+    }
+
     // MARK: - The three findings from the review of PR #186
 
     @Test func aFailedDownloadIsRememberedPerServerAndForgottenByRemoveAll() async {
@@ -654,7 +889,7 @@ struct LifeboatServerIdentityTests {
         rig.verify(Rig.b)
         rig.plan(cache, [Rig.track(0, id: "42"), Rig.track(1, id: "43")])
         await rig.finish(1, byte: 0xBB)
-        // A download that was staged, and files of the old layout nobody adopted.
+        // A download that was staged, and a stray file in the root.
         try? Data(count: 10).write(to: rig.root.appendingPathComponent("staging/left.part"))
         try? Rig.audio(0x1E).write(to: rig.root.appendingPathComponent("7.audio"))
         #expect(rig.serverFolders.count == 2)

@@ -2361,7 +2361,10 @@ class AudioStreamDecoder {
 
         // Free stream (automatically removes all syncs/DSP/FX per BASS documentation)
         if pushStream != 0 {
-            BASS_StreamFree(pushStream)
+            if BASS_StreamFree(pushStream) == 0 {
+                // The handle is dropped either way: nothing is left to resume.
+                os_log(.error, log: logger, "❌ BASS_StreamFree failed for the push stream: %d", BASS_ErrorGetCode())
+            }
             pushStream = 0
         }
 

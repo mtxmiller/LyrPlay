@@ -163,3 +163,62 @@ enum CopyPlaybackDecision: Equatable {
         return .file(index: index)
     }
 }
+
+/// Whose saved copy the player holds (bd 92bz.3). A copy belongs to the LMS
+/// whose folder it was started from; when the cache exposes another server
+/// (or none), what is in use is that server's no longer: it is marked stale
+/// at once, and stopped before anything else starts. Results that come back
+/// later for a copy (a splice into it, a lookup made for it) are for the
+/// claim they were started under and are dropped when it is not held any more.
+struct CopyOwnership {
+    /// One start of a copy.
+    struct Claim: Equatable {
+        let server: ServerIdentity
+        let serial: Int
+    }
+    /// What a change of server left to stop.
+    struct Stale: Equatable {
+        /// A copy was decoding or playing: its stream is freed, not paused.
+        var audio: Bool
+    }
+
+    private(set) var current: Claim?
+    private(set) var stale: Stale?
+    private var serial = 0
+
+    /// A copy from `server`'s folder starts. `settle()` first.
+    mutating func started(for server: ServerIdentity) -> Claim {
+        serial += 1
+        let claim = Claim(server: server, serial: serial)
+        current = claim
+        return claim
+    }
+
+    /// The cache exposes `server` now (nil: none). `copyInUse`: a copy is
+    /// decoding or playing; `offlineState`: copies were played or the
+    /// buttons used offline, and the reconnect was to move LMS there. What
+    /// is in use and not known to be `server`'s is stale from this moment.
+    mutating func serverChanged(to server: ServerIdentity?, copyInUse: Bool, offlineState: Bool) {
+        guard copyInUse || offlineState else {
+            current = nil
+            return
+        }
+        if let current = current, current.server == server { return }
+        stale = Stale(audio: copyInUse || (stale?.audio ?? false))
+        current = nil
+    }
+
+    /// What is to be stopped now, once.
+    mutating func settle() -> Stale? {
+        defer { stale = nil }
+        return stale
+    }
+
+    /// Nothing of a copy is left (a flush for LMS's stream, the end of the session).
+    mutating func ended() {
+        current = nil
+    }
+
+    /// The copy `claim` was made for is still the one in use.
+    func holds(_ claim: Claim) -> Bool { current == claim }
+}

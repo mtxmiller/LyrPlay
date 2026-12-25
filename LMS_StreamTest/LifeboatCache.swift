@@ -142,8 +142,10 @@ final class LifeboatCache {
     // Two LMS servers number their tracks independently, so a copy belongs
     // to the LMS it was downloaded from: its `server_uuid` (ServerIdentity).
     // Everything the cache holds is per LMS, in `<root>/<uuid>/`: the
-    // copies, the covers and `plan.json`, which also lists the addresses
-    // that LMS was verified at. Downloads are staged in `<root>/staging/`.
+    // copies, the covers and `plan.json`. Downloads are staged in
+    // `<root>/staging/`. `<root>/addresses.json` says which LMS was last
+    // verified at each address ("host:webport"), and whether another LMS
+    // has answered there since.
     //
     // The cache exposes ONE server's folder at a time (`server`), decided
     // from what the coordinator says about the connection (`Connection`),
@@ -152,15 +154,27 @@ final class LifeboatCache {
     //  1. The LMS on the current connection is verified (it answered
     //     `serverstatus` on this connection and lists our player as
     //     connected): its folder. Only now does `token` exist, and only with
-    //     a token are plans applied, copies and covers downloaded, legacy
-    //     copies adopted and other servers' folders deleted.
+    //     a token are plans applied, copies and covers downloaded and other
+    //     servers' folders deleted.
     //  2. Not verified (no connection, an outage, a probe still out, a 401):
-    //     the LMS that was last verified at the address of this launch's
-    //     session (with none yet: the address Settings name), as recorded
-    //     with its copies. They may be played; nothing is fetched, planned
-    //     or deleted.
-    //  3. No such record, or the address's web port answered with another
-    //     uuid (even without listing our player): nothing is exposed.
+    //     the LMS last verified at the address the coordinator names (this
+    //     launch's session, or with none yet the server in Settings), from
+    //     addresses.json. Its copies may be played; nothing is fetched,
+    //     planned or deleted.
+    //  3. No address, no record for it, or another uuid has answered at it
+    //     since (`noteObserved`, even from a reply that does not list our
+    //     player): nothing is exposed. Only a verification at that address
+    //     makes it usable again.
+    //
+    // A folder is deleted only for a reason that is certain: its LMS is in
+    // addresses.json and is not the LMS of any server in Settings (and not
+    // the one in use), or room is needed for the server in use. A folder
+    // addresses.json does not know (the file was lost or unreadable) stays.
+    //
+    // Copies saved by builds before per-server folders lay directly in the
+    // root, named by track id only. Nothing proves which LMS they came from
+    // (those builds could rewrite the plan's server name over another
+    // server's files), so they are deleted, not moved into a server's folder.
     //
     // Whoever holds a plan reply, a download or a cover passes or checks the
     // `Token` it started with: another LMS, another connection or a
@@ -173,24 +187,44 @@ final class LifeboatCache {
             /// Counts SlimProto connects and disconnects (the coordinator's).
             let connectionEpoch: Int
         }
-        /// Host and web port of the server the copies are for: the active
-        /// server in Settings while a connection to it is verified or has
-        /// answered the probe (downloads are asked there); otherwise the
-        /// server of this launch's session, or with no session yet the one
-        /// in Settings. nil with no server set.
+        /// Host and web port of the server the copies are for; nil: none
+        /// (no server set, or the session, the socket and Settings name
+        /// different servers). See `resolve`.
         var endpoint: ServerEndpoint?
-        /// "host:slimport" of that server: how builds before the per-server
-        /// layout named a plan's server (for adopting their copies).
-        var legacyName: String?
         /// The LMS verified on the current connection to `endpoint`.
         var verified: Verified?
-        /// The uuid `endpoint` answered with on this connection without
-        /// listing our player as connected.
-        var unverified: ServerIdentity?
         /// The primary and, if enabled, the backup server in Settings: the
         /// folders of the LMS recorded for these are kept.
         var configured: Set<ServerEndpoint> = []
-        var configuredLegacyNames: Set<String> = []
+
+        /// The rule for `endpoint`, from what the coordinator has:
+        /// - `settings`: the active server in Settings (nil: none set);
+        /// - `session`: the server the last ESTABLISHED socket of this
+        ///   launch was opened to (taken from the socket, not from Settings
+        ///   at the time), or the server whose saved music the user started
+        ///   with no connection; nil before either;
+        /// - `verified`: the identity verified on the current connection,
+        ///   which only exists while that socket's server is still the one
+        ///   in Settings.
+        /// Verified: that server. Otherwise the session's server while
+        /// Settings still name it (an outage, a reconnect whose probe is
+        /// out); with no session yet, the server in Settings (a launch with
+        /// no network). A session on one server and Settings naming another
+        /// (an edit, a failover, a socket that connected after Settings
+        /// moved on): none, so nothing is exposed.
+        static func resolve(settings: ServerIdentityProbe.Target?, session: ServerIdentityProbe.Target?,
+                            verified: Verified?, configured: Set<ServerEndpoint>) -> Connection {
+            var connection = Connection()
+            guard let settings = settings else { return connection }
+            connection.configured = configured
+            if let verified = verified {
+                connection.endpoint = settings.endpoint
+                connection.verified = verified
+            } else if session == nil || session == settings {
+                connection.endpoint = settings.endpoint
+            }
+            return connection
+        }
     }
 
     /// The server, connection and `removeAll()` count an operation started
@@ -224,19 +258,27 @@ final class LifeboatCache {
     private let maxBytes: Int64
     private let transport: Transport
     private let connection: () -> Connection
-    /// The exposed server changed: a copy of the server before must not go
-    /// on playing. Called on main from inside the call that noticed, before
-    /// it answers: the handler may look at its own state, and must not use
-    /// the cache or change anything until that call has returned.
-    var onServerChange: (() -> Void)?
+    /// The exposed server changed (to the one given; nil: none): a copy of
+    /// the server before must not go on playing. Called on main from inside
+    /// the call that noticed, before it answers: the handler may look at
+    /// its own state, and must not use the cache until that call has returned.
+    var onServerChange: ((ServerIdentity?) -> Void)?
 
     /// What `connection()` said when the exposed server was last decided.
     private var attached: Connection?
     /// The LMS whose folder is exposed (see the rules above).
     private var exposed: ServerIdentity?
-    /// Address keys ("host:webport") each LMS was verified at. In memory for
-    /// every LMS verified this launch; on disk in its plan.json.
-    private var records: [ServerIdentity: Set<String>] = [:]
+    /// addresses.json: the LMS last verified at each address ("host:webport").
+    private struct AddressRecord: Equatable {
+        var server: ServerIdentity
+        /// Another uuid has answered at this address since: not usable
+        /// without a connection until an LMS is verified here again.
+        var conflict = false
+    }
+    private var book: [String: AddressRecord] = [:]
+    /// The book in memory is not on disk yet (a write failed): tried again
+    /// at the next use.
+    private var bookUnsaved = false
     /// "uuid|host:webport" verified on a connection of this launch.
     private var verifiedThisLaunch: Set<String> = []
     /// Counts `removeAll()` (bd 92bz.11). Main thread.
@@ -268,6 +310,9 @@ final class LifeboatCache {
         var unavailable: Set<String> = []
         /// "id|variant" downloads that failed or came back too short: not again this launch.
         var failed: Set<String> = []
+        /// File names of copies that could not be played in place of their
+        /// stream (format): not tried again.
+        var unusable: Set<String> = []
     }
     private var launchRecords: [ServerIdentity: LaunchRecord] = [:]
     /// Checked before each download (the network may have become metered).
@@ -277,8 +322,11 @@ final class LifeboatCache {
     private var planReplayGainApplied = false
     private var planReplayGainMode = 0
     private var planCurrentIndex: Int?
-    /// "uuid|cover" being fetched.
-    private var artworkInFlight: Set<String> = []
+    /// Covers being fetched, by request number: a completion removes its
+    /// own entry only, and all are forgotten with the token they started
+    /// under (the next plan asks again).
+    private var artworkInFlight: [Int: (token: Token, cover: String)] = [:]
+    private var artworkSerial = 0
 
     /// The plan, saved next to the files so a relaunch (no server) still knows them.
     /// Older plans (one `variant` for all tracks) still decode: unknown keys are ignored.
@@ -286,15 +334,19 @@ final class LifeboatCache {
         var tracks: [Track]
         var streamFormat: String
         var replayGainApplied: Bool
-        /// "host:slimport", written by builds before the per-server layout.
-        var server: String? = nil
         var flacVariant: String? = nil
         var replayGainMode: Int? = nil
         var currentIndex: Int? = nil
-        /// The addresses ("host:webport") this folder's LMS was verified at.
-        var endpoints: [String]? = nil
+    }
+    private struct SavedAddresses: Codable {
+        struct Entry: Codable {
+            var server: String
+            var conflict: Bool
+        }
+        var addresses: [String: Entry]
     }
     private static let planFileName = "plan.json"
+    private static let addressesFileName = "addresses.json"
     private static let stagingFolderName = "staging"
 
     static var defaultRoot: URL {
@@ -316,10 +368,65 @@ final class LifeboatCache {
         // A download staged when the app last ended belongs to nothing now.
         try? files.removeItem(at: stagingDirectory)
         try? files.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-        for identity in serverFolders() {
-            if let saved = readPlan(of: identity), let endpoints = saved.endpoints, !endpoints.isEmpty {
-                records[identity] = Set(endpoints)
-            }
+        removeLegacyCopies()
+        loadBook()
+    }
+
+    /// Files directly in the root are copies, covers and the plan of a build
+    /// before per-server folders: deleted (see "Whose copies"). What FLAC
+    /// streamed as was learned under "host:port" names then: forgotten too.
+    private func removeLegacyCopies() {
+        let files = FileManager.default
+        let names = ((try? files.contentsOfDirectory(atPath: root.path)) ?? []).filter { name in
+            var isDirectory: ObjCBool = false
+            return name != Self.addressesFileName
+                && files.fileExists(atPath: root.appendingPathComponent(name).path, isDirectory: &isDirectory)
+                && !isDirectory.boolValue
+        }
+        if !names.isEmpty {
+            os_log(.default, log: logger, "🛟 %d files saved by an earlier version deleted - nothing says which server they came from", names.count)
+            for name in names { try? files.removeItem(at: root.appendingPathComponent(name)) }
+        }
+        let learned = learnedFlacVariants()
+        let kept = learned.filter { ServerIdentity(uuid: $0.key) != nil }
+        if kept.count != learned.count { defaults.set(kept, forKey: Self.learnedFlacVariantsKey) }
+    }
+
+    // MARK: - addresses.json
+
+    private var bookURL: URL { root.appendingPathComponent(Self.addressesFileName) }
+
+    /// No file: no LMS is known at any address. A file that cannot be read
+    /// or understood: the same, and it is said so; no folder is deleted for
+    /// what it might have said (see `noteVerified`).
+    private func loadBook() {
+        guard FileManager.default.fileExists(atPath: bookURL.path) else { return }
+        guard let data = try? Data(contentsOf: bookURL),
+              let saved = try? JSONDecoder().decode(SavedAddresses.self, from: data) else {
+            os_log(.error, log: logger, "🛟 addresses.json cannot be read - no saved copies play without a verified server, and none are deleted for it")
+            return
+        }
+        for (key, entry) in saved.addresses {
+            guard let server = ServerIdentity(uuid: entry.server), ServerEndpoint(key: key) != nil else { continue }
+            book[key] = AddressRecord(server: server, conflict: entry.conflict)
+        }
+    }
+
+    /// Writes the book. A failed write is tried again at the next use; until
+    /// then the old file must not say more than the book does (an address
+    /// it still calls usable), so it is removed.
+    private func saveBook() {
+        let saved = SavedAddresses(addresses: book.mapValues { .init(server: $0.server.uuid, conflict: $0.conflict) })
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try JSONEncoder().encode(saved).write(to: bookURL, options: .atomic)
+            bookUnsaved = false
+        } catch {
+            bookUnsaved = true
+            let removed = (try? FileManager.default.removeItem(at: bookURL)) != nil
+                || !FileManager.default.fileExists(atPath: bookURL.path)
+            os_log(.error, log: logger, "🛟 addresses.json not written (%{public}s) - old file %{public}s; trying again",
+                   error.localizedDescription, removed ? "removed" : "STILL THERE")
         }
     }
 
@@ -338,15 +445,6 @@ final class LifeboatCache {
         ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).compactMap { name in
             guard let identity = ServerIdentity(uuid: name), identity.uuid == name else { return nil }
             return identity
-        }
-    }
-
-    /// Files directly in the root: the layout before per-server folders.
-    private func legacyFileNames() -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter { name in
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path, isDirectory: &isDirectory)
-                && !isDirectory.boolValue
         }
     }
 
@@ -381,24 +479,44 @@ final class LifeboatCache {
         return Token(server: verified.identity, connectionEpoch: verified.connectionEpoch, generation: generation)
     }
 
-    /// The LMS recorded for an address; nil when none or more than one is.
+    /// The LMS last verified at an address, if no other has answered there since.
     private func recordedServer(for endpoint: ServerEndpoint) -> ServerIdentity? {
-        let found = records.filter { $0.value.contains(endpoint.key) }.keys
-        return found.count == 1 ? found.first : nil
+        guard let record = book[endpoint.key], !record.conflict else { return nil }
+        return record.server
+    }
+
+    /// The web port at `endpoint` answered as `identity` on the current
+    /// connection, verified or not (every usable reply of the probe, also
+    /// one that does not list our player). If another LMS is recorded for
+    /// the address, the address is not that LMS's any more as far as anyone
+    /// can tell: its copies stop being exposed for it now, on later
+    /// connections and after a relaunch, until an LMS is verified there.
+    /// Neither server's folder is deleted.
+    func noteObserved(_ identity: ServerIdentity, at endpoint: ServerEndpoint) {
+        guard let record = book[endpoint.key], record.server != identity else { return }
+        verifiedThisLaunch = verifiedThisLaunch.filter { !$0.hasSuffix("|\(endpoint.key)") }
+        if !record.conflict {
+            os_log(.default, log: logger, "🛟 %{public}s answers as server %{public}s, not %{public}s whose copies were saved for it - they are not used there until a server is verified",
+                   endpoint.logDescription, identity.logDescription, record.server.logDescription)
+            book[endpoint.key]?.conflict = true
+            saveBook()
+        }
+        attached = nil  // decide again
+        refresh()
     }
 
     /// Asks the coordinator where we are and applies the rules above.
     private func refresh() {
+        if bookUnsaved { saveBook() }
         let now = connection()
         guard now != attached else { return }
         let before = exposed
         let tokenBefore = currentToken
         attached = now
         if let verified = now.verified, let endpoint = now.endpoint {
-            let adopted = noteVerified(verified.identity, at: endpoint, connection: now)
-            expose(verified.identity, reload: adopted)
-        } else if let endpoint = now.endpoint, let recorded = recordedServer(for: endpoint),
-                  now.unverified == nil || now.unverified == recorded {
+            noteVerified(verified.identity, at: endpoint, connection: now)
+            expose(verified.identity)
+        } else if let endpoint = now.endpoint, let recorded = recordedServer(for: endpoint) {
             expose(recorded)
         } else {
             expose(nil)
@@ -407,16 +525,17 @@ final class LifeboatCache {
             // Another connection or no verified one: what was being fetched
             // is not published (the next plan queues it again).
             stopDownloads()
+            artworkInFlight = [:]
         }
         guard exposed != before else { return }
         os_log(.default, log: logger, "🛟 Saved copies: now %{public}s (was %{public}s)%{public}s",
-               exposed?.uuid ?? "none", before?.uuid ?? "none",
+               exposed?.logDescription ?? "none", before?.logDescription ?? "none",
                exposed == nil ? "" : currentToken == nil ? " - not verified on this connection: play only" : " - verified")
-        onServerChange?()
+        onServerChange?(exposed)
     }
 
-    private func expose(_ identity: ServerIdentity?, reload: Bool = false) {
-        guard identity != exposed || reload else { return }
+    private func expose(_ identity: ServerIdentity?) {
+        guard identity != exposed else { return }
         stopDownloads()
         exposed = identity
         planTracks = []
@@ -430,99 +549,53 @@ final class LifeboatCache {
     }
 
     /// `identity` was verified at `endpoint` on the current connection: the
-    /// address is recorded as this LMS's (and no other's), copies from the
-    /// layout before per-server folders are adopted, and the folders of
-    /// servers that are neither this one nor recorded for a server in
-    /// Settings are deleted. Returns true if copies were adopted.
-    private func noteVerified(_ identity: ServerIdentity, at endpoint: ServerEndpoint, connection: Connection) -> Bool {
-        for (other, endpoints) in records where other != identity && endpoints.contains(endpoint.key) {
-            records[other]?.remove(endpoint.key)
-            os_log(.default, log: logger, "🛟 %{public}s is not server %{public}s any more", endpoint.logDescription, other.uuid)
-            persistRecord(of: other)
+    /// address is recorded as this LMS's (and no other's, and usable again
+    /// if another uuid had answered there), and the folders of the servers
+    /// the book knows that are neither this one nor the LMS of a server in
+    /// Settings are deleted. A folder of an LMS the book does not know
+    /// (addresses.json was lost or unreadable) is not: it may be the other
+    /// server's in Settings.
+    private func noteVerified(_ identity: ServerIdentity, at endpoint: ServerEndpoint, connection: Connection) {
+        let before = book[endpoint.key]
+        var known = Set(book.values.map { $0.server })
+        if let before = before, before.server != identity {
+            os_log(.default, log: logger, "🛟 %{public}s is not server %{public}s any more", endpoint.logDescription, before.server.logDescription)
+        }
+        let record = AddressRecord(server: identity)
+        if before != record {
+            book[endpoint.key] = record
+            saveBook()
         }
         // No other LMS counts as verified at this address this launch.
         verifiedThisLaunch = verifiedThisLaunch.filter { !$0.hasSuffix("|\(endpoint.key)") }
         verifiedThisLaunch.insert("\(identity.uuid)|\(endpoint.key)")
-        let isNew = records[identity, default: []].insert(endpoint.key).inserted
-        let adopted = adoptLegacyCopies(into: identity, connection: connection)
-        if isNew || adopted { persistRecord(of: identity) }
 
         var keep: Set<ServerIdentity> = [identity]
         for configured in connection.configured {
-            if let recorded = recordedServer(for: configured) { keep.insert(recorded) }
+            if let recorded = book[configured.key] { keep.insert(recorded.server) }  // also one in conflict: not certain
         }
-        for other in serverFolders() where !keep.contains(other) {
-            os_log(.default, log: logger, "🛟 Deleting the saved copies of server %{public}s - connected to %{public}s, and no server in Settings is that one",
-                   other.uuid, identity.uuid)
+        known.subtract(keep)
+        guard !known.isEmpty else { return }
+        for other in known {
+            if FileManager.default.fileExists(atPath: folder(of: other).path) {
+                os_log(.default, log: logger, "🛟 Deleting the saved copies of server %{public}s - connected to %{public}s, and no server in Settings is that one",
+                       other.logDescription, identity.logDescription)
+            }
             removeServer(other)
         }
-        return adopted
+        saveBook()
     }
 
+    /// Deletes a server's folder and what is known about it (the caller saves the book).
     private func removeServer(_ identity: ServerIdentity) {
         try? FileManager.default.removeItem(at: folder(of: identity))
-        records[identity] = nil
+        book = book.filter { $0.value.server != identity }
         launchRecords[identity] = nil
-    }
-
-    /// Copies saved by a build before per-server folders lie directly in the
-    /// root, with a plan that names its server as "host:slimport". They
-    /// become the copies of the first LMS that is verified at that address;
-    /// if the plan names the other server in Settings they wait for it; any
-    /// other (or a plan with no server) cannot be attributed and is deleted.
-    private func adoptLegacyCopies(into identity: ServerIdentity, connection: Connection) -> Bool {
-        let names = legacyFileNames()
-        guard !names.isEmpty else { return false }
-        let files = FileManager.default
-        let legacy = (try? Data(contentsOf: root.appendingPathComponent(Self.planFileName)))
-            .flatMap { try? JSONDecoder().decode(SavedPlan.self, from: $0) }
-        guard let name = legacy?.server, let mine = connection.legacyName, name == mine else {
-            if let name = legacy?.server, connection.configuredLegacyNames.contains(name) {
-                return false  // the other server's in Settings: until it is verified
-            }
-            os_log(.default, log: logger, "🛟 %d files saved by an earlier version are not this server's - deleted", names.count)
-            for name in names { try? files.removeItem(at: root.appendingPathComponent(name)) }
-            return false
-        }
-        let destination = folder(of: identity)
-        try? files.createDirectory(at: destination, withIntermediateDirectories: true)
-        var moved = 0
-        for name in names {
-            let from = root.appendingPathComponent(name)
-            let to = destination.appendingPathComponent(name)
-            if files.fileExists(atPath: to.path) {
-                try? files.removeItem(at: from)
-            } else if (try? files.moveItem(at: from, to: to)) != nil {
-                moved += 1
-            } else {
-                try? files.removeItem(at: from)
-            }
-        }
-        // What FLAC streams as was learned under the old name: it is what
-        // the adopted copies were saved as.
-        var learned = learnedFlacVariants()
-        if let old = learned.removeValue(forKey: mine) {
-            learned[identity.uuid] = old
-            defaults.set(learned, forKey: Self.learnedFlacVariantsKey)
-        }
-        os_log(.default, log: logger, "🛟 Adopted %d files saved by an earlier version as server %{public}s's",
-               moved, identity.uuid)
-        return true
     }
 
     private func readPlan(of identity: ServerIdentity) -> SavedPlan? {
         (try? Data(contentsOf: folder(of: identity).appendingPathComponent(Self.planFileName)))
             .flatMap { try? JSONDecoder().decode(SavedPlan.self, from: $0) }
-    }
-
-    /// Writes a server's addresses into its plan.json, if it has one (a
-    /// server with nothing saved has no folder; the next plan writes them).
-    private func persistRecord(of identity: ServerIdentity) {
-        guard var saved = readPlan(of: identity) else { return }
-        saved.endpoints = records[identity].map { $0.sorted() }
-        saved.server = nil
-        guard let data = try? JSONEncoder().encode(saved) else { return }
-        try? data.write(to: folder(of: identity).appendingPathComponent(Self.planFileName), options: .atomic)
     }
 
     // MARK: - What FLAC streams as
@@ -614,8 +687,8 @@ final class LifeboatCache {
         refresh()
         guard token == currentToken, let directory = directory else {
             os_log(.default, log: logger, "🛟 Plan for server %{public}s (connection %d) not applied - now %{public}s",
-                   token.server.uuid, token.connectionEpoch,
-                   currentToken.map { "\($0.server.uuid) (connection \($0.connectionEpoch))" } ?? "no verified server")
+                   token.server.logDescription, token.connectionEpoch,
+                   currentToken.map { "\($0.server.logDescription) (connection \($0.connectionEpoch))" } ?? "no verified server")
             return false
         }
         self.mayDownload = mayDownload
@@ -768,6 +841,19 @@ final class LifeboatCache {
         track(at: index).map { variant(for: $0) != .original } ?? false
     }
 
+    /// The copy of the track at `index` could not be played in place of its
+    /// stream and never will (its format): remembered for this launch with
+    /// its server, by file (track id and variant).
+    func markCopyUnusable(forIndex index: Int) {
+        guard let track = track(at: index), let server = exposed else { return }
+        launchRecords[server, default: LaunchRecord()].unusable.insert(fileName(for: track))
+    }
+
+    func copyIsUnusable(forIndex index: Int) -> Bool {
+        guard let track = track(at: index), let server = exposed else { return false }
+        return launchRecords[server]?.unusable.contains(fileName(for: track)) ?? false
+    }
+
     /// The file to fetch for `track`: see `Variant`.
     private func variant(for track: Track) -> Variant {
         guard track.sourceType == "flc", flacVariant != .original,
@@ -802,11 +888,12 @@ final class LifeboatCache {
         }
     }
 
-    /// Everything goes: every server's folder, the staged downloads, files
-    /// of the layout before per-server folders, what this launch learned
-    /// about failed downloads. A plan reply, download or cover that was under
-    /// way publishes nothing afterwards (bd 92bz.11): its token is void.
-    /// The exposed server stays the exposed server, with nothing saved.
+    /// Everything goes: every server's folder, the staged downloads,
+    /// addresses.json, anything else in the cache folder, what this launch
+    /// learned about failed downloads. A plan reply, download or cover that
+    /// was under way publishes nothing afterwards (bd 92bz.11): its token is
+    /// void. A server verified on the current connection stays known at its
+    /// address (in memory; written with the next change).
     func removeAll() {
         refresh()
         generation += 1
@@ -814,12 +901,18 @@ final class LifeboatCache {
         planCurrentIndex = nil
         stopDownloads()
         launchRecords = [:]
-        artworkInFlight = []
+        artworkInFlight = [:]
         for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] {
             try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
         }
         try? FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-        records = records.filter { $0.key == exposed }
+        book = [:]
+        bookUnsaved = false
+        verifiedThisLaunch = []
+        if let verified = attached?.verified, let endpoint = attached?.endpoint {
+            book[endpoint.key] = AddressRecord(server: verified.identity)
+            verifiedThisLaunch.insert("\(verified.identity.uuid)|\(endpoint.key)")
+        }
     }
 
     // MARK: - Downloads (one at a time)
@@ -830,8 +923,18 @@ final class LifeboatCache {
     }
     private func artFileName(_ coverID: String) -> String { "\(coverID).art" }
 
+    /// The answer came from the server that was asked. A redirect to another
+    /// origin would put some other server's bytes in this one's folder
+    /// (the probe's rule: ServerIdentityProbe.sameOrigin).
+    private static func answeredByServerAsked(_ url: URL, _ response: URLResponse?) -> Bool {
+        response == nil || ServerIdentityProbe.sameOrigin(asked: url, answered: response?.url)
+    }
+
     private func request(_ url: URL) -> URLRequest {
         var request = URLRequest(url: url)
+        // What is saved is what this server sent now, not what the HTTP
+        // cache kept for the same URL (another LMS can have had the address).
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.allowsExpensiveNetworkAccess = allowExpensive
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
         if let auth = settings.generateAuthHeader() {
@@ -844,18 +947,20 @@ final class LifeboatCache {
     private func downloadArtwork(for track: Track) {
         guard let cover = track.coverID, !cover.isEmpty, let token = currentToken, let directory = directory else { return }
         let dest = directory.appendingPathComponent(artFileName(cover))
-        let inFlight = "\(token.server.uuid)|\(cover)"
-        guard !FileManager.default.fileExists(atPath: dest.path), !artworkInFlight.contains(inFlight),
+        guard !FileManager.default.fileExists(atPath: dest.path),
+              !artworkInFlight.values.contains(where: { $0.token == token && $0.cover == cover }),
               let url = transport.url("/music/\(cover)/cover_600x600.jpg") else { return }
-        artworkInFlight.insert(inFlight)
+        artworkSerial += 1
+        let serial = artworkSerial
+        artworkInFlight[serial] = (token, cover)
         transport.data(request(url)) { [weak self] data, response, _ in
-            let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200 && Self.answeredByServerAsked(url, response)
             // Written on main, where the exposed server changes and
             // removeAll() runs: after either, not at all.
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.artworkInFlight.remove(inFlight)
                 self.refresh()
+                self.artworkInFlight[serial] = nil  // its own entry; a newer request for the same cover keeps its
                 if let data = data, !data.isEmpty, ok, self.currentToken == token {
                     try? data.write(to: dest, options: .atomic)
                 }
@@ -868,7 +973,7 @@ final class LifeboatCache {
         let saved = SavedPlan(tracks: planTracks, streamFormat: planStreamFormat,
                               replayGainApplied: planReplayGainApplied,
                               flacVariant: flacVariant.rawValue, replayGainMode: planReplayGainMode,
-                              currentIndex: planCurrentIndex, endpoints: records[server].map { $0.sorted() })
+                              currentIndex: planCurrentIndex)
         guard let data = try? JSONEncoder().encode(saved) else { return }
         try? data.write(to: folder(of: server).appendingPathComponent(Self.planFileName), options: .atomic)
     }
@@ -958,9 +1063,10 @@ final class LifeboatCache {
             if theirs > 0, Self.storageUsed(in: root) - theirs < maxBytes,
                free > Self.minFreeBytes || free + theirs > Self.minFreeBytes {
                 for other in others {
-                    os_log(.default, log: logger, "🛟 No room - deleting the saved copies of server %{public}s for this server's", other.uuid)
+                    os_log(.default, log: logger, "🛟 No room - deleting the saved copies of server %{public}s for this server's", other.logDescription)
                     removeServer(other)
                 }
+                saveBook()
             }
         }
         guard storageHasRoom() else {
@@ -983,6 +1089,9 @@ final class LifeboatCache {
             var staged: URL?
             var tooSmall: Int64?
             var status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if !Self.answeredByServerAsked(url, response) {
+                status = -2  // another server's answer (a redirect): never kept
+            }
             if let location = location, error == nil, status == 200 || status == 206 {
                 let size = ((try? FileManager.default.attributesOfItem(atPath: location.path))?[.size] as? NSNumber)?.int64Value ?? 0
                 if Self.isImplausiblySmall(bytes: size, duration: track.duration) {
@@ -1049,8 +1158,8 @@ final class LifeboatCache {
                     self.queue.insert(track, at: 0)
                 } else {
                     os_log(.error, log: self.logger, "🛟 Download of track %{public}s failed (HTTP %d, %{public}s)",
-                           track.id, status, error?.localizedDescription ?? "-")
-                    if status >= 400 {
+                           track.id, status, status == -2 ? "answered by another server than the one asked" : error?.localizedDescription ?? "-")
+                    if status >= 400 || status == -2 {
                         self.launchRecords[token.server, default: LaunchRecord()].failed.insert("\(track.id)|\(usedVariant.rawValue)")
                     }
                 }
