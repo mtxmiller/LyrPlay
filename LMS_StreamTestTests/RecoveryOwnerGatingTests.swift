@@ -21,14 +21,19 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         private let lock = NSLock()
         private var uuid: String
         private var refuses = false
+        private var playerStatus: String?
 
         init(uuid: String, player: @escaping () -> String) throws {
             self.uuid = uuid
             slim = try SlimServer()
             web = try WebServer()
             web.respond { [weak self] body in
-                guard let self = self, body.contains("serverstatus") else { return nil }
+                guard let self = self else { return nil }
                 self.lock.lock(); defer { self.lock.unlock() }
+                if !body.contains("serverstatus") {
+                    guard body.contains(#"["status","-",1"#), let status = self.playerStatus else { return nil }
+                    return (200, status)
+                }
                 if self.refuses { return (401, "{}") }
                 return (200, #"{"result":{"uuid":"\#(self.uuid)","players_loop":[{"playerid":"\#(player())","connected":1}]}}"#)
             }
@@ -43,6 +48,11 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         var asksForALogin: Bool {
             get { lock.lock(); defer { lock.unlock() }; return refuses }
             set { lock.lock(); refuses = newValue; lock.unlock() }
+        }
+        /// What the player's `status` is answered with (nil: the empty result).
+        var statusReply: String? {
+            get { lock.lock(); defer { lock.unlock() }; return playerStatus }
+            set { lock.lock(); playerStatus = newValue; lock.unlock() }
         }
         var endpoint: ServerEndpoint { ServerEndpoint(host: "127.0.0.1", webPort: web.port) }
         var sessionName: String { "127.0.0.1:\(slim.port)" }
@@ -551,5 +561,88 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         connect(to: a)
         XCTAssertEqual(store.resumeUnit().index, 2)
         XCTAssertEqual(store.resumeUnit().position, 30, "A's position was used up by a jump that went to B")
+    }
+    // MARK: - Review round 1 (red first)
+
+    /// Finding 1: the LMS the position was saved for, at an address the app
+    /// has no record of, refusing `serverstatus` at first.
+    func testRed1APositionAtAnUnrecordedAddressIsResumedOnceTheServerSaysWhichLMSItIs() {
+        connect(to: a)
+        savePosition()
+        disconnect()
+        b.identity = Self.uuidA
+        b.asksForALogin = true
+        usePrimary(b)
+        connect(to: b, verified: false)
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.serverVerification == .failed(answered: nil) })
+        recoverSilently()
+        pass(SlimProtoCoordinator.identityAnswerWait + 1.5)
+        XCTAssertEqual(b.jumps(), [], "a blind jump at an address nothing is known about")
+        b.asksForALogin = false
+        XCTAssertTrue(runMain(upTo: 40) { !self.b.jumps().isEmpty }, "the resume was lost: nothing restarted it when the server said which LMS it is")
+        assertJump(b.jumps().first, index: 2, seconds: 30)
+    }
+
+    /// Finding 2: the silent recovery's status reply arrives after Settings
+    /// moved to another server.
+    func testRed2ADelayedStatusReplyDoesNotSendTheJumpToTheServerSettingsMovedTo() {
+        connect(to: a)
+        savePosition()
+        a.web.holdRequests(containing: #"["status","-",1]"#)
+        recoverSilently()
+        XCTAssertTrue(runMain(upTo: 8) { self.a.web.heldCount(containing: #"["status","-",1]"#) == 1 }, "precondition: the preflight is at A")
+        usePrimary(b)
+        a.web.releaseHeld(with: #"{"result":{"mode":"pause"}}"#)
+        pass(1.5)
+        XCTAssertEqual(b.jumps(), [], "A's position was sent to B")
+    }
+
+    /// Finding 3: the clock seeded with A's position is saved as B's.
+    func testRed3TheClockSeededForAnotherServerIsNotSavedAsThisOnes() {
+        connect(to: a)
+        savePosition()
+        disconnect()
+        a.identity = Self.uuidB
+        a.web.holdRequests(containing: "serverstatus")
+        connect(to: a, verified: false)
+        recoverSilently()
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: the jump went out")
+        a.web.releaseHeld(with: #"{"result":{"uuid":"\#(Self.uuidB.uuid)"}}"#)
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.serverVerification == .conflict(Self.uuidB) })
+        pass(0.5)
+        XCTAssertEqual(coordinator.getCurrentTimeForSaving(), 0, "the clock still holds the position seeded for A")
+        coordinator.saveCurrentPositionForRecovery()
+        pass(0.5)
+        XCTAssertEqual(store.position().value, 0, "A's position was saved as B's")
+    }
+
+    /// Finding 5: the disconnect save asks the server Settings name now.
+    func testRed5TheDisconnectSaveDoesNotWriteAnotherServersIndex() {
+        connect(to: a)
+        savePosition()
+        coordinator.updateServerTime(position: 40, isPlaying: false)
+        b.statusReply = #"{"result":{"playlist_cur_index":7,"playlist_tracks":9,"mode":"pause"}}"#
+        usePrimary(b)                 // Settings are edited; ContentView then disconnects
+        let mark = b.web.requestCount
+        disconnect()
+        pass(1.0)
+        XCTAssertEqual(b.web.requests(since: mark).filter { $0.contains(#"["status""#) }, [], "the save asked B")
+        usePrimary(a)
+        connect(to: a)
+        XCTAssertEqual(store.resumeUnit().index, 2, "B's index was written into A's position")
+    }
+
+    /// Finding 6: a later probe that fails must not erase what the web port answered as.
+    func testRed6AFailedLaterProbeKeepsTheIdentityAlreadyObserved() {
+        connect(to: a)
+        disconnect()
+        a.identity = Self.uuidB
+        connect(to: a, verified: false)
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.serverVerification == .conflict(Self.uuidB) })
+        savePosition(index: 4, position: 44)
+        a.asksForALogin = true        // the second look is refused
+        pass(SlimProtoCoordinator.staleListingWindow + 3)
+        XCTAssertEqual(coordinator.serverVerification.answered, Self.uuidB, "the identity observed on this connection was erased")
+        XCTAssertEqual(store.resumeUnit().index, 4, "this server's own position is gone")
     }
 }
