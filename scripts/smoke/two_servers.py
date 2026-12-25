@@ -99,6 +99,19 @@ def terminate():
     time.sleep(1.5)
 
 
+RECOVERY_KEYS = ["lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp",
+                 "lyrplay_recovery_index_bumped_at", "lyrplay_recovery_owner", "lyrplay_recovery_parked"]
+
+
+def forget_positions():
+    """No saved position for any server (the app must not be running). The
+    copies scenarios start playback right after a launch: a position saved
+    for that server by a scenario before would be restored, paused, over it."""
+    plist = os.path.join(container(), "Library", "Preferences", BUNDLE)
+    for key in RECOVERY_KEYS:
+        run(["xcrun", "simctl", "spawn", SIM, "defaults", "delete", plist, key])
+
+
 def configure(primary, backup=None, host=None):
     """The app's servers (web port, SlimProto port), the primary active."""
     seed("ServerHost", "-string", host or HOST)
@@ -921,6 +934,8 @@ def main():
             print(f"\n-- {key}: {title}", flush=True)
             try:
                 with smoke.scenario_limit(int(os.environ.get("LYRPLAY_SCENARIO_TIMEOUT", "900"))):
+                    terminate()
+                    forget_positions()
                     scenario(a, b)
                 results.append((key, "PASS", ""))
                 print(f"   PASS {key}", flush=True)
