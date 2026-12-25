@@ -7,11 +7,16 @@
 // web port and the SlimProto port reach the same LMS: only then is the
 // identity verified for this connection.
 //
-// A reply is for the connection it was asked on. Each request carries a
-// Token (connection count, endpoint, SlimProto port) taken when the probe
-// starts and compared again when anything comes back and before every retry:
-// after a disconnect, a reconnect or a change of server the token differs and
-// the reply is discarded, whatever it says.
+// A reply is for the connection it was asked on. The Token is the connection
+// count plus the server the socket was opened to (host, web port, web scheme,
+// SlimProto port, taken when the connection attempt started, not when it
+// succeeded). There is a current token only while Settings still name that
+// server: a socket opened to A that connects after Settings moved to B has
+// none, and is not probed. The token is taken when the probe starts and
+// compared again when anything comes back and before every retry: after a
+// disconnect, a reconnect or a change of server it differs and the reply is
+// discarded, whatever it says. The request goes to the token's address, and
+// an answer that came from another origin (a redirect) is not used.
 //
 // Bounded: at most `maxAttempts` requests per connection. A request that
 // fails or a server that does not list us as connected yet (the request can
@@ -31,12 +36,34 @@ extension URLSessionTask: ServerIdentityProbeCancellable {}
 
 final class ServerIdentityProbe {
 
+    /// A server as one connection addresses it.
+    struct Target: Equatable {
+        let endpoint: ServerEndpoint
+        let slimProtoPort: Int
+        let webUseHTTPS: Bool
+
+        init(host: String, webPort: Int, slimProtoPort: Int, webUseHTTPS: Bool) {
+            endpoint = ServerEndpoint(host: host, webPort: webPort)
+            self.slimProtoPort = slimProtoPort
+            self.webUseHTTPS = webUseHTTPS
+        }
+    }
+
     /// The connection a probe belongs to.
     struct Token: Equatable {
         /// Counts SlimProto connects and disconnects.
         let connectionEpoch: Int
-        let endpoint: ServerEndpoint
-        let slimProtoPort: Int
+        /// The server the socket was opened to.
+        let target: Target
+
+        var endpoint: ServerEndpoint { target.endpoint }
+
+        /// The token of the connection as it is now: nil with no socket, and
+        /// when Settings name another server than the socket was opened to.
+        static func current(connectionEpoch: Int, socket: Target?, settings: Target) -> Token? {
+            guard let socket = socket, socket == settings else { return nil }
+            return Token(connectionEpoch: connectionEpoch, target: socket)
+        }
     }
 
     /// Our player in the server's `players_loop`.
@@ -67,6 +94,8 @@ final class ServerIdentityProbe {
     struct Transport {
         var statusCode: Int?
         var json: [String: Any]?
+        /// The answer came from another origin than the one asked.
+        var redirected = false
     }
 
     enum Outcome: Equatable {
@@ -81,12 +110,12 @@ final class ServerIdentityProbe {
     }
 
     struct Environment {
-        /// The connection as it is now.
-        var token: () -> Token
+        /// The connection as it is now (see Token.current).
+        var token: () -> Token?
         /// Our MAC as LMS lists it.
         var playerMAC: () -> String
-        /// Sends `serverstatus 0 999`; the completion is delivered on main.
-        var send: (TimeInterval, @escaping (Transport) -> Void) -> ServerIdentityProbeCancellable?
+        /// Sends `serverstatus 0 999` to the token's server; the completion is delivered on main.
+        var send: (Token, TimeInterval, @escaping (Transport) -> Void) -> ServerIdentityProbeCancellable?
         /// Runs the block on main after the delay.
         var schedule: (TimeInterval, @escaping () -> Void) -> Void
         /// The result for the connection that is still the current one.
@@ -116,7 +145,11 @@ final class ServerIdentityProbe {
     /// Probes the connection that was just established.
     func start() {
         cancel()
-        attempt(1, token: environment.token(), run: run)
+        guard let token = environment.token() else {
+            os_log(.default, log: logger, "🪪 Server identity not asked - Settings name another server than this connection's")
+            return
+        }
+        attempt(1, token: token, run: run)
     }
 
     /// Nothing in flight is acted on any more (disconnect, server change).
@@ -131,7 +164,7 @@ final class ServerIdentityProbe {
     }
 
     private func attempt(_ number: Int, token: Token, run: Int) {
-        task = environment.send(Self.requestTimeout) { [weak self] transport in
+        task = environment.send(token, Self.requestTimeout) { [weak self] transport in
             guard let self = self else { return }
             guard self.isCurrent(token, run: run) else {
                 self.discard(token, what: "reply")
@@ -139,7 +172,7 @@ final class ServerIdentityProbe {
             }
             self.task = nil
             let parsed = Self.parse(statusCode: transport.statusCode, json: transport.json,
-                                    playerMAC: self.environment.playerMAC())
+                                    playerMAC: self.environment.playerMAC(), redirected: transport.redirected)
             switch parsed {
             case .reply(let reply) where reply.verified:
                 self.environment.deliver(token, .identified(reply))
@@ -168,17 +201,19 @@ final class ServerIdentityProbe {
 
     private func discard(_ token: Token, what: String) {
         discarded += 1
-        let now = environment.token()
         os_log(.default, log: logger,
-               "🪪 Server identity %{public}s for connection %d (%{public}s) discarded - now connection %d (%{public}s)",
-               what, token.connectionEpoch, token.endpoint.key, now.connectionEpoch, now.endpoint.key)
+               "🪪 Server identity %{public}s for connection %d (%{public}s) discarded - now %{public}s",
+               what, token.connectionEpoch, token.endpoint.logDescription,
+               environment.token().map { "connection \($0.connectionEpoch) (\($0.endpoint.logDescription))" } ?? "no connection to the server in Settings")
     }
 
     // MARK: - Reading the reply (pure)
 
     /// Reads a `serverstatus` reply. LMS leaves a loop key out when the list
-    /// is empty, so no `players_loop` means we are not listed.
-    static func parse(statusCode: Int?, json: [String: Any]?, playerMAC: String) -> Parsed {
+    /// is empty, so no `players_loop` means we are not listed. An answer from
+    /// another origin than the one asked says nothing about this server.
+    static func parse(statusCode: Int?, json: [String: Any]?, playerMAC: String, redirected: Bool = false) -> Parsed {
+        if redirected { return .unusable }
         if statusCode == 401 { return .unauthorized }
         guard let statusCode = statusCode, (200..<300).contains(statusCode),
               let result = json?["result"] as? [String: Any],
@@ -197,8 +232,17 @@ final class ServerIdentityProbe {
 
     /// LMS sends flags as the number 1 or the string "1", depending on the query and version.
     private static func isOne(_ value: Any?) -> Bool {
-        if let number = value as? NSNumber { return number.intValue == 1 }
+        if let number = value as? NSNumber { return number.doubleValue == 1 }
         if let string = value as? String { return string == "1" }
         return false
+    }
+
+    /// True if the answer came from the scheme, host and port that were asked.
+    static func sameOrigin(asked: URL, answered: URL?) -> Bool {
+        guard let answered = answered else { return false }
+        func port(_ url: URL) -> Int? { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80) }
+        return asked.scheme?.lowercased() == answered.scheme?.lowercased()
+            && asked.host?.lowercased() == answered.host?.lowercased()
+            && port(asked) == port(answered)
     }
 }

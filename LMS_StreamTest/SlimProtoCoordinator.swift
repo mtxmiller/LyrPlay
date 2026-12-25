@@ -3060,12 +3060,15 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     // MARK: - Server identity (bd 92bz.3, part 1 of 4: recorded and logged, nothing decides from it)
 
-    /// The connection as it is now: what a probe reply and a stored identity are compared with.
-    var serverConnectionToken: ServerIdentityProbe.Token {
-        ServerIdentityProbe.Token(connectionEpoch: streamConnectionEpoch,
-                                  endpoint: ServerEndpoint(host: settings.activeServerHost,
-                                                           webPort: settings.activeServerWebPort),
-                                  slimProtoPort: settings.activeServerSlimProtoPort)
+    /// The connection as it is now: what a probe reply and a stored identity
+    /// are compared with. nil when Settings name another server than the
+    /// socket was opened to (and before the first connection attempt).
+    var serverConnectionToken: ServerIdentityProbe.Token? {
+        ServerIdentityProbe.Token.current(
+            connectionEpoch: streamConnectionEpoch, socket: client.socketServer,
+            settings: ServerIdentityProbe.Target(host: settings.activeServerHost, webPort: settings.activeServerWebPort,
+                                                 slimProtoPort: settings.activeServerSlimProtoPort,
+                                                 webUseHTTPS: settings.activeServerWebUseHTTPS))
     }
 
     /// The LMS on the current connection, once it has answered `serverstatus`
@@ -3088,20 +3091,24 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         ServerIdentityProbe(environment: ServerIdentityProbe.Environment(
             token: { [unowned self] in self.serverConnectionToken },
             playerMAC: { [unowned self] in self.settings.playerMACAddress },
-            send: { [weak self] timeout, completion in
-                self?.sendServerIdentityRequest(timeout: timeout, completion: completion)
+            send: { [weak self] token, timeout, completion in
+                self?.sendServerIdentityRequest(to: token, timeout: timeout, completion: completion)
             },
             schedule: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
             deliver: { [weak self] token, outcome in self?.applyServerIdentity(outcome, for: token) }))
     }
 
-    /// `serverstatus 0 999` to the active server. Its own request (not
-    /// sendJSONRPCCommandDirect): the HTTP status is needed, and a probe must
-    /// not count for or against the command channel's health.
-    private func sendServerIdentityRequest(timeout: TimeInterval,
+    /// `serverstatus 0 999` to the token's server, which is the one Settings
+    /// name (checked here again, so the login and the session are its own).
+    /// Its own request (not sendJSONRPCCommandDirect): the HTTP status and
+    /// the answering URL are needed, and a probe must not count for or
+    /// against the command channel's health.
+    private func sendServerIdentityRequest(to token: ServerIdentityProbe.Token, timeout: TimeInterval,
                                            completion: @escaping (ServerIdentityProbe.Transport) -> Void) -> ServerIdentityProbeCancellable? {
         let jsonRPC: [String: Any] = ["id": 1, "method": "slim.request", "params": ["", ServerIdentityProbe.command]]
-        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")),
+        guard token == serverConnectionToken,
+              let url = URL(string: LMSConnections.buildURLString(useHTTPS: token.target.webUseHTTPS, host: token.endpoint.host,
+                                                                  port: token.endpoint.webPort, path: "/jsonrpc.js")),
               let body = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
             DispatchQueue.main.async { completion(ServerIdentityProbe.Transport(statusCode: nil, json: nil)) }
             return nil
@@ -3118,7 +3125,10 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         let task = URLSession.lms.dataTask(with: request) { data, response, _ in
             let statusCode = (response as? HTTPURLResponse)?.statusCode
             let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
-            DispatchQueue.main.async { completion(ServerIdentityProbe.Transport(statusCode: statusCode, json: json)) }
+            let redirected = response != nil && !ServerIdentityProbe.sameOrigin(asked: url, answered: response?.url)
+            DispatchQueue.main.async {
+                completion(ServerIdentityProbe.Transport(statusCode: statusCode, json: json, redirected: redirected))
+            }
         }
         task.resume()
         return task
@@ -3134,7 +3144,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
                 // The address is not recorded as this LMS: the SlimProto port may lead elsewhere.
                 os_log(.default, log: logger,
                        "🪪 Server identity %{public}s at %{public}s NOT verified - our player is %{public}s there (connection %d)",
-                       reply.identity.uuid, token.endpoint.key,
+                       reply.identity.uuid, token.endpoint.logDescription,
                        reply.player == .notListed ? "not listed" : "listed, not connected", token.connectionEpoch)
                 return
             }
@@ -3146,11 +3156,11 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             }
             os_log(.default, log: logger,
                    "🪪 Server identity %{public}s at %{public}s verified - our player is connected (%{public}s, connection %d)",
-                   reply.identity.uuid, token.endpoint.key, alias, token.connectionEpoch)
+                   reply.identity.uuid, token.endpoint.logDescription, alias, token.connectionEpoch)
         case .unknown(let why):
             connectionIdentity = nil
             os_log(.default, log: logger, "🪪 Server identity unknown at %{public}s - %{public}s (connection %d)",
-                   token.endpoint.key, why == .unauthorized ? "the server asks for a login (401)" : "no usable answer",
+                   token.endpoint.logDescription, why == .unauthorized ? "the server asks for a login (401)" : "no usable answer",
                    token.connectionEpoch)
         }
     }

@@ -15,14 +15,19 @@ import Foundation
 
 /// An LMS, by its `server_uuid`.
 struct ServerIdentity: Hashable {
-    /// Lowercased, without surrounding whitespace; never empty.
+    /// 8-4-4-4-12 hex digits, lowercased: safe as a log value and a file name.
     let uuid: String
 
-    /// nil for an empty value (LMS answers `null` before the pref exists).
+    /// nil unless the value is a UUID in its standard text form, which is
+    /// what LMS makes (slimserver.pl: UUID::Tiny create_UUID_as_string).
+    /// Anything else (null before the pref exists, text from a server that
+    /// is not an LMS, a damaged stored value) is no identity.
     init?(uuid: String?) {
-        guard let trimmed = uuid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !trimmed.isEmpty else { return nil }
-        self.uuid = trimmed
+        guard let text = uuid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+        let groups = text.split(separator: "-", omittingEmptySubsequences: false)
+        guard groups.map(\.count) == [8, 4, 4, 4, 12],
+              groups.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) else { return nil }
+        self.uuid = text
     }
 }
 
@@ -41,6 +46,14 @@ struct ServerEndpoint: Hashable {
 
     /// "host:port"; also the key in ServerIdentityStore.
     var key: String { "\(host):\(webPort)" }
+
+    /// `key` for a log: the address field takes any text, so a pasted
+    /// "user:password@host" must not reach the log. Everything up to the last
+    /// "@" is left out.
+    var logDescription: String {
+        guard let at = key.lastIndex(of: "@") else { return key }
+        return String(key[key.index(after: at)...])
+    }
 
     /// The inverse of `key` (the port follows the last colon, so IPv6 hosts work).
     init?(key: String) {
@@ -95,7 +108,8 @@ final class ServerIdentityStore {
         return .new
     }
 
+    /// The stored map; an entry that is not text is left out, the others stay.
     private var aliases: [String: String] {
-        defaults.dictionary(forKey: Self.defaultsKey) as? [String: String] ?? [:]
+        (defaults.dictionary(forKey: Self.defaultsKey) ?? [:]).compactMapValues { $0 as? String }
     }
 }
