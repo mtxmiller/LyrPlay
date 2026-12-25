@@ -732,6 +732,19 @@ final class ResetEndsSessionTests: XCTestCase {
         settings.serverWebPort = webPort
     }
 
+    /// strm 'f' flushes what LMS was streaming ahead while the playing song
+    /// may go on: unlike 'q', it does not free a copy's push stream.
+    func testAFlushDoesNotFreeAPlayingCopysStream() throws {
+        let a = try XCTUnwrap(ServerIdentity(uuid: Self.serverA))
+        let coordinator = try sessionWithASavedCopy(of: a)
+        defer { endPlayback(coordinator) }
+        strm(coordinator)
+        XCTAssertEqual(coordinator.copyOwnership.bufferedOwner, a, "precondition: the copy plays")
+        coordinator.didFlushStream()   // strm f
+        XCTAssertTrue(AudioManager.shared.hasPushStream(), "a flush freed the copy's push stream")
+        XCTAssertEqual(coordinator.copyOwnership.bufferedOwner, a)
+    }
+
     /// Paused, the connection is lost and both servers are unreachable:
     /// automatic failover moves Settings to the backup without connecting.
     /// The copies stay those of the server of the session (Play must still

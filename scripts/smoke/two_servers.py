@@ -531,6 +531,29 @@ def p_paused_failover_reaches_nothing(a, b):
     changed = log_lines(since, "Saved copies: now ")
     if changed:
         raise CheckFailed(f"the copies exposed changed during the outage: {changed[0][-120:]}")
+
+    # The same from a cold launch (review 3): nothing has connected this
+    # launch when failover moves Settings to the backup, the offline player
+    # offers the primary's music, and playing it must start the copy.
+    terminate()
+    cold = time.time()
+    smoke.launch_app()
+    wait_log(cold, "switching to backup", timeout=90)
+    time.sleep(5)
+    pressed = time.time()
+    run(["xcrun", "simctl", "spawn", SIM, "notifyutil", "-p", "com.lmsstream.debug.remote.playsaved"], check=True)
+    note("cold launch, both servers unreachable, failover tried: pressed Play saved music")
+    wait_log(pressed - 1, "Offline: playing saved music", timeout=30)
+    # The copy decodes in a moment and the next one is queued behind it:
+    # only a copy that really started gets there.
+    queued = wait_log(pressed - 1, "Offline: queuing the downloaded copy of track", timeout=40)
+    refused = log_lines(pressed - 1, "could not be started")
+    if refused:
+        raise CheckFailed(f"the offered copy did not start: {refused[0][-120:]}")
+    changed = log_lines(pressed - 1, "Saved copies: now none")
+    if changed:
+        raise CheckFailed(f"starting the copy hid the copies: {changed[0][-120:]}")
+    note(f"cold launch: the copy plays, the next is queued: {queued[-1][-80:]}")
     terminate()
 
 

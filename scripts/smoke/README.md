@@ -242,7 +242,8 @@ moved into a server's folder: its first launch, with no network, plays
 nothing, and the queue is downloaded again once the server is verified.
 P: paused, both servers cut with the other LMS as backup: automatic failover
 moves Settings to the backup without connecting, the copies exposed do not
-change, and Play plays the session's saved copies. The script's docstring has the pass criteria. It switches
+change, and Play plays the session's saved copies; then the same from a cold
+launch (nothing connected this launch, "Play saved music"). The script's docstring has the pass criteria. It switches
 servers by preferences and a relaunch, or by the app's own failover; it leaves
 the app on lms-test direct.
 
