@@ -21,7 +21,9 @@ on what ran before. Every wait has a time limit, and so has each scenario
 (LYRPLAY_SCENARIO_TIMEOUT, 1200s).
 
 Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
-    LYRPLAY_FAULT_CTL   fault proxy control URL (http://<LMS host>:9099)
+    LYRPLAY_FAULT_CTL   fault proxy control URL (http://<LMS host>:9099; lane 2: 9097)
+    LYRPLAY_LANE        1 (default) or 2: the rig lane (lane.py). Lane 2's app goes
+                        through its own proxy (9012/3492): LYRPLAY_PROXY=1 for run.sh.
     LYRPLAY_LIFEBOAT=1  the app runs with -Lifeboat 2 (O4 then expects continuous playback)
 
 | ID | Outage | Pass criteria |
@@ -85,6 +87,7 @@ import glob
 import json
 import re
 import shutil
+import shlex
 import os
 import sys
 import time
@@ -93,7 +96,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import smoke  # noqa: E402
 from smoke import CheckFailed, run  # noqa: E402  (run: subprocess with a deadline)
 
-FAULT_CTL = os.environ.get("LYRPLAY_FAULT_CTL", f"http://{smoke.LMS_HOST}:9099")
+FAULT_CTL = smoke.LANE["fault_ctl"]   # this lane's proxy, never another lane's (lane.resolve)
 
 
 def fault(path):
@@ -326,8 +329,20 @@ def o25_mixed_formats(oracle, album_id):
         raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected track {idx} {t:.1f}±8s")
 
 
-SIM_NAME = smoke.SIM_NAME
+SIM_NAME = smoke.SIM_NAME   # main() makes it the UDID (pin_simulator)
 BUNDLE_ID = smoke.BUNDLE_ID
+
+
+def pin_simulator():
+    global SIM_NAME
+    SIM_NAME = smoke.pin_simulator()
+    return SIM_NAME
+
+
+def shot_dir():
+    """Screenshots have fixed names: a folder per lane."""
+    os.makedirs(smoke.LANE["shots"], exist_ok=True)
+    return smoke.LANE["shots"]
 
 
 def press(button):
@@ -1000,7 +1015,7 @@ def paused_then_weak_link(oracle, album_id, new, reopen=False):
         run(["xcrun", "simctl", "launch", SIM_NAME, BUNDLE_ID])
         print("   … LyrPlay in the background 20s, then in front", flush=True)
         time.sleep(12)
-        shot = os.path.join(os.environ.get("LYRPLAY_SHOT_DIR", "/tmp"), "o31-weak-link-opened.png")
+        shot = os.path.join(shot_dir(), "o31-weak-link-opened.png")
         run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", shot])
         print(f"   … screenshot {shot}", flush=True)
     else:
@@ -1050,7 +1065,7 @@ def o23_background_foreground_offline(oracle, album_id):
     run(["xcrun", "simctl", "launch", SIM_NAME, BUNDLE_ID])
     print("   … LyrPlay in front again", flush=True)
     time.sleep(5)
-    shot = os.path.join(os.environ.get("LYRPLAY_SHOT_DIR", "/tmp"), "o23-offline-player.png")
+    shot = os.path.join(shot_dir(), "o23-offline-player.png")
     run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", shot])
     print(f"   … screenshot {shot}", flush=True)
     time.sleep(max(0, 150 - (time.time() - w0)))
@@ -1101,7 +1116,7 @@ def o24_backup_server_offline(oracle, album_id):
         fault("/kill?scope=http")
         fault("/outage?secs=150&after=drop")
         print("   … outage 150s (after=drop)", flush=True)
-        shots = os.environ.get("LYRPLAY_SHOT_DIR", "/tmp")
+        shots = shot_dir()
         for i, at in enumerate((25, 45, 65, 85, 105, 125)):
             time.sleep(max(0, at - (time.time() - w0)))
             path = os.path.join(shots, f"o24-offline-{i}.png")
@@ -1460,7 +1475,7 @@ def p7_next_mid_song(oracle, album_id):
             raise CheckFailed(f"Next: track {s['index']} {s['time']:.1f}s, copy {copies}, streams {streams}")
 
 
-FAKE_PLAYER = os.environ.get("LYRPLAY_FAKE_PLAYER", "02:00:00:00:99:98")
+FAKE_PLAYER = smoke.LANE["fake_mac"]   # one per lane: both lanes' fakes register with the same LMS
 FAKE_HOST = os.environ.get("LYRPLAY_FAKE_HOST", "ser5")   # ssh host next to the LMS
 
 
@@ -1468,11 +1483,13 @@ def p8_sync_group_streams(oracle, album_id):
     # In a sync group (with a fake second player, scripts/smoke/fakeplayer.py)
     # every song streams: a copy would put us out of step with the others.
     here = os.path.dirname(os.path.abspath(__file__))
-    slim_port = int(os.environ.get("LYRPLAY_SLIM_PORT", "3490"))
+    slim_port = smoke.LANE["slim_port"]
+    script = smoke.LANE["fake_script"]   # per lane: the other lane's fake is not ours to overwrite or kill
     ssh = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]   # never a password prompt, never a hung connect
-    run(["scp", "-q", *ssh, os.path.join(here, "fakeplayer.py"), f"{FAKE_HOST}:/tmp/fakeplayer.py"], check=True, timeout=40)
-    run(["ssh", *ssh, FAKE_HOST, f"nohup python3 /tmp/fakeplayer.py --port {slim_port} --mac {FAKE_PLAYER} "
-         "> /tmp/fakeplayer.log 2>&1 < /dev/null &"], check=True, timeout=40)
+    run(["scp", "-q", *ssh, os.path.join(here, "fakeplayer.py"), f"{FAKE_HOST}:{script}"], check=True, timeout=40)
+    run(["ssh", *ssh, FAKE_HOST, f"nohup python3 {script} --port {slim_port} --mac {FAKE_PLAYER} "
+         f"--name {shlex.quote(smoke.LANE['fake_name'])} "
+         f"> {os.path.splitext(script)[0]}.log 2>&1 < /dev/null &"], check=True, timeout=40)
     try:
         deadline = time.time() + 20
         while not any(p.get("playerid") == FAKE_PLAYER and p.get("connected")
@@ -1514,12 +1531,17 @@ def p8_sync_group_streams(oracle, album_id):
             time.sleep(1)
         except Exception:
             pass
-        run(["ssh", *ssh, FAKE_HOST, 'pkill -f "[p]ython3 /tmp/fakeplayer"; true'], timeout=40)
+        # The whole script name and the space after it: "/tmp/fakeplayer" alone
+        # is also the start of the other lane's script.
+        pattern = "[p]ython3 " + script.replace(".", "\\.") + " "
+        run(["ssh", *ssh, FAKE_HOST, f'pkill -f "{pattern}"; true'], timeout=40)
         time.sleep(1)
         oracle.rpc(["client", "forget"], player=FAKE_PLAYER)
 
 
 def transcoders():
+    # Every transcoder in the container, whichever player it serves: P9 runs
+    # under smoke.whole_server so the other lane's songs are not counted.
     # [f]lac: the pattern must not match pgrep's own sh -c command line.
     r = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "ser5",
              'docker exec lms-test sh -c "pgrep -af \\"[f]lac|[o]pusenc|[s]ox|[l]ame\\""'], timeout=40)
@@ -1562,6 +1584,11 @@ def p9_no_transcoder_leak(oracle, album_id):
         raise CheckFailed(f"{copies} of 10 songs from copies, {len(streams)} stream(s)")
     if most > 3 or left > 0:
         raise CheckFailed(f"transcoders pile up: {most} at once, {left} left after stop")
+
+
+def p9_alone(oracle, album_id):
+    with smoke.whole_server("P9 counts every transcoder process in the LMS container"):
+        p9_no_transcoder_leak(oracle, album_id)
 
 
 # Fallback cap when LMS does not report the song's bitrate. The cap must be
@@ -2066,7 +2093,7 @@ SCENARIOS = [
     ("P6", "repeat one/all, shuffle", p6_repeat_and_shuffle),
     ("P7", "Next mid-song, from copy", p7_next_mid_song),
     ("P8", "sync group streams", p8_sync_group_streams),
-    ("P9", "no transcoder leak", p9_no_transcoder_leak),
+    ("P9", "no transcoder leak", p9_alone),   # single-lane: takes the other lane's lock
     # A slow link (bd jbbf, tes3), only when named:
     ("C1", "starved stream rebuffers", c1_starved_stream_rebuffers),
     ("C2", "pause while LMS buffers", c2_pause_while_buffering),
@@ -2099,6 +2126,8 @@ def main():
     table = {sid: (label, fn) for sid, label, fn in SCENARIOS}
     order, fresh, app_log = smoke.parse_args(sys.argv[1:], list(table), DEFAULT)
     import appinfo
+    print(f"lane {smoke.LANE['lane']}: simulator {pin_simulator()}, "
+          f"player {smoke.PLAYER_NAME!r}, fault proxy {FAULT_CTL}")
     appinfo.report(SIM_NAME)
     oracle = smoke.Oracle(smoke.LMS_HOST, smoke.LMS_PORT)
     try:

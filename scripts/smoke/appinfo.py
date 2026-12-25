@@ -11,10 +11,11 @@ and the simulator runs whatever was installed last. So:
   * smoke.py / outage.py print at start what is installed in the simulator and
     warn loudly when that is not a build of this checkout as it is now (`report`).
 
-    appinfo.py dd [name]              this checkout's DerivedData folder (name: smoke, layout)
+    appinfo.py dd [name]              this checkout's DerivedData folder (name: smoke, layout;
+                                      default: the lane's, smoke or smoke-lane2)
     appinfo.py stamp <.app>           record a build run.sh just made from this checkout
     appinfo.py stamp --prebuilt <.app>   record an explicit LYRPLAY_APP_PATH bundle (source unknown)
-    appinfo.py report [simulator]     what is installed, and whether it matches
+    appinfo.py report [simulator]     what is installed, and whether it matches (default: the lane's simulator)
 
 The source state ignores scripts/, docs/ and *.md: editing the rig does not
 make an app build stale.
@@ -165,11 +166,14 @@ def report(sim="booted"):
 
 def main(argv):
     if argv[:1] == ["dd"]:
-        print(default_dd(name=argv[1] if len(argv) > 1 else "smoke"))
+        # No name: this lane's build folder (lane 1: "smoke", as before lanes).
+        import lane
+        print(default_dd(name=argv[1] if len(argv) > 1 else lane.resolve()["dd"]))
     elif argv[:1] == ["stamp"] and len(argv) in (2, 3):
         stamp(argv[-1], prebuilt="--prebuilt" in argv[1:-1])
     elif argv[:1] == ["report"]:
-        return 0 if report(*argv[1:2]) else 3
+        import lane   # no simulator named: this lane's, by UDID (two lanes = two booted simulators)
+        return 0 if report(argv[1] if len(argv) > 1 else lane.udid()) else 3
     else:
         print(__doc__)
         return 2
