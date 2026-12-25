@@ -11,7 +11,7 @@
 // saved for, under a key of its own next to the value (`…_owner`). A read
 // returns the value with that owner. NOTHING decides from the owner yet: a
 // read whose owner is not the current connection's server is only logged
-// ("🧭 Recovery owner"), so the rig can count what part 4 will refuse.
+// ("🏷️ Recovery owner"), so the rig can count what part 4 will refuse.
 //
 // What comes next has one place to go:
 //   - part 4 refuses a read whose owner is another server (`read`) and ties
@@ -311,7 +311,7 @@ final class RecoveryStore {
         lock.unlock()
         guard !repeated else { return }
         os_log(.default, log: logger,
-               "🧭 Recovery owner: %{public}s saved for %{public}s, read for %{public}s → %{public}s (not enforced; %{public}s)",
+               "🏷️ Recovery owner: %{public}s saved for %{public}s, read for %{public}s → %{public}s (not enforced; %{public}s)",
                field.key, was, now, verdict.rawValue, site)
     }
 }
