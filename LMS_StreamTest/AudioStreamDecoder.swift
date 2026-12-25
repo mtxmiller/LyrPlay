@@ -1244,6 +1244,7 @@ class AudioStreamDecoder {
             if let openToken = openToken, !supersededBeforeOpen {
                 openInFlight = (generation, openToken)
             }
+            let markEpoch = supersededMarkEpoch  // the connection this open's request goes out on
             stateLock.unlock()
             guard !supersededBeforeOpen else {
                 os_log(.info, log: logger, "⏭️ Superseded before the open - not requesting %{public}s", url.maskingURLCredentials)
@@ -1265,13 +1266,14 @@ class AudioStreamDecoder {
             stateLock.lock()
             openInFlight = nil
             if generation == decodeGeneration {
-                lostStreamToSupersededOpen = decoderStream == 0 && Self.openLostStreamToSupersededOpen(
-                    error: createError, wasGaplessStart: isNewTrack,
-                    openBegan: openBegan, supersededOpenEnded: supersededOpenEndedAt)
+                lostStreamToSupersededOpen = decoderStream == 0 && markEpoch == supersededMarkEpoch
+                    && Self.openLostStreamToSupersededOpen(
+                        error: createError, wasGaplessStart: isNewTrack,
+                        openBegan: openBegan, supersededOpenEnded: supersededOpenEndedAt)
                 supersededOpenEndedAt = nil
-            } else {
+            } else if markEpoch == supersededMarkEpoch {
                 supersededOpenEndedAt = ProcessInfo.processInfo.systemUptime
-            }
+            }  // else: it began on a connection that has dropped since
             stateLock.unlock()
         }
 
@@ -1649,12 +1651,19 @@ class AudioStreamDecoder {
     /// the superseded connection at once, but a request already on the wire
     /// can still be answered first. Guarded by stateLock. bd 92bz.30
     private var supersededOpenEndedAt: TimeInterval?
+    /// Bumped when the connection to LMS drops (forgetSupersededOpen): the
+    /// mark belongs to one connection. Guarded by stateLock.
+    private var supersededMarkEpoch = 0
 
     /// The connection to LMS dropped: an open after the reconnect is another
     /// session's, not the one a superseded open could have taken a stream from.
+    /// Decoding goes on across a disconnect, so an open that began before it
+    /// may come back after it: it neither leaves the mark nor reads it
+    /// (supersededMarkEpoch).
     func forgetSupersededOpen() {
         stateLock.lock()
         supersededOpenEndedAt = nil
+        supersededMarkEpoch += 1
         stateLock.unlock()
     }
 

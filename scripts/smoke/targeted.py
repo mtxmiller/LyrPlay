@@ -321,7 +321,8 @@ def t6(oracle):
         raise CheckFailed("STMn was sent for a playable track")
     advanced_from_zero(samples, 2)
     end_of_playlist(oracle, mark, samples)
-    failed, asked = count(lines, "Decoder stream creation failed"), count(lines, REREQUEST)
+    # 41 = BASS_ERROR_FILEFORM on the open for track 3; a cancelled open is 51.
+    failed, asked = count(lines, "Decoder stream creation failed: 41"), count(lines, REREQUEST)
     print(f"   track 3's open lost its stream: {'yes' if failed else 'no'}; "
           f"cancelled opens {count(lines, CANCELLED)}, re-requests {asked}", flush=True)
 

@@ -366,6 +366,45 @@ final class DecoderGenerationGuardTests {
         }
     }
 
+    /// Decoding goes on across a disconnect: an open superseded before it that
+    /// comes back around it leaves no mark for the next connection's opens.
+    @Test func aSupersededOpenFromBeforeADisconnectLeavesNoMark() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())
+            decoder.stopDecoding()                     // superseded and cancelled: on its way back
+            decoder.forgetSupersededOpen()             // the connection drops, before or after it lands
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")
+            #expect(await current.waitForRequest())
+            current.answerAndHangUp()
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 0)
+        }
+    }
+
+    /// Nor does an open that began before the disconnect read the mark after it.
+    @Test func anOpenFromBeforeADisconnectIsNotCalledALostStream() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())
+            decoder.stopDecoding()
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")
+            #expect(await current.waitForRequest())    // the superseded open is back: the mark is set
+            decoder.forgetSupersededOpen()             // the connection drops while this open waits
+            current.answerAndHangUp()
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 0)
+        }
+    }
+
     @Test func anOpenThatFailsOnItsOwnIsTheSongsFault() async throws {
         try await scenario {
             let (decoder, recorder) = makeDecoder()
