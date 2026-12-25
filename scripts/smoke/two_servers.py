@@ -538,22 +538,38 @@ def p_paused_failover_reaches_nothing(a, b):
     terminate()
     cold = time.time()
     smoke.launch_app()
-    wait_log(cold, "switching to backup", timeout=90)
-    time.sleep(5)
-    pressed = time.time()
+    # Failover alternates every few seconds while nothing connects: press
+    # while Settings are on the backup (right after a switch to it).
+    deadline, pressed = time.time() + 120, None
+    while time.time() < deadline and pressed is None:
+        moves = log_lines(cold, "attempts - ")   # "switching to backup" / "falling back to primary"
+        # (not the first seconds: the app offers saved music once the server has been unreachable for 8 s)
+        if (time.time() - cold > 15 and moves and "switching to backup" in moves[-1]
+                and time.time() - log_time(moves[-1]) < 2.5):
+            pressed = time.time()
+        else:
+            time.sleep(0.5)
+    if pressed is None:
+        raise CheckFailed("no moment right after a failover to the backup was caught")
     run(["xcrun", "simctl", "spawn", SIM, "notifyutil", "-p", "com.lmsstream.debug.remote.playsaved"], check=True)
+    time.sleep(1)
+    if "switching to backup" not in log_lines(cold, "attempts - ")[-1]:
+        raise CheckFailed("Settings moved back to the primary before the press: not the case under test")
     note("cold launch, both servers unreachable, failover tried: pressed Play saved music")
     wait_log(pressed - 1, "Offline: playing saved music", timeout=30)
-    # The copy decodes in a moment and the next one is queued behind it:
-    # only a copy that really started gets there.
-    queued = wait_log(pressed - 1, "Offline: queuing the downloaded copy of track", timeout=40)
+    # The decoder opened a file in the primary's folder and playback began
+    # (.info lines: still in the log's memory this soon).
+    opened = [l for l in wait_log(pressed - 1, "Starting decoder for", timeout=30) if f"Lifeboat/{a.uuid}/" in l]
+    if not opened:
+        raise CheckFailed("what started is not a copy from the primary's folder")
+    wait_log(pressed - 1, "Push stream playback started", timeout=20)
     refused = log_lines(pressed - 1, "could not be started")
     if refused:
         raise CheckFailed(f"the offered copy did not start: {refused[0][-120:]}")
     changed = log_lines(pressed - 1, "Saved copies: now none")
     if changed:
         raise CheckFailed(f"starting the copy hid the copies: {changed[0][-120:]}")
-    note(f"cold launch: the copy plays, the next is queued: {queued[-1][-80:]}")
+    note(f"cold launch: the copy plays: {opened[-1][-70:]}")
     terminate()
 
 
