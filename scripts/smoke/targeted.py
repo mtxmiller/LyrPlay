@@ -8,7 +8,8 @@ T2..T6 start on a long 44.1 kHz song 50 s before its end, so its stream is
 fully delivered seconds before its decode ends and the 96 kHz song is asked for.
 T2  the 96 kHz stream's request held by the fault proxy for 6 s, then served.
 T3  the 96 kHz stream's answer slowed (1 kbit/s cap while its first bytes pass),
-    skip to track 3 meanwhile: the superseded open succeeds at 96 kHz and must not be kept.
+    skip to track 3 meanwhile: the superseded open is cancelled, or, if it had
+    already succeeded at 96 kHz, must not be kept.
 T4  the 96 kHz request stranded (never answered): the open times out, a current error; LMS moves on.
 T5  as T4, with a skip to track 3 and the stranded connection reset: a superseded error, not reported.
 T6  the 96 kHz request held, skip to track 3 (the app cancels the held open),
@@ -244,7 +245,7 @@ def t3(oracle):
     print("   " + summary(samples), flush=True)
     lines = log_lines(mark)
     print(f"   decoder opens (seconds, outcome): {open_times(lines)}", flush=True)
-    show(lines, "DEFERRING track start", "superseded", "STARTING DEFERRED TRACK", "Deferred track started",
+    show(lines, "DEFERRING track start", "uperseded", "STARTING DEFERRED TRACK", "Deferred track started",
          "Decoder stream creation failed", "Stream open failed")
     if played_seconds(samples, 1) > 0:
         raise CheckFailed("LMS showed the skipped track playing")
@@ -253,9 +254,11 @@ def t3(oracle):
     for needle in ("STARTING DEFERRED TRACK", "Deferred track started"):
         if count(lines, needle):
             raise CheckFailed(f"app log has {needle!r}: the skipped track was started")
-    if not count(lines, "Deferred start superseded"):
-        raise CheckFailed("the superseded open did not return a 96 kHz stream (no 'Deferred start superseded' "
-                          "in the app log): this run did not reach the guard")
+    # The skip cancels the open (BASS_StreamCancel, bd 92bz.30); one that had
+    # already returned its 96 kHz stream is dropped by the generation guard.
+    if not count(lines, "Deferred start superseded") and not count(lines, CANCELLED):
+        raise CheckFailed("the 96 kHz open was neither cancelled nor dropped as superseded "
+                          "(no 'Deferred start superseded', no cancel in the app log): this run did not reach the case")
 
 
 def t4(oracle):
