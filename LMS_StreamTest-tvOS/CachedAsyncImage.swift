@@ -49,16 +49,45 @@ struct CachedAsyncImage<Placeholder: View>: View {
         }
         // Genuine miss — drop any stale image, fetch, decode, cache.
         image = nil
-        do {
+        let loaded = await SharedImageFetch.image(for: url) {
             let artwork = ArtworkRequest(url: url)
-            let (data, _) = try await artwork.session.data(for: artwork.request, delegate: artwork.redirectGuard)
-            guard !Task.isCancelled, let decoded = UIImage(data: data) else { return }
-            ImageCache.shared.setObject(decoded, forKey: url as NSURL)
-            image = decoded
-        } catch {
             // Transient failure — placeholder stays; recovers on the next
             // remount via `.task(id:)`.
+            guard let (data, _) = try? await artwork.session.data(for: artwork.request, delegate: artwork.redirectGuard),
+                  !Task.isCancelled, let decoded = UIImage(data: data) else { return nil }
+            ImageCache.shared.setObject(decoded, forKey: url as NSURL)
+            return decoded
         }
+        guard !Task.isCancelled else { return }
+        image = loaded
+    }
+}
+
+/// One request per URL at a time. An album's rows appear together and all want
+/// the same cover before the first reply is cached: the first row fetches it,
+/// the others wait for that reply. If it fails they ask once more, together, so
+/// one dropped reply does not leave the whole album without a cover.
+@MainActor
+enum SharedImageFetch {
+    private static var running: [URL: Task<UIImage?, Never>] = [:]
+
+    static func image(for url: URL, fetch: @escaping @MainActor () async -> UIImage?) async -> UIImage? {
+        var failures = 0
+        while !Task.isCancelled && failures < 2 {
+            guard let shared = running[url] else {
+                let task = Task {
+                    defer { running[url] = nil }
+                    return await fetch()
+                }
+                running[url] = task
+                // The row that fetches scrolled away: stop, as before.
+                return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            }
+            if let image = await shared.value { return image }
+            // Cancelled by its own row is not a failure.
+            if !shared.isCancelled { failures += 1 }
+        }
+        return nil
     }
 }
 
