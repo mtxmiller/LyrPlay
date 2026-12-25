@@ -478,10 +478,11 @@ final class LifeboatCache {
                 try? files.removeItem(at: from)
             }
         }
-        // What FLAC streams as was learned under the old name.
+        // What FLAC streams as was learned under the old name: it is what
+        // the adopted copies were saved as.
         var learned = learnedFlacVariants()
         if let old = learned.removeValue(forKey: mine) {
-            if learned[identity.uuid] == nil { learned[identity.uuid] = old }
+            learned[identity.uuid] = old
             defaults.set(learned, forKey: Self.learnedFlacVariantsKey)
         }
         os_log(.default, log: logger, "🛟 Adopted %d files saved by an earlier version as server %{public}s's",

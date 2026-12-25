@@ -203,8 +203,10 @@ def note(text):
     print(f"   … {text}", flush=True)
 
 
-def plays_its_own_song(server, other, track_id, since):
-    """`server` plays ITS track `track_id` as a stream: its title and duration, a stream request through its proxy."""
+def plays_its_own_song(server, other, track_id, since, switched):
+    """`server` plays ITS track `track_id`: its title and duration, and the
+    audio came from it: a stream through its proxy, or a copy the app
+    downloaded through its proxy since it switched to this server."""
     o = server.oracle
     o.wait_until_advancing(timeout=20)
     status = o.rpc(["status", "-", 1, "tags:d"], o.player_id)
@@ -220,11 +222,13 @@ def plays_its_own_song(server, other, track_id, since):
         raise CheckFailed("the two servers' tracks are not different enough to tell apart")
     streams = server.requests(since, "GET /stream")
     played = log_lines(since, "Playing the saved copy")
-    note(f"stream requests through {server.name}'s proxy: {len(streams)}; 'Playing the saved copy' lines: {len(played)}")
-    if not streams:
-        raise CheckFailed(f"no stream request through {server.name}'s proxy: the song did not come from the server")
-    if played:
-        raise CheckFailed(f"a saved copy played on {server.name} right after the switch: {played[0][-120:]}")
+    own = server.requests(switched, f"GET /music/{track_id}/download")
+    note(f"stream requests through {server.name}'s proxy: {len(streams)}; 'Playing the saved copy' lines: {len(played)}; "
+         f"its own download of id {track_id} since the switch: {len(own)}")
+    if played and not own:
+        raise CheckFailed(f"a saved copy played on {server.name} that was not downloaded from it: {played[0][-120:]}")
+    if not streams and not played:
+        raise CheckFailed(f"neither a stream through {server.name}'s proxy nor a copy: where did the song come from?")
     o.assert_time_advancing()
 
 
@@ -317,7 +321,9 @@ def d_switch_servers(a, b):
     note(f"after the switch to {b.name}: folders {folders()}")
     started = time.time()
     load(b)
-    plays_its_own_song(b, a, IDS[0], started)
+    plays_its_own_song(b, a, IDS[0], started, since)
+    if not b.requests(started, "GET /stream"):
+        raise CheckFailed(f"{b.name} has no copies yet: its first song must be a stream")
     cut_and_land(b)
     exposed = log_lines(since, f"Saved copies: now {a.uuid}")
     if exposed or a.uuid in folders():
@@ -334,6 +340,10 @@ def f_failover_to_another_lms(a, b):
     folder = os.path.join(cache_root(), a.uuid)
     before = fingerprint(wait_copies(folder))
     a.oracle.player_rpc(["stop"])
+    try:   # nothing queued on the backup: its first song there has no copy yet
+        b.oracle.rpc(["playlist", "clear"], a.oracle.player_id)
+    except OSError:
+        pass
     time.sleep(3)
     since = time.time()
     a.fault("/kill")
@@ -348,7 +358,7 @@ def f_failover_to_another_lms(a, b):
     note(f"on the backup: folders {folders()} (the primary's kept)")
     started = time.time()
     load(b)
-    plays_its_own_song(b, a, IDS[0], started)
+    plays_its_own_song(b, a, IDS[0], started, since)
     cut_and_land(b)
     exposed = log_lines(since, f"Saved copies: now {a.uuid}")
     if exposed:
@@ -383,7 +393,17 @@ def a_adoption(a, b):
     launch(a)
     load(a)
     root = cache_root()
+    # The base build saves originals on a guess and replaces them once the
+    # first stream has said what FLAC becomes: wait until its copies stand.
     before = fingerprint(wait_copies(root))
+    for _ in range(12):
+        time.sleep(8)
+        now = fingerprint(wait_copies(root))
+        if now == before and len(glob.glob(os.path.join(root, "*.audio"))) == len(IDS):
+            break
+        before = now
+    else:
+        raise CheckFailed("the base build's copies never settled")
     note(f"the base build saved {sorted(v[2] for v in before.values())} flat in Lifeboat/")
     a.oracle.player_rpc(["stop"])
     terminate()
@@ -420,7 +440,9 @@ def a_adoption(a, b):
     launch(b)
     started = time.time()
     load(b)
-    plays_its_own_song(b, a, IDS[0], started)
+    plays_its_own_song(b, a, IDS[0], started, since)
+    if a.uuid in folders():
+        raise CheckFailed(f"{a.name}'s adopted copies are still there on {b.name}: {folders()}")
     b.oracle.player_rpc(["stop"])
 
 
