@@ -132,6 +132,8 @@
 				PlaylistModels.swift,
 				PurchaseManager.swift,
 				ServerDiscoveryManager.swift,
+				ServerIdentity.swift,
+				ServerIdentityProbe.swift,
 				SettingsManager.swift,
 				SimpleTimeTracker.swift,
 				SlimProtoClient.swift,

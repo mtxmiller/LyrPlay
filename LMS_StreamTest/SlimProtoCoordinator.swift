@@ -660,6 +660,18 @@ class SlimProtoCoordinator: ObservableObject {
     /// Asks LMS to stream a song again after a superseded request took its
     /// stream. Main thread only.
     private lazy var streamRerequest = makeStreamRerequest()
+    /// Address → LMS uuid, kept across launches (bd 92bz.3). Nothing reads it yet.
+    let serverIdentityStore = ServerIdentityStore()
+    /// What the probe of a connection found: see `verifiedServerIdentity`.
+    struct ConnectionIdentity: Equatable {
+        let token: ServerIdentityProbe.Token
+        let identity: ServerIdentity
+        /// The LMS listed our player as connected: web and SlimProto reach the same server.
+        let verified: Bool
+    }
+    private var connectionIdentity: ConnectionIdentity?
+    /// Asks the LMS behind each new connection for its uuid. Main thread only.
+    private lazy var serverIdentityProbe = makeServerIdentityProbe()
     /// The STMd of a copy queued behind the playing song waits until that copy
     /// plays: at most one song queued behind the playing one.
     private var copyDecodeEndHeld = false
@@ -2013,6 +2025,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         prioritizeNativeOneShot = nil
         serverReplayGainMode = nil
         startQueueWatch()
+        serverIdentityProbe.start()
 
         // UNIFIED RECOVERY: Handle based on trigger type (LMS_StreamTest-6lb)
         // This replaces separate recovery calls in ContentView and sendLockScreenCommand
@@ -2042,6 +2055,8 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         os_log(.info, log: logger, "🔌 Connection lost")
         streamConnectionEpoch += 1
         streamRerequest.void()  // the failed open belonged to this connection
+        serverIdentityProbe.cancel()
+        connectionIdentity = nil
         audioManager.forgetSupersededStreamOpen()
         serverUnreachableSince = serverUnreachableSince ?? Date()
         // Copies riding out a dead command channel: now a plain outage, and the
@@ -3138,6 +3153,113 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             requestRestart: request(["time", "+0"]),
             reportFailedOpen: { [weak self] in self?.sendTrackDecodeError() },
             after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }))
+    }
+
+    // MARK: - Server identity (bd 92bz.3, part 1 of 4: recorded and logged, nothing decides from it)
+
+    /// The connection as it is now: what a probe reply and a stored identity
+    /// are compared with. nil when Settings name another server than the
+    /// socket was opened to (and before the first connection attempt).
+    var serverConnectionToken: ServerIdentityProbe.Token? {
+        ServerIdentityProbe.Token.current(
+            connectionEpoch: streamConnectionEpoch, socket: client.socketServer,
+            settings: ServerIdentityProbe.Target(host: settings.activeServerHost, webPort: settings.activeServerWebPort,
+                                                 slimProtoPort: settings.activeServerSlimProtoPort,
+                                                 webUseHTTPS: settings.activeServerWebUseHTTPS))
+    }
+
+    /// The LMS on the current connection, once it has answered `serverstatus`
+    /// on this connection and listed our player as connected. nil before that,
+    /// after a disconnect or a change of server, and when the server could not
+    /// be asked (password without a login, no answer).
+    var verifiedServerIdentity: ServerIdentity? {
+        guard let found = connectionIdentity, found.verified, found.token == serverConnectionToken else { return nil }
+        return found.identity
+    }
+
+    /// The identity the current connection's web port answered with, verified
+    /// or not (not verified: the server does not list our player as connected).
+    var currentConnectionIdentity: ConnectionIdentity? {
+        guard let found = connectionIdentity, found.token == serverConnectionToken else { return nil }
+        return found
+    }
+
+    private func makeServerIdentityProbe() -> ServerIdentityProbe {
+        ServerIdentityProbe(environment: ServerIdentityProbe.Environment(
+            token: { [unowned self] in self.serverConnectionToken },
+            playerMAC: { [unowned self] in self.settings.playerMACAddress },
+            send: { [weak self] token, timeout, completion in
+                self?.sendServerIdentityRequest(to: token, timeout: timeout, completion: completion)
+            },
+            schedule: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
+            deliver: { [weak self] token, outcome in self?.applyServerIdentity(outcome, for: token) }))
+    }
+
+    /// `serverstatus 0 999` to the token's server, which is the one Settings
+    /// name (checked here again, so the login and the session are its own).
+    /// Its own request (not sendJSONRPCCommandDirect): the HTTP status and
+    /// the answering URL are needed, and a probe must not count for or
+    /// against the command channel's health.
+    private func sendServerIdentityRequest(to token: ServerIdentityProbe.Token, timeout: TimeInterval,
+                                           completion: @escaping (ServerIdentityProbe.Transport) -> Void) -> ServerIdentityProbeCancellable? {
+        let jsonRPC: [String: Any] = ["id": 1, "method": "slim.request", "params": ["", ServerIdentityProbe.command]]
+        guard token == serverConnectionToken,
+              let url = URL(string: LMSConnections.buildURLString(useHTTPS: token.target.webUseHTTPS, host: token.endpoint.host,
+                                                                  port: token.endpoint.webPort, path: "/jsonrpc.js")),
+              let body = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
+            DispatchQueue.main.async { completion(ServerIdentityProbe.Transport(statusCode: nil, json: nil)) }
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
+        if let authHeader = settings.generateAuthHeader() {
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = body
+        request.timeoutInterval = timeout
+        let task = URLSession.lms.dataTask(with: request) { data, response, _ in
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            let redirected = response != nil && !ServerIdentityProbe.sameOrigin(asked: url, answered: response?.url)
+            DispatchQueue.main.async {
+                completion(ServerIdentityProbe.Transport(statusCode: statusCode, json: json, redirected: redirected))
+            }
+        }
+        task.resume()
+        return task
+    }
+
+    /// The probe's result for the current connection. Recorded and logged only.
+    private func applyServerIdentity(_ outcome: ServerIdentityProbe.Outcome, for token: ServerIdentityProbe.Token) {
+        guard token == serverConnectionToken else { return }  // the probe checked; a second look costs nothing
+        switch outcome {
+        case .identified(let reply):
+            connectionIdentity = ConnectionIdentity(token: token, identity: reply.identity, verified: reply.verified)
+            guard reply.verified else {
+                // The address is not recorded as this LMS: the SlimProto port may lead elsewhere.
+                os_log(.default, log: logger,
+                       "🪪 Server identity %{public}s at %{public}s NOT verified - our player is %{public}s there (connection %d)",
+                       reply.identity.uuid, token.endpoint.logDescription,
+                       reply.player == .notListed ? "not listed" : "listed, not connected", token.connectionEpoch)
+                return
+            }
+            let alias: String
+            switch serverIdentityStore.record(reply.identity, for: token.endpoint) {
+            case .new: alias = "new address"
+            case .unchanged: alias = "known address"
+            case .changed(let old): alias = "address was \(old.uuid)"
+            }
+            os_log(.default, log: logger,
+                   "🪪 Server identity %{public}s at %{public}s verified - our player is connected (%{public}s, connection %d)",
+                   reply.identity.uuid, token.endpoint.logDescription, alias, token.connectionEpoch)
+        case .unknown(let why):
+            connectionIdentity = nil
+            os_log(.default, log: logger, "🪪 Server identity unknown at %{public}s - %{public}s (connection %d)",
+                   token.endpoint.logDescription, why == .unauthorized ? "the server asks for a login (401)" : "no usable answer",
+                   token.connectionEpoch)
+        }
     }
 
     /// Send STMu when the output buffer drains after a natural decode completion —
