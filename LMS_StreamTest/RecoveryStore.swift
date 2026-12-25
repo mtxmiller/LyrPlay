@@ -32,9 +32,9 @@
 //       before this did (a slow or refused identity request never costs a
 //       single-server user the resume);
 //       the address is recorded as another LMS → not used;
-//       nothing is known either way → used while there is no connection or
-//       the answer is still awaited (`awaitingAnswer`). Once a connection
-//       is up and the wait is over it is not used, but it is UNDECIDED
+//       nothing is known either way → used only while there is no
+//       connection (nothing can be sent then). On a connection it is not
+//       used, also not while the web port is being asked: it is UNDECIDED
 //       (`hasUndecidedPosition`): it may well be this server's, and the
 //       coordinator keeps asking which LMS this is and resumes when it says.
 //   - a set with no owner (saved by a build that recorded none) is used
@@ -337,7 +337,9 @@ final class RecoveryStore {
             switch self {
             case .same, .provisional, .unknownOwner: return true
             case .other: return false
-            case .cannotTell: return !reader.connected || reader.awaitingAnswer
+            // Connected: never, also not while the web port is being asked
+            // (the answer decides, and until then no command may use it).
+            case .cannotTell: return !reader.connected
             }
         }
     }

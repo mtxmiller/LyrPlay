@@ -358,8 +358,18 @@ class SlimProtoCoordinator: ObservableObject {
         let serverState: String?
         let since: Date
         var asks = 0
+        /// Which intent this is: anything that ends it sets the pending
+        /// resume to nil (or to another one), up to the moment its jump is sent.
+        var intent = 0
+        /// The save it restores (`ResumeUnit.revision`), from when the
+        /// server said which LMS it is; nil before.
+        var revision: Int?
     }
     private(set) var silentResumeAwaitingIdentity: PendingSilentResume?
+    private var silentResumeIntents = 0
+    /// The recovery that a pending resume started (its generation): its
+    /// jump is only sent while that intent still stands.
+    private var resumeRecovery: (generation: Int, intent: Int)?
     static var pendingResumeLifetime: TimeInterval = 60
     /// The player's state on the server as the last silent recovery found it.
     private var silentPreflightServerState: String?
@@ -1783,6 +1793,10 @@ class SlimProtoCoordinator: ObservableObject {
     /// `serverWaitInterval`, up to `serverWaitAttempts` times (10s).
     static let serverWaitInterval: TimeInterval = 0.25
     static let serverWaitAttempts = 40
+    /// How long a play waits for the server to say which LMS it is.
+    static let identityWaitForPlay: TimeInterval = 10
+    /// A play waits for the server's identity until then (one wait at a time).
+    private var playIdentityWaitUntil: Date?
 
     /// `landPausedEvenIfPlaying`: a silent recovery lands paused even when LMS
     /// says it's playing (it only "plays" because it never got our offline
@@ -1790,7 +1804,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// shared flag: LMS's own strm s can arrive (on the socket queue) between
     /// the request and the status reply (rig O20, 2026-10-19).
     func performPlaylistRecovery(shouldPlay: Bool = true, serverWaitAttempt: Int = 0,
-                                 landPausedEvenIfPlaying: Bool = false) {
+                                 landPausedEvenIfPlaying: Bool = false, resuming: Int? = nil) {
         // Check-and-set must happen on the same queue that clears the lock (main).
         // The old recoveryQueue hop didn't serialize against main-thread clears, so
         // two near-simultaneous triggers could both pass the guard and interleave
@@ -1841,13 +1855,23 @@ class SlimProtoCoordinator: ObservableObject {
             // whole queue (see serverHeardRecently). And only once it is known
             // whose saved position this is (see savedPositionWaitsForServer).
             let heard = self.serverHeardRecently
-            // Only the server's identity is missing, and a play has waited
-            // for it as long as it may: it goes ahead as a plain play.
-            let identityWaitRanOut = heard && shouldPlay && serverWaitAttempt >= Self.serverWaitAttempts
-                && self.recoveryCommandsReachThisConnectionsServer && !RecoveryStore.shared.hasTimestamp().value
+            // A play that waits only for the server's identity: one wait at
+            // a time (Play pressed again joins it), until `identityWaitForPlay`
+            // is over. Then it goes ahead: with the position if it may be
+            // used here by then, else as a plain play.
+            let playWaitsForIdentity = heard && shouldPlay && self.recoveryCommandsReachThisConnectionsServer
+            if playWaitsForIdentity, serverWaitAttempt == 0, let until = self.playIdentityWaitUntil, until > Date() {
+                os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ A play already waits for the server's identity - this one joins it")
+                return
+            }
+            let identityWaitRanOut = playWaitsForIdentity && (self.playIdentityWaitUntil.map { Date() >= $0 } ?? false)
             if !identityWaitRanOut && (!heard || self.savedPositionWaitsForServer(shouldPlay: shouldPlay)) {
                 // LMS answers HELO within milliseconds, so check often; same 10s cap as before.
-                if serverWaitAttempt < Self.serverWaitAttempts {
+                if serverWaitAttempt < Self.serverWaitAttempts || playWaitsForIdentity {
+                    if playWaitsForIdentity && self.playIdentityWaitUntil == nil {
+                        self.playIdentityWaitUntil = Date().addingTimeInterval(Self.identityWaitForPlay)
+                    }
+                    let waitUntil = self.playIdentityWaitUntil
                     if serverWaitAttempt == 0 {
                         os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ %{public}s - waiting (up to %.0fs)",
                                heard ? "Which server this is has not been answered yet" : "Server not heard on this connection yet",
@@ -1883,14 +1907,16 @@ class SlimProtoCoordinator: ObservableObject {
                         // Copies took over during the wait (bd kpu0): the lifeboat jump
                         // moves LMS. (A wait that is the lifeboat jump's own goes on.)
                         let holdAsNeeded = heard ? self.outageHoldActive == holdAtWait && self.userPauseIntent == pauseAtWait
+                                                     && self.playIdentityWaitUntil == waitUntil
                                                  : self.outageHoldActive
                         guard !shouldPlay || (self.lastConnectedAt == connectionStamp && holdAsNeeded
                                               && (copiesOwnedAtWait || !self.offlinePlaybackOwnsRecovery)) else {
                             os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ Dropping stale wait (connection changed or playback started)")
+                            if self.playIdentityWaitUntil == waitUntil { self.playIdentityWaitUntil = nil }
                             return
                         }
                         self.performPlaylistRecovery(shouldPlay: shouldPlay, serverWaitAttempt: serverWaitAttempt + 1,
-                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying)
+                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming)
                     }
                     return
                 }
@@ -1906,6 +1932,8 @@ class SlimProtoCoordinator: ObservableObject {
             }
             if !shouldPlay {
                 self.silentRecoveryWaiting = false
+            } else {
+                self.playIdentityWaitUntil = nil
             }
 
             // LMS restarts a known playing client by itself on reconnect, and
@@ -1944,6 +1972,7 @@ class SlimProtoCoordinator: ObservableObject {
                 self.silentPauseResendCancelled = false
             }
             self.recoveryGeneration += 1
+            self.resumeRecovery = resuming.map { (self.recoveryGeneration, $0) }
             os_log(.error, log: self.logger, "[APP-RECOVERY] 🔒 PLAYLIST RECOVERY STARTED (shouldPlay: %{public}s, gen %d)", shouldPlay ? "YES" : "NO", self.recoveryGeneration)
 
             guard !shouldPlay else {
@@ -2165,7 +2194,8 @@ class SlimProtoCoordinator: ObservableObject {
             os_log(.error, log: logger, "[APP-RECOVERY] 🔄 No recovery data - using simple %{public}s command", shouldPlay ? "play" : "pause")
             // A resume that waits for the server's identity sends it no pause of its own meanwhile.
             let waits = keepSilentResumeIfAPositionIsUndecided(shouldPlay: shouldPlay, landPausedEvenIfPlaying: landPausedEvenIfPlaying)
-            finishRecoveryWithoutJump(shouldPlay: shouldPlay, pauseOnServer: !waits)
+            // (Only when nothing arrived on this connection that could be playing.)
+            finishRecoveryWithoutJump(shouldPlay: shouldPlay, pauseOnServer: !waits || serverStartedStreamSinceConnect)
             return
         }
         if isAudibleRetry {
@@ -2183,9 +2213,25 @@ class SlimProtoCoordinator: ObservableObject {
 
         // Immediately before the jump: still this server's position, and
         // commands still reach the server it was read for (review finding 2).
-        guard jumpMayGoOut(for: operation) else {
+        // A recovery that a pending resume started: only while that intent
+        // stands, for the save it was for (review round 3, B3).
+        if let resume = resumeRecovery, resume.generation == generation {
+            let pending = silentResumeAwaitingIdentity
+            guard let pending = pending, pending.intent == resume.intent, pendingResumeStands(pending),
+                  pending.revision == operation.revision else {
+                os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The resume that waited for the server's identity was ended before its jump - nothing is restored")
+                if pending?.intent == resume.intent { silentResumeAwaitingIdentity = nil }
+                isRecoveryInProgress = false
+                settleSilentRecoveryAudio(reason: "pending resume ended", pauseOnServer: false)
+                return
+            }
+        }
+        // And the position read is still the one this server's set holds,
+        // usable here now (an outage's kept target is its own).
+        let unit = RecoveryStore.shared.resumeUnit()
+        guard isAudibleRetry || (unit.hasTimestamp && unit.revision == operation.revision), jumpMayGoOut(for: operation) else {
             suspendRecoveryBeforeJump(shouldPlay: shouldPlay, landPausedEvenIfPlaying: landPausedEvenIfPlaying,
-                                      why: "the server it was read for is not the one commands reach now")
+                                      why: "the position, or the server it was read for, is not the one to use now")
             return
         }
         recoverySuspensions = 0
@@ -2340,7 +2386,8 @@ class SlimProtoCoordinator: ObservableObject {
         silentResumeAwaitingIdentity = PendingSilentResume(
             session: currentSessionEpoch, connection: streamConnectionEpoch, destination: settingsTarget?.endpoint,
             landPausedEvenIfPlaying: landPausedEvenIfPlaying, serverState: before?.serverState ?? silentPreflightServerState,
-            since: before?.since ?? Date(), asks: before?.asks ?? 0)
+            since: before?.since ?? Date(), asks: before?.asks ?? 0, intent: before?.intent ?? silentResumeIntents + 1)
+        silentResumeIntents = max(silentResumeIntents, silentResumeAwaitingIdentity?.intent ?? 0)
         os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ A saved position may be this server's, which has not said which LMS it is - no blind jump; it is restored when it says")
         if before == nil { askIdentityForUndecidedPositionLater() }
         return true
@@ -2368,19 +2415,16 @@ class SlimProtoCoordinator: ObservableObject {
     /// position is used here): a silent resume that waited for it runs now,
     /// unless playback is under way by then.
     private func resumeSilentlyIfTheServerIsKnownNow() {
-        guard let pending = silentResumeAwaitingIdentity else { return }
-        // Only what it was made for: this session, connection and address,
-        // not for ever, and not once something else decides about playback.
-        guard pending.session == currentSessionEpoch, pending.connection == streamConnectionEpoch,
-              pending.destination == settingsTarget?.endpoint,
-              Date().timeIntervalSince(pending.since) < Self.pendingResumeLifetime,
-              settings.enableAppOpenRecovery, !offlinePlaybackOwnsRecovery else {
-            os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The resume that waited for the server's identity is over (server, connection or time) - the position stays saved")
+        guard var pending = silentResumeAwaitingIdentity else { return }
+        guard pendingResumeStands(pending) else {
+            os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The resume that waited for the server's identity is over (server, connection, setting or time) - the position stays saved")
             silentResumeAwaitingIdentity = nil
             return
         }
+        guard pending.revision == nil else { return }   // its recheck or its recovery is under way
         let store = RecoveryStore.shared
-        guard store.hasTimestamp().value else {
+        let unit = store.resumeUnit()
+        guard unit.hasTimestamp else {
             if !store.hasUndecidedPosition {
                 // It was another server's after all.
                 silentResumeAwaitingIdentity = nil
@@ -2388,29 +2432,47 @@ class SlimProtoCoordinator: ObservableObject {
             return
         }
         guard recoveryCommandsReachThisConnectionsServer, !isRecoveryInProgress else { return }   // asked again later
-        silentResumeAwaitingIdentity = nil
         guard playbackIsNotUnderWay else {
             os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The saved position is this server's, but playback is under way - left alone")
+            silentResumeAwaitingIdentity = nil
             return
         }
-        // The player on the server is as it was when the resume was put off:
-        // nobody else has played, moved or changed its queue meanwhile.
+        // The intent stays, and can be ended, until its jump is sent. The
+        // player on the server must be as it was when the resume was put
+        // off: nobody else has played, moved or changed its queue meanwhile.
+        pending.revision = unit.revision
+        silentResumeAwaitingIdentity = pending
         let operation = beginRecoveryOperation()
         let status: [String: Any] = ["id": 1, "method": "slim.request", "params": [settings.playerMACAddress, ["status", "-", 1]]]
         sendJSONRPCCommandDirect(status, timeout: 2.0) { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self, self.stillOnItsConnection(operation), self.silentResumeAwaitingIdentity == nil,
-                      !self.isRecoveryInProgress, self.playbackIsNotUnderWay else { return }
+                guard let self = self, self.silentResumeAwaitingIdentity?.intent == pending.intent else { return }   // ended meanwhile
                 let result = response["result"] as? [String: Any]
-                guard let now = Self.serverStateFingerprint(result), result?["mode"] as? String != "play",
-                      pending.serverState == nil || pending.serverState == now else {
-                    os_log(.default, log: self.logger, "[APP-RECOVERY] 🏷️ The saved position is this server's, but the player changed on the server meanwhile - left alone")
+                guard self.pendingResumeStands(pending), self.stillOnItsConnection(operation),
+                      !self.isRecoveryInProgress, self.playbackIsNotUnderWay,
+                      RecoveryStore.shared.resumeUnit().revision == pending.revision,
+                      let now = Self.serverStateFingerprint(result), result?["mode"] as? String != "play",
+                      pending.serverState == now else {
+                    os_log(.default, log: self.logger, "[APP-RECOVERY] 🏷️ The saved position is this server's, but the player, the save or the setting changed meanwhile - left alone")
+                    self.silentResumeAwaitingIdentity = nil
                     return
                 }
                 os_log(.default, log: self.logger, "[APP-RECOVERY] 🏷️ The server said which LMS it is: the saved position is its own - restoring it now")
-                self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: pending.landPausedEvenIfPlaying)
+                self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: pending.landPausedEvenIfPlaying,
+                                             resuming: pending.intent)
             }
         }
+    }
+
+    /// The pending resume is still the one wanted: nothing ended it, and it
+    /// is on the session, connection and address it was made for, within
+    /// its time, with the setting on.
+    private func pendingResumeStands(_ pending: PendingSilentResume) -> Bool {
+        silentResumeAwaitingIdentity?.intent == pending.intent
+            && pending.session == currentSessionEpoch && pending.connection == streamConnectionEpoch
+            && pending.destination == settingsTarget?.endpoint
+            && Date().timeIntervalSince(pending.since) < Self.pendingResumeLifetime
+            && settings.enableAppOpenRecovery && !offlinePlaybackOwnsRecovery
     }
 
     /// Nothing plays, is about to, or is being got back.
@@ -4719,7 +4781,12 @@ extension SlimProtoCoordinator {
             // UNIFIED RECOVERY: Sync track index from server when connected (LMS_StreamTest-6lb)
             // Stale-guarded: a poll response predating a gapless boundary must
             // not rewind the locally-incremented index (bd LMS_StreamTest-433.5.4).
-            if let serverIndex = result["playlist_cur_index"] as? Int {
+            // Not while a saved position waits to be restored (nothing plays):
+            // its index, seconds and time are one target, and the server's
+            // track now is not that target's (review round 3, B1).
+            if RecoveryStore.shared.hasPositionToRestore && audioManager.getPlayerState() != "Playing" {
+                // kept as saved
+            } else if let serverIndex = result["playlist_cur_index"] as? Int {
                 setRecoveryIndexFromServer(serverIndex)
             } else if let serverIndexString = result["playlist_cur_index"] as? String,
                       let serverIndex = Int(serverIndexString) {
@@ -4851,6 +4918,7 @@ extension SlimProtoCoordinator {
         // A user pause/stop ends any attempt to resume playback (bd 6lvg).
         if command.lowercased() == "pause" || command.lowercased() == "stop" {
             endOutageHold(reason: "user \(command.lowercased())")
+            playIdentityWaitUntil = nil
             userPlayUndeliveredSince = nil
             resumeInPlaceCheck = nil
             remotePlayIntent = nil

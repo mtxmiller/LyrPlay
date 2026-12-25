@@ -549,10 +549,11 @@ struct RecoveryStoreTests {
             #expect(decide(.endpoint(there), reader) == .cannotTell)
         }
 
-        // What "cannot tell" means: kept in place while nothing can be asked
-        // or the answer is on its way, not used once a connection is up without one.
+        // What "cannot tell" means: kept in place while nothing can be asked,
+        // not used on a connection, also not while its answer is on its way
+        // (review round 3, B2: a new identity request made it usable again).
         #expect(Decision.cannotTell.applies(to: offline))
-        #expect(Decision.cannotTell.applies(to: waiting))
+        #expect(!Decision.cannotTell.applies(to: waiting))
         #expect(!Decision.cannotTell.applies(to: silent))
         #expect(!Decision.cannotTell.applies(to: answered(a)))
         for reader in [offline, waiting, silent, answered(a)] {
@@ -683,8 +684,10 @@ struct RecoveryStoreTests {
         place.settings = Self.address2                     // same LMS, a new address
         #expect(store.resumeUnit().hasTimestamp)           // nothing can be asked: stays
         place.connect(to: Self.address2)
-        #expect(store.resumeUnit().hasTimestamp)           // asked: stays while the answer is awaited
-        #expect(!store.hasUndecidedPosition)
+        // Asked: not usable while the answer is awaited either (round 3, B2),
+        // but known to be there for whoever waits for the answer.
+        #expect(!store.resumeUnit().hasTimestamp)
+        #expect(store.hasUndecidedPosition)
         place.noAnswer()
         #expect(!store.resumeUnit().hasTimestamp)          // no blind jump
         #expect(store.parkedOwners == [.server(Self.lmsTest)])   // kept, not deleted
