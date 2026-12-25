@@ -609,6 +609,15 @@ class SlimProtoCoordinator: ObservableObject {
     private var jiffiesEpoch: TimeInterval = 0  // Offset between server time and local jiffies
     private var jiffiesOffsetList: [TimeInterval] = []  // Track drift for corrections (max 8 entries)
     private var syncGroupID: String?  // 10-digit sync group ID from serv packet (PHASE 5)
+
+    /// Guards the two values below (read from URLSession threads).
+    private let sessionLock = NSRecursiveLock()
+    /// Counts the sessions ended by Reset All Settings: a JSON-RPC reply to a
+    /// request sent in an earlier one is reported as failed.
+    private var sessionEpoch = 0
+    /// From `endSessionForReset()` to the next `connect()`: no server reply
+    /// may save a playback position.
+    private var sessionEndedByReset = false
     private let syncController: SyncController  // BASS_ATTRIB_FREQ rate matching for sub-100ms drift
 
     // MARK: - Gapless Playback Tracking
@@ -734,6 +743,9 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Public Interface
     func connect() {
         os_log(.info, log: logger, "Starting connection to %{public}s server...", settings.currentActiveServer.displayName)
+        sessionLock.lock()
+        sessionEndedByReset = false
+        sessionLock.unlock()
         
         lastKnownHost = settings.activeServerHost
         lastKnownPort = UInt16(settings.activeServerSlimProtoPort)
@@ -757,6 +769,62 @@ class SlimProtoCoordinator: ObservableObject {
         }
     }
     
+    // MARK: - Ending the session (Reset All Settings, bd 92bz.11)
+
+    /// Runs `body` unless the session was ended, atomically with the ending:
+    /// a server reply that arrives on a URLSession thread either writes
+    /// before the reset clears the stores or not at all.
+    func whileSessionOpen(_ body: () -> Void) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if !sessionEndedByReset { body() }
+    }
+
+    private var currentSessionEpoch: Int {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return sessionEpoch
+    }
+
+    /// Reset All Settings: end this session for good, before the settings
+    /// are cleared. What a stop from the server does (audio, clock, polling,
+    /// Now Playing), plus: replies still on their way are dropped, nothing
+    /// is left to resume or recover, the offline copies go, and the
+    /// connection is closed at once with no position save. Main thread.
+    func endSessionForReset() {
+        os_log(.default, log: logger, "🧹 Ending the session (Reset All Settings)")
+        sessionLock.lock()
+        sessionEndedByReset = true
+        sessionEpoch += 1
+        sessionLock.unlock()
+
+        audioManager.stop()
+        audioManager.disableSilentRecoveryMode()
+        copyDecisionGeneration += 1
+        copyDecisionPending = false
+        decodingCopy = nil
+        playingCopy = nil
+        abandonLifeboat(stopLocal: false)   // ends the outage hold and the offline bookkeeping
+        pendingRecoveryTrigger = .none
+        wasPlayingBeforeDisconnect = false
+        wasPausedBeforeDisconnect = false
+        expectingGaplessTransition = false
+        syncGroupID = nil
+
+        updateServerTime(position: 0.0, duration: 0.0, isPlaying: false)
+        stopServerTimeFetching()
+        stopPlaybackHeartbeat()
+        stopRadioMetadataRefreshTimer()
+        stopQueueWatch()
+        audioManager.getNowPlayingManager().clearNowPlayingInfo()
+
+        lifeboat.removeAll()
+
+        connectionManager.persistForPlayback = false
+        connectionManager.sessionEnded()
+        client.abandonConnection()
+    }
+
     func disconnect() {
         os_log(.info, log: logger, "🔌 Disconnecting from server with position save")
         DispatchQueue.main.async { [weak self] in
@@ -1022,12 +1090,15 @@ class SlimProtoCoordinator: ObservableObject {
                 return
             }
             
-            // Save to user preferences for recovery (using live position, not server time)
-            self.setRecoveryIndexFromServer(playlistCurIndex)
-            UserDefaults.standard.set(currentPosition, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
-            
-            os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
+            // Save to user preferences for recovery (using live position, not server time).
+            // Not after Reset All Settings ended the session this was asked in.
+            self.whileSessionOpen {
+                self.setRecoveryIndexFromServer(playlistCurIndex)
+                UserDefaults.standard.set(currentPosition, forKey: "lyrplay_recovery_position")
+                UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+
+                os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
+            }
         }
     }
     
@@ -1082,7 +1153,7 @@ class SlimProtoCoordinator: ObservableObject {
         let bumpedAt = UserDefaults.standard.double(forKey: Self.recoveryIndexBumpStampKey)
         let sinceBump = Date().timeIntervalSince1970 - bumpedAt
         if Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) {
-            UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
+            whileSessionOpen { UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index") }
         } else {
             os_log(.info, log: logger, "📍 Rejected stale server recovery index %d (current %d, %.1fs after boundary bump)", index, current, sinceBump)
         }
@@ -3956,7 +4027,15 @@ extension SlimProtoCoordinator {
         request.timeoutInterval = timeout
         
         let started = Date()
+        let epoch = currentSessionEpoch
         let task = URLSession.lms.dataTask(with: request) { data, response, error in
+            guard self.currentSessionEpoch == epoch else {
+                // Reset All Settings ended the session this was sent in: the
+                // answer is about a server we no longer have (bd 92bz.11).
+                os_log(.info, log: self.logger, "🧹 JSON-RPC reply from an ended session - dropped")
+                completion([:])
+                return
+            }
             self.noteCommandResult(started: started, response: response, error: error)
             if let error = error {
                 os_log(.error, log: self.logger, "❌ JSON-RPC request failed: %{public}s", error.localizedDescription)
@@ -5410,9 +5489,13 @@ extension SlimProtoCoordinator {
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", LifeboatCache.maxTracks + 1, "tags:acdeltxuXYo"]]
             ]
+            let cacheGeneration = self.lifeboat.generation
             self.sendJSONRPCCommandDirect(command) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, let result = response["result"] as? [String: Any] else { return }
+                    // The copies were removed meanwhile (setting Off, reset):
+                    // this plan must not bring them, or plan.json, back.
+                    guard self.lifeboat.generation == cacheGeneration else { return }
                     self.queueTimestampSeen = true
                     self.lastQueueTimestamp = Self.queueTimestamp(from: result)
                     self.updateDownloadHold()  // the plan may start a download: hold first if the stream is behind

@@ -151,6 +151,30 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     func discardHeldEvents() {
         _ = offlineEvents.take(afterReconnect: false)
     }
+
+    /// The socket of a session ended by `abandonConnection()`: what it had
+    /// already queued to main (commands, its connect or disconnect) is
+    /// dropped. Weak: those queued blocks are all that still hold it.
+    private weak var abandonedSocket: GCDAsyncSocket?
+
+    /// Reset All Settings (bd 92bz.11): close the connection now, connected
+    /// or still connecting, with no SHUT and no position save. Nothing more
+    /// arrives from it: no command, no connect, no disconnect report (so
+    /// nothing arms a reconnect or a recovery). The next connect() starts on
+    /// a new socket. Main thread only.
+    func abandonConnection() {
+        let old: GCDAsyncSocket = socket
+        abandonedSocket = old
+        old.synchronouslySetDelegate(nil)   // no callback after this line
+        old.disconnect()
+        setupSocket()
+        isConnected = false
+        hasRequestedInitialStatus = false
+        socketConnectedAt = nil
+        socketStale = false
+        discardHeldEvents()
+        os_log(.info, log: logger, "🔌 Connection abandoned - late commands from it are ignored")
+    }
     
     // MARK: - Connection State
     private var host: String = ""
@@ -392,6 +416,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            if sock === self.abandonedSocket { return }   // ended on purpose: nothing to report
             // A stale socket's late disconnect must not touch the new one's events.
             if sock === self.socket { self.offlineEvents.connectionLost() }
             self.isConnected = false
@@ -452,6 +477,9 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             // Command processing runs on main (single-threaded control plane).
             // Main-queue FIFO preserves server command order.
             DispatchQueue.main.async { [weak self] in
+                // Received before the session was ended (Reset All Settings):
+                // a late strm or serv must not act on the new state.
+                if let abandoned = self?.abandonedSocket, sock === abandoned { return }
                 if sock === self?.socket { self?.offlineEvents.serverFrameArrived() }
                 self?.delegate?.slimProtoDidReceiveCommand(command)
             }

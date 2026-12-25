@@ -1166,7 +1166,6 @@ class SettingsManager: ObservableObject {
     
     // MARK: - Configuration Management
     func markAsConfigured() {
-        forgetSavedPlaybackPosition()   // the saved position is the previous server's (bd 92bz.11)
         isConfigured = true
         saveSettings()
         os_log(.info, log: logger, "App marked as configured")
@@ -1226,17 +1225,6 @@ class SettingsManager: ObservableObject {
         // The phone's own volume, owed back to the user while the volume buttons are forwarded
         "VolumeRockerSavedSystemVolume",
     ]
-
-    /// The saved playback position belongs to one server's queue: forgotten
-    /// by a reset, and again when setup finishes (a disconnect after the
-    /// reset saves the position once more).
-    private func forgetSavedPlaybackPosition() {
-        guard !settingsStoreUnreadable else { return }
-        for key in ["lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp",
-                    "lyrplay_recovery_index_bumped_at", "lyrplay_backgrounded_at"] {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
 
     func resetConfiguration() {
         os_log(.info, log: logger, "Resetting all configuration")
@@ -1301,6 +1289,13 @@ class SettingsManager: ObservableObject {
         enabledLibraryShelves = Self.defaultEnabledLibraryShelves
         showBrowseShelf = true
         seenPluginShelfKeys = []
+        // tvOS Library: what was fetched from the old server. Kept, the same
+        // server set up again would skip the plugin shelf discovery that
+        // turns a fresh install's plugin shelves on.
+        pluginExtraRegistry = []
+        pluginExtraRegistryToken = nil
+        lastSeenLastScan = [:]
+        lastShelfFetchDate = [:]
 
         os_log(.info, log: logger, "✅ Reset complete: servers, logins and preferences back to defaults, active server reset to primary")
         saveSettings()

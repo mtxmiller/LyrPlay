@@ -145,7 +145,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Playback")
                 } footer: {
-                    Text("Resume on App Open returns the player to your place, paused, when you open the app after it lost its connection to the server. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
+                    Text("Resume on App Open returns the player to your place when you open the app after it lost its connection to the server. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
                 }
 
                 offlineSection
@@ -236,14 +236,11 @@ struct SettingsView: View {
         .alert("Reset All Settings?", isPresented: $showingResetAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Reset", role: .destructive) {
-                // Stop what is playing: after the disconnect below nothing
-                // could stop it, and the buffer holds up to a song (rig
-                // 2026-12-24: it played on for 30 s behind the setup screens).
-                // The saved copies go with the offline setting (as turning it
-                // Off does). Then this screen closes: ContentView's onDismiss
-                // disconnects from the server that was just forgotten.
-                AudioManager.shared.stop()
-                coordinator.clearSavedMusic()
+                // End the session before the settings go: playback stops,
+                // the connection closes without saving a position, the saved
+                // copies are removed, and late replies from the old server
+                // write nothing (bd 92bz.11). Then this screen closes.
+                coordinator.endSessionForReset()
                 settings.resetConfiguration()
                 coordinator.savedMusicSettingChanged()
                 PlaybackSessionController.shared.applyIdleTimerSetting()

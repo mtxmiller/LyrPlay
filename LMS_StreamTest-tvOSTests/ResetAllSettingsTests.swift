@@ -13,6 +13,11 @@ import Foundation
 /// Runs on the shared SettingsManager (bd 92bz.29: its defaults can't be
 /// injected yet) with its own Keychain service. The app's defaults are put
 /// back and read again afterwards; the app's Keychain items are never used.
+/// A run that dies mid-test leaves the test host on the test Keychain's
+/// state until the next run's setUp puts the defaults back; a stored login
+/// in the test host can be discarded by that (bd 92bz.24, 92bz.29).
+/// A `-Lifeboat` launch argument overrides the stored value for the running
+/// process, so the offline assertions assume the tests run without one.
 final class ResetAllSettingsTests: XCTestCase {
 
     private let bundleID = Bundle.main.bundleIdentifier ?? "elm.LMS-StreamTest"
@@ -120,6 +125,8 @@ final class ResetAllSettingsTests: XCTestCase {
         XCTAssertEqual(settings.audioFormat, .aacPreferred, "precondition: the changed values are in memory")
         XCTAssertEqual(settings.lifeboatMode, 2)
         XCTAssertNotNil(keychain.load(for: .primary), "precondition: login saved")
+        settings.pluginExtraRegistryToken = "192.0.2.10:9000"   // tvOS: plugin shelves fetched from the old server
+        settings.lastSeenLastScan = ["192.0.2.10:9000": 1]
 
         settings.resetConfiguration()
 
@@ -147,6 +154,11 @@ final class ResetAllSettingsTests: XCTestCase {
         XCTAssertEqual(settings.lifeboatMode, 0)
         XCTAssertEqual(settings.lifeboatMinutes, 30)
         XCTAssertNil(settings.loadSyncGroupID())
+        // Or the same server, set up again, would skip plugin shelf discovery.
+        XCTAssertNil(settings.pluginExtraRegistryToken)
+        XCTAssertTrue(settings.pluginExtraRegistry.isEmpty)
+        XCTAssertTrue(settings.lastSeenLastScan.isEmpty)
+        XCTAssertTrue(settings.lastShelfFetchDate.isEmpty)
     }
 
     /// Before the first unlock the settings read as empty: a reset then must

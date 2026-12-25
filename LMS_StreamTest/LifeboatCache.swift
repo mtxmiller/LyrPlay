@@ -426,7 +426,12 @@ final class LifeboatCache {
         }
     }
 
+    /// Counts `removeAll()`: a plan reply, download or cover that was under
+    /// way before it publishes nothing afterwards (bd 92bz.11). Main thread.
+    private(set) var generation = 0
+
     func removeAll() {
+        generation += 1
         plan = []
         currentIndex = nil
         active?.cancel()
@@ -453,6 +458,7 @@ final class LifeboatCache {
         guard !FileManager.default.fileExists(atPath: dest.path), !artworkInFlight.contains(cover),
               let url = URL(string: settings.buildURLString(path: "/music/\(cover)/cover_600x600.jpg")) else { return }
         artworkInFlight.insert(cover)
+        let startedIn = generation
         var request = URLRequest(url: url)
         request.allowsExpensiveNetworkAccess = allowExpensive
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
@@ -460,10 +466,15 @@ final class LifeboatCache {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
         URLSession.lms.dataTask(with: request) { [weak self] data, response, _ in
-            if let data = data, !data.isEmpty, (response as? HTTPURLResponse)?.statusCode == 200 {
-                try? data.write(to: dest, options: .atomic)
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            // Written on main, where removeAll() runs: after one, not at all.
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.artworkInFlight.remove(cover)
+                if let data = data, !data.isEmpty, ok, self.generation == startedIn {
+                    try? data.write(to: dest, options: .atomic)
+                }
             }
-            DispatchQueue.main.async { self?.artworkInFlight.remove(cover) }
         }.resume()
     }
 
@@ -562,6 +573,7 @@ final class LifeboatCache {
         }
         let started = Date()
         let usedServer = server ?? ""
+        let startedIn = generation
         activeID = track.id
         let task = URLSession.lms.downloadTask(with: request) { [weak self] location, response, error in
             // Move the file before returning: the temporary one is deleted afterwards.
@@ -581,19 +593,36 @@ final class LifeboatCache {
                     }
                     return
                 }
-                let dest = self.directory.appendingPathComponent(self.fileName(for: track.id, variant: usedVariant))
-                try? FileManager.default.removeItem(at: dest)
+                // Out of URLSession's temporary file, but not into the cache
+                // yet: that happens on main, where removeAll() runs.
+                let staged = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("lifeboat-\(UUID().uuidString).download")
                 do {
-                    try FileManager.default.moveItem(at: location, to: dest)
-                    stored = dest
+                    try FileManager.default.moveItem(at: location, to: staged)
+                    stored = staged
                 } catch {
                     status = -1
                 }
             }
             DispatchQueue.main.async {
-                guard let self = self, self.activeID == track.id else { return }
+                guard let self = self, self.activeID == track.id, self.generation == startedIn else {
+                    if let stored = stored { try? FileManager.default.removeItem(at: stored) }
+                    return
+                }
                 self.active = nil
                 self.activeID = nil
+                if let staged = stored {
+                    let dest = self.directory.appendingPathComponent(self.fileName(for: track.id, variant: usedVariant))
+                    try? FileManager.default.removeItem(at: dest)
+                    do {
+                        try FileManager.default.moveItem(at: staged, to: dest)
+                        stored = dest
+                    } catch {
+                        try? FileManager.default.removeItem(at: staged)
+                        stored = nil
+                        status = -1
+                    }
+                }
                 if let stored = stored {
                     let size = ((try? FileManager.default.attributesOfItem(atPath: stored.path))?[.size] as? NSNumber)?.int64Value ?? 0
                     os_log(.info, log: self.logger, "🛟 Downloaded track %{public}s (index %d, %.0fs) %.1f MB in %.1fs",
