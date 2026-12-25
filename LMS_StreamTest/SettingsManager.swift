@@ -1201,8 +1201,9 @@ class SettingsManager: ObservableObject {
         // Offline playback ("Keep Playing Offline"); the view also drops the saved copies
         "Lifeboat", "LifeboatMinutes", "LifeboatFlacVariants",
         // What the app remembers about the old server's queue and sync group
-        Keys.syncGroupID, ServerIdentityStore.defaultsKey,
-    ]).union(RecoveryStore.allDefaultsKeys)   // the saved position and the server it was saved for
+        Keys.syncGroupID,
+    ]).union(ServerIdentityStore.allDefaultsKeys)   // which LMS answers at which address
+     .union(RecoveryStore.allDefaultsKeys)       // the saved positions and the servers they were saved for
 
     /// Left as they are by Reset All Settings.
     static let keysKeptByResetAll: Set<String> = [

@@ -9,8 +9,8 @@
 // (Slim/Control/Queries.pm serverstatusQuery). SlimProto carries no server
 // identity, so it is read over JSON-RPC: see ServerIdentityProbe.
 //
-// Nothing decides anything from these yet; later parts key the saved
-// position, the download plan and the saved copies by ServerIdentity.
+// The saved copies (LifeboatCache) and the saved playback position
+// (RecoveryStore) are kept per ServerIdentity.
 import Foundation
 
 /// An LMS, by its `server_uuid`.
@@ -83,11 +83,72 @@ struct ServerEndpoint: Hashable {
     }
 }
 
+/// What is known about the LMS behind one SlimProto connection (bd 92bz.3,
+/// part 4). It belongs to that connection: `none` again as soon as the
+/// connection's teardown starts, and before the server has spoken on a new one.
+enum ServerVerification: Equatable {
+    /// No connection the server has spoken on (or it is being closed).
+    case none
+    /// Asked. `answered`: the LMS the web port has answered as so far (it
+    /// does not list our player yet, and is asked again).
+    case pending(answered: ServerIdentity?)
+    /// The web port answers as this LMS, which lists our player as
+    /// connected, and it is the LMS recorded for the address (or the
+    /// address had none, or it listed us twice, `staleListingWindow` apart).
+    case verified(ServerIdentity)
+    /// The web port answers as another LMS than the one recorded for the
+    /// address: the address changed hands, or its web port leads elsewhere.
+    case conflict(ServerIdentity)
+    /// Gave up for now: a 401 or no usable answer (nil), or an answer that
+    /// never listed our player. Asked again later on the same connection.
+    case failed(answered: ServerIdentity?)
+
+    /// The LMS the web port answered as on this connection, listed or not.
+    var answered: ServerIdentity? {
+        switch self {
+        case .none: return nil
+        case .pending(let identity), .failed(let identity): return identity
+        case .verified(let identity), .conflict(let identity): return identity
+        }
+    }
+
+    var logDescription: String {
+        switch self {
+        case .none: return "none"
+        case .pending(let identity): return "pending" + (identity.map { " (answers as \($0.logDescription))" } ?? "")
+        case .verified(let identity): return "verified \(identity.logDescription)"
+        case .conflict(let identity): return "CONFLICT (answers as \(identity.logDescription))"
+        case .failed(let identity): return "failed" + (identity.map { " (answers as \($0.logDescription))" } ?? "")
+        }
+    }
+}
+
 /// Endpoint → LMS identity, kept across launches so an address is known to
 /// be a certain LMS before (or without) reaching it. Several endpoints may
-/// name one LMS. Main thread only.
+/// name one LMS.
+///
+/// An entry is written when an LMS was verified at the address (it listed
+/// our player as connected). An address in CONFLICT is one whose web port
+/// has since answered as another LMS: it is trusted for nobody
+/// (`trustedIdentity`) until an LMS is verified there again. The entry of
+/// an address is replaced by another LMS only by the coordinator's second
+/// look (`SlimProtoCoordinator.staleListingWindow`): LMS lists a player as
+/// connected for a while after its connection died, and so does a second
+/// device with our MAC.
+///
+/// Kept under a key of its own since part 4: entries written by the builds
+/// of parts 1 to 3 (one listing was enough to replace an entry) are not
+/// read. At most `maxEntries` addresses; see `record`. Reads UserDefaults
+/// only, so any thread may ask; written on the main thread.
 final class ServerIdentityStore {
-    static let defaultsKey = "lyrplay_server_identity_aliases"
+    static let defaultsKey = "lyrplay_server_identity_book"
+    /// Address → the LMS that answered there instead of the recorded one.
+    static let conflictsKey = "lyrplay_server_identity_conflicts"
+    /// The map of the builds of parts 1 to 3; only ever removed.
+    static let legacyDefaultsKey = "lyrplay_server_identity_aliases"
+    /// What Reset All Settings removes.
+    static let allDefaultsKeys: Set<String> = [defaultsKey, conflictsKey, legacyDefaultsKey]
+    static let maxEntries = 32
 
     /// What recording an identity did to the endpoint's entry.
     enum Change: Equatable {
@@ -104,8 +165,20 @@ final class ServerIdentityStore {
         self.defaults = defaults
     }
 
+    /// The LMS last verified at the address, also while it is in conflict.
     func identity(for endpoint: ServerEndpoint) -> ServerIdentity? {
         ServerIdentity(uuid: aliases[endpoint.key])
+    }
+
+    /// The LMS the address may be taken for without asking it: the one last
+    /// verified there, unless another has answered there since.
+    func trustedIdentity(for endpoint: ServerEndpoint) -> ServerIdentity? {
+        inConflict(endpoint) ? nil : identity(for: endpoint)
+    }
+
+    /// Another LMS than the recorded one has answered at the address, and none was verified there since.
+    func inConflict(_ endpoint: ServerEndpoint) -> Bool {
+        conflicts[endpoint.key] != nil
     }
 
     /// Every endpoint recorded for this LMS, sorted by key.
@@ -114,14 +187,42 @@ final class ServerIdentityStore {
             .keys.sorted().compactMap(ServerEndpoint.init(key:))
     }
 
-    /// Records that `identity` answers at `endpoint` and says what that changed.
+    /// The web port at `endpoint` answered as `identity` (listing our player
+    /// or not). Returns true if that is another LMS than the one recorded
+    /// for the address: the address is in conflict from now on.
     @discardableResult
-    func record(_ identity: ServerIdentity, for endpoint: ServerEndpoint) -> Change {
+    func noteAnswer(_ identity: ServerIdentity, at endpoint: ServerEndpoint) -> Bool {
+        guard let recorded = self.identity(for: endpoint), recorded != identity else { return false }
+        var all = conflicts
+        if all[endpoint.key] != identity.uuid {
+            all[endpoint.key] = identity.uuid
+            defaults.set(all, forKey: Self.conflictsKey)
+        }
+        return true
+    }
+
+    /// Records that `identity` was verified at `endpoint`, which ends a
+    /// conflict there, and says what that changed. A new address in a full
+    /// book replaces the others, except those in `keeping` (the servers in
+    /// Settings): which of the rest were used last is not known.
+    @discardableResult
+    func record(_ identity: ServerIdentity, for endpoint: ServerEndpoint, keeping: Set<ServerEndpoint> = []) -> Change {
+        var open = conflicts
+        if open.removeValue(forKey: endpoint.key) != nil {
+            defaults.set(open, forKey: Self.conflictsKey)
+        }
         var all = aliases
         let previous = ServerIdentity(uuid: all[endpoint.key])
         if previous == identity { return .unchanged }
+        if previous == nil, all.count >= Self.maxEntries {
+            let kept = Set(keeping.map(\.key))
+            all = all.filter { kept.contains($0.key) }
+        }
         all[endpoint.key] = identity.uuid
         defaults.set(all, forKey: Self.defaultsKey)
+        if defaults.object(forKey: Self.legacyDefaultsKey) != nil {
+            defaults.removeObject(forKey: Self.legacyDefaultsKey)
+        }
         if let previous = previous { return .changed(from: previous) }
         return .new
     }
@@ -129,5 +230,9 @@ final class ServerIdentityStore {
     /// The stored map; an entry that is not text is left out, the others stay.
     private var aliases: [String: String] {
         (defaults.dictionary(forKey: Self.defaultsKey) ?? [:]).compactMapValues { $0 as? String }
+    }
+
+    private var conflicts: [String: String] {
+        (defaults.dictionary(forKey: Self.conflictsKey) ?? [:]).compactMapValues { $0 as? String }
     }
 }

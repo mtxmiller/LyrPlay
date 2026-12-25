@@ -307,7 +307,7 @@ python3 faultproxy.py --web 9021:9020 --slim 3501:3500 --ctl 9098
 # then, with the rig lock:
 export LYRPLAY_LAUNCH_ARGS="-Lifeboat 2 -AudioFormat <integer>2</integer>"
 LYRPLAY_APP_PATH=<this build's .app> LYRPLAY_BASE_APP=<a build from before the per-server folders> \
-    python3 scripts/smoke/two_servers.py H D F L P
+    python3 scripts/smoke/two_servers.py H D F L P R B X
 ```
 
 H: one LMS at two addresses (direct, then through its proxy) shares one
@@ -324,7 +324,16 @@ nothing, and the queue is downloaded again once the server is verified.
 P: paused, both servers cut with the other LMS as backup: automatic failover
 moves Settings to the backup without connecting, the copies exposed do not
 change, and Play plays the session's saved copies; then the same from a cold
-launch (nothing connected this launch, "Play saved music"). The script's docstring has the pass criteria. It switches
+launch (nothing connected this launch, "Play saved music").
+The saved position (part 4): R, B and X pause each server at a place of its
+own (lms-test on track 2, lms-test2 on track 0) and check that every launch,
+background/foreground, 40 s freeze (SIGSTOP: LMS drops the player, the app
+reconnects and jumps) and Play leaves or puts each server at ITS place. R:
+the app pointed at one server, the other, and back. B: failover to the other
+LMS and back; Play on the backup continues the backup's song, Play back on
+the primary the primary's. X: one address (a forwarder the script starts on
+this Mac, 127.0.0.1:19031/13531) that leads to lms-test, then lms-test2,
+then lms-test again. The script's docstring has the pass criteria. It switches
 servers by preferences and a relaunch, or by the app's own failover; it leaves
 the app on lms-test direct.
 
