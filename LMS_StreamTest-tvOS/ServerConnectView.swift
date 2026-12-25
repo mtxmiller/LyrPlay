@@ -37,6 +37,7 @@ struct ServerConnectView: View {
         .padding(.horizontal, 80)
         .onAppear { discovery.startDiscovery() }
         .onDisappear {
+            discovery.stopDiscovery()
             checkTask?.cancel()
             checkTask = nil
             checkingServerID = nil
@@ -172,6 +173,7 @@ struct ServerConnectView: View {
                 } label: {
                     Label("Search again", systemImage: "arrow.clockwise")
                 }
+                .disabled(discovery.isDiscovering)
                 .focused($focusedField, equals: .retry)
             }
             .padding(.top, 8)

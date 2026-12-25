@@ -27,10 +27,38 @@ class ServerDiscoveryManager: ObservableObject {
     
     // MARK: - Configuration
     private let logger = OSLog(subsystem: "com.lmsstream", category: "ServerDiscovery")
+    /// Where requests go: nil = the broadcast addresses of this device. Tests pass a localhost responder.
+    private let targets: [String]?
+    private let port: UInt16
+
+    /// When requests go out, in seconds from the start. Wi-Fi drops UDP, so ask more than once.
+    private static let sendTimes: [TimeInterval] = [0, 0.5, 1.5, 3, 5]
+    /// A search that found something listens this long, for slower servers.
+    static let listenTime: TimeInterval = 5
+    /// A search that found nothing gives up after this long.
+    static let maxListenTime: TimeInterval = 10
+
+    // MARK: - Running search (main thread only)
+    /// The open socket of the running search; nil when none runs. Cancelling closes the socket.
+    private var socketSource: DispatchSourceRead?
+    /// Goes up with every start and end, so timers of an earlier search do nothing.
+    private var searchID = 0
+    private var searchStarted = DispatchTime.now()
+
+    init(targets: [String]? = nil, port: UInt16 = 3483) {
+        self.targets = targets
+        self.port = port
+    }
+
+    deinit {
+        socketSource?.cancel()
+    }
     
     // MARK: - Public Interface
     
-    /// Start LMS server discovery
+    /// Start LMS server discovery. Call on the main thread. Each server is
+    /// added to the end of `discoveredServers` as soon as it answers, so rows
+    /// already on screen never move; `isDiscovering` turns false at the end.
     func startDiscovery() {
         guard !isDiscovering else { return }
 
@@ -39,30 +67,15 @@ class ServerDiscoveryManager: ObservableObject {
         
         os_log(.info, log: logger, "🔍 Starting LMS server discovery")
         
-        DispatchQueue.main.async {
-            self.isDiscovering = true
-            self.discoveredServers.removeAll()
-        }
-        
-        // Use the same discovery logic as onboarding
-        DispatchQueue.global(qos: .userInitiated).async {
-            self.performUDPDiscovery { foundServers in
-                DispatchQueue.main.async {
-                    self.discoveredServers = Array(foundServers).sorted { $0.name < $1.name }
-                    self.isDiscovering = false
-                    
-                    os_log(.info, log: self.logger, "🎯 Discovery complete: Found %d servers", foundServers.count)
-                }
-            }
-        }
+        isDiscovering = true
+        discoveredServers.removeAll()
+        beginSearch()
     }
     
-    /// Stop discovery
+    /// Stop discovery and close its socket. Servers found so far stay listed. Call on the main thread.
     func stopDiscovery() {
         cancelValidation()
-        DispatchQueue.main.async {
-            self.isDiscovering = false
-        }
+        endSearch()
     }
 
     /// Drops a pending `validateServer`: its completion is not called. Main thread.
@@ -139,31 +152,21 @@ class ServerDiscoveryManager: ObservableObject {
     
     // MARK: - Private Discovery Implementation
     
-    private func performUDPDiscovery(completion: @escaping (Set<DiscoveredServer>) -> Void) {
-        var foundServers: Set<DiscoveredServer> = []
-        
-        // Use the standard LMS discovery message: "eNAME\0JSON\0"  
-        let discoveryMessage = "eNAME\0JSON\0"
-        guard let discoveryData = discoveryMessage.data(using: .ascii) else {
-            completion(foundServers)
-            return
-        }
-        
+    private func beginSearch() {
+        searchID += 1
+        searchStarted = .now()
+
         // Create UDP socket
         let socket = socket(AF_INET, SOCK_DGRAM, 0)
         guard socket >= 0 else {
             os_log(.error, log: logger, "❌ Failed to create UDP socket")
-            completion(foundServers)
+            endSearch()
             return
         }
         
         // Enable broadcast
-        var broadcast = 1
-        setsockopt(socket, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int>.size))
-        
-        // Set receive timeout
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
-        setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var broadcast: Int32 = 1
+        setsockopt(socket, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size))
         
         // Bind socket to local address (required for broadcast)
         var localAddr = sockaddr_in()
@@ -180,84 +183,130 @@ class ServerDiscoveryManager: ObservableObject {
         guard bindResult == 0 else {
             os_log(.error, log: logger, "❌ Failed to bind socket")
             close(socket)
-            completion(foundServers)
+            endSearch()
             return
         }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: socket, queue: .main)
+        source.setEventHandler { [weak self] in self?.receiveReply(on: socket) }
+        source.setCancelHandler { close(socket) }
+        socketSource = source
+        source.resume()
         
         // Compute broadcast addresses from actual network interfaces
-        let targets = getLocalBroadcastAddresses()
-        
+        let targets = self.targets ?? getLocalBroadcastAddresses()
+
+        guard sendRequest(on: socket, to: targets) else {
+            // Nothing could be sent (no network): don't keep the user waiting.
+            endSearch()
+            return
+        }
+        for time in Self.sendTimes.dropFirst() {
+            afterDelay(time) { $0.sendRequest(on: socket, to: targets) }
+        }
+        afterDelay(Self.maxListenTime) { $0.endSearch() }
+    }
+
+    /// Runs `action` on the main thread unless this search has ended by then.
+    private func afterDelay(_ delay: TimeInterval, _ action: @escaping (ServerDiscoveryManager) -> Void) {
+        let id = searchID
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.searchID == id else { return }
+            action(self)
+        }
+    }
+
+    private func endSearch() {
+        searchID += 1
+        socketSource?.cancel()
+        socketSource = nil
+        guard isDiscovering else { return }
+        isDiscovering = false
+        os_log(.info, log: logger, "🎯 Discovery ended: Found %d servers", discoveredServers.count)
+    }
+
+    /// Asks every target at once. False if not one packet could be sent.
+    @discardableResult
+    private func sendRequest(on socket: Int32, to targets: [String]) -> Bool {
+        // Use the standard LMS discovery message: "eNAME\0JSON\0"
+        let discoveryData = Data("eNAME\0JSON\0".utf8)
+        var sent = false
+
         for target in targets {
-            os_log(.info, log: logger, "🔍 Sending UDP discovery to %{public}s:3483", target)
             var addr = sockaddr_in()
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = UInt16(3483).bigEndian
+            addr.sin_port = port.bigEndian
             guard inet_pton(AF_INET, target, &addr.sin_addr) == 1 else { continue }
         
             let sendResult = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                     discoveryData.withUnsafeBytes { bytes in
-                        sendto(socket, bytes.bindMemory(to: UInt8.self).baseAddress, discoveryData.count, 0, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        sendto(socket, bytes.baseAddress, bytes.count, MSG_DONTWAIT, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                 }
             }
             
             if sendResult > 0 {
-                os_log(.info, log: logger, "📡 Sent LMS discovery packet to %{public}s", target)
-                
-                // Listen for responses
-                var responseBuffer = [UInt8](repeating: 0, count: 1024)
-                var senderAddr = sockaddr_in()
-                var senderAddrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                
-                let startTime = Date()
-                while Date().timeIntervalSince(startTime) < 2.0 { // Shorter timeout per target
-                    let bytesReceived = withUnsafeMutablePointer(to: &senderAddr) { ptr in
-                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                            recvfrom(socket, &responseBuffer, responseBuffer.count, 0, sockPtr, &senderAddrLen)
-                        }
-                    }
-                    
-                    if bytesReceived > 0 {
-                        let responseData = Data(responseBuffer.prefix(Int(bytesReceived)))
-                        
-                        // Validate response starts with 'E' (like C implementation)
-                        guard responseData.count > 0 && responseData[0] == 0x45 else {
-                            os_log(.debug, log: logger, "📡 Invalid response packet (doesn't start with 'E')")
-                            continue
-                        }
-                        
-                        // Get sender IP
-                        var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                        let result = withUnsafePointer(to: &senderAddr) { ptr in
-                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                                getnameinfo(sockPtr, senderAddrLen, &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST)
-                            }
-                        }
-                        
-                        if result == 0 {
-                            let serverIP = String(cString: hostBuffer)
-                            os_log(.info, log: logger, "📡 Got LMS response from %{public}s", serverIP)
-                            
-                            if let serverInfo = parseLMSResponse(responseData, serverIP: serverIP) {
-                                foundServers.insert(serverInfo)
-                                os_log(.info, log: logger, "✅ Found LMS server: %{public}s at %{public}s", serverInfo.name, serverIP)
-                            }
-                        }
-                    } else {
-                        usleep(100000) // 100ms delay
-                    }
-                }
+                sent = true
+                os_log(.info, log: logger, "📡 Sent LMS discovery packet to %{public}s:%d", target, Int(port))
+            } else {
+                os_log(.error, log: logger, "❌ Discovery packet to %{public}s not sent: errno %d", target, errno)
             }
-            
-            // If we found servers, break out of the targets loop
-            if !foundServers.isEmpty {
-                break
+        }
+        return sent
+    }
+
+    /// One waiting packet; called again while more are waiting.
+    private func receiveReply(on socket: Int32) {
+        var responseBuffer = [UInt8](repeating: 0, count: 1024)
+        var senderAddr = sockaddr_in()
+        var senderAddrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+
+        let bytesReceived = withUnsafeMutablePointer(to: &senderAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                recvfrom(socket, &responseBuffer, responseBuffer.count, MSG_DONTWAIT, sockPtr, &senderAddrLen)
             }
-        } // End targets loop
-        
-        close(socket)
-        completion(foundServers)
+        }
+
+        guard bytesReceived >= 0 else {
+            let error = errno
+            if error != EAGAIN && error != EINTR {
+                // iOS closes sockets of a suspended app: this one stays dead.
+                os_log(.error, log: logger, "❌ Discovery socket failed: errno %d", error)
+                endSearch()
+            }
+            return
+        }
+
+        let responseData = Data(responseBuffer.prefix(bytesReceived))
+
+        // Validate response starts with 'E' (like C implementation)
+        guard responseData.first == 0x45 else {
+            os_log(.debug, log: logger, "📡 Invalid response packet (doesn't start with 'E')")
+            return
+        }
+
+        // Get sender IP
+        var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let result = withUnsafePointer(to: &senderAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getnameinfo(sockPtr, senderAddrLen, &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST)
+            }
+        }
+        guard result == 0 else { return }
+
+        let serverIP = String(cString: hostBuffer)
+        // A server answers every request that reaches it: list it once.
+        guard let server = parseLMSResponse(responseData, serverIP: serverIP),
+              !discoveredServers.contains(where: { $0.host == server.host && $0.port == server.port }) else { return }
+
+        os_log(.info, log: logger, "✅ Found LMS server: %{public}s at %{public}s", server.name, serverIP)
+        if discoveredServers.isEmpty {
+            // Found one: end at the normal time, but leave others a second to answer too.
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - searchStarted.uptimeNanoseconds) / 1e9
+            afterDelay(max(Self.listenTime - elapsed, 1)) { $0.endSearch() }
+        }
+        discoveredServers.append(server)
     }
     
     /// Enumerate local network interfaces and return their IPv4 broadcast addresses.
