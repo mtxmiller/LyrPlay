@@ -24,32 +24,16 @@ struct QueueView: View {
     var body: some View {
         TVScreen(artwork: controlled.isRemote ? controlled.artwork : nowPlaying.currentArtwork) {
             ScrollViewReader { proxy in
-                TVList {
-                    if tracks.isEmpty && !isLoading {
-                        emptyState
-                            .tvListRow()
-                    } else {
-                        // Identity by array offset (not track.id): LMS playlists may contain
-                        // the same track at multiple positions, which would collide on .id.
-                        // Highlight by playlistIndex (server's absolute position): if parseLoop
-                        // skips a malformed entry, array offsets diverge from server indices.
-                        ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
-                            Button {
-                                jumpToTrack(track)
-                            } label: {
-                                QueueRow(
-                                    track: track,
-                                    isCurrent: track.playlistIndex == currentIndex,
-                                    accentColor: accentColor,
-                                    artworkURL: artworkURL(for: track)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .id(index)
-                            .tvListRow()
-                        }
-                    }
-                }
+                QueueList(
+                    tracks: tracks,
+                    currentIndex: $currentIndex,
+                    showsEmptyState: tracks.isEmpty && !isLoading,
+                    accentColor: accentColor,
+                    serverURL: settings.buildURLString(path: ""),
+                    artworkURL: artworkURL(for:),
+                    onSelect: jumpToTrack
+                )
+                .equatable()
                 // No navigationTitle — on a tvOS List root it renders as a large
                 // title floating over the scrolled content (same pattern that
                 // dropped the "Settings" title in 5cecb18). The user opened
@@ -85,20 +69,6 @@ struct QueueView: View {
                 }
             }
         }
-    }
-
-    // MARK: - Empty state
-
-    private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "music.note.list")
-                .font(.system(size: 64))
-                .foregroundStyle(.secondary)
-            Text("Queue is empty")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 400)
     }
 
     // MARK: - Artwork URL
@@ -240,6 +210,73 @@ struct QueueView: View {
     }
 }
 
+// MARK: - List
+
+/// The rows, apart from QueueView and Equatable: the status of another player
+/// publishes every second, and evaluating thousands of rows blocks the main thread.
+/// Only the row bodies read `currentIndex`, so a song change updates the rows on
+/// screen and not the whole list; that is also why `==` leaves it out.
+private struct QueueList: View, Equatable {
+    let tracks: [PlaylistTrack]
+    @Binding var currentIndex: Int
+    let showsEmptyState: Bool
+    let accentColor: Color
+    /// The server the artwork URLs point at. Only compared, `artworkURL` uses it.
+    let serverURL: String
+    let artworkURL: (PlaylistTrack) -> URL?
+    let onSelect: (PlaylistTrack) -> Void
+
+    static func == (lhs: QueueList, rhs: QueueList) -> Bool {
+        lhs.showsEmptyState == rhs.showsEmptyState
+            && lhs.accentColor == rhs.accentColor
+            && lhs.serverURL == rhs.serverURL
+            && lhs.tracks == rhs.tracks
+    }
+
+    var body: some View {
+        TVList {
+            if showsEmptyState {
+                emptyState
+                    .tvListRow()
+            } else {
+                // Identity by array offset (not track.id): LMS playlists may contain
+                // the same track at multiple positions, which would collide on .id.
+                // Highlight by playlistIndex (server's absolute position): if parseLoop
+                // skips a malformed entry, array offsets diverge from server indices.
+                ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
+                    Button {
+                        onSelect(track)
+                    } label: {
+                        QueueRow(
+                            track: track,
+                            currentIndex: $currentIndex,
+                            accentColor: accentColor,
+                            artworkURL: artworkURL(track)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .id(index)
+                    .tvListRow()
+                }
+            }
+        }
+    }
+
+    // MARK: - Empty state
+
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "music.note.list")
+                .font(.system(size: 64))
+                .foregroundStyle(.secondary)
+            Text("Queue is empty")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 400)
+    }
+}
+
 // MARK: - Queue status
 
 /// What a `status` reply says about the queue as a whole.
@@ -286,9 +323,11 @@ struct QueueStatus {
 
 private struct QueueRow: View {
     let track: PlaylistTrack
-    let isCurrent: Bool
+    @Binding var currentIndex: Int
     let accentColor: Color
     let artworkURL: URL?
+
+    private var isCurrent: Bool { track.playlistIndex == currentIndex }
 
     var body: some View {
         MediaRow(
