@@ -74,6 +74,7 @@ struct ContentView: View {
         }
         .onAppear { startPlayerRegistration() }
         .onReceive(pollTimer) { _ in refreshConnectionStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: .slimProtoDidConnect)) { _ in showTabsOnceServerAnswers() }
     }
 
     // MARK: - Connecting state
@@ -146,6 +147,19 @@ struct ContentView: View {
 
         if nowConnected && !remoteCommandsRegistered {
             registerRemoteCommands(coordinator: coordinator)
+        }
+    }
+
+    /// A connection was just made. LMS's first message on it means it has
+    /// taken our HELO and knows this player, so the tabs' first requests are
+    /// answered: show them then, not at the next tick of the 1 s poll. A
+    /// server that drops us or never answers is left to the poll.
+    private func showTabsOnceServerAnswers() {
+        guard !isConnected, let coordinator, coordinator.isConnected else { return }
+        if coordinator.connectionIsLive {
+            refreshConnectionStatus()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { showTabsOnceServerAnswers() }
         }
     }
 
