@@ -882,6 +882,12 @@ def handle(kind, client):
             try: client.sendall(REFUSAL)
             except OSError: pass
             client.close(); return
+        # One request per connection while refusing: a kept-alive connection
+        # would carry a later `serverstatus` past the check above.
+        head, sep, rest = first.partition(b"\r\n\r\n")
+        if sep:
+            lines = [l for l in head.split(b"\r\n") if not l.lower().startswith(b"connection:")]
+            first = b"\r\n".join(lines + [b"Connection: close"]) + sep + rest
     try:
         upstream = socket.create_connection(target[kind], timeout=10); upstream.settimeout(None)
         if first: upstream.sendall(first)
@@ -985,9 +991,12 @@ def u_unrecorded_address_refuses_then_answers(a, b):
     at an address the app has no record of, refusing to say which LMS it is.
     No blind jump there, and the resume is not lost: the app keeps asking,
     and restores the position when the server answers."""
-    forwarder = Forwarder(web=19032, slim=13532)   # not scenario X's address: nothing is recorded for this one
+    forwarder = Forwarder(web=19032, slim=13532)   # not scenario X's address
     try:
         terminate()
+        # Nothing is recorded for the forwarder's address: an earlier run of U left it recorded as lms-test.
+        plist = os.path.join(container(), "Library", "Preferences", BUNDLE)
+        run(["xcrun", "simctl", "spawn", SIM, "defaults", "delete", plist, "lyrplay_server_identity_book"])
         configure(a.proxied())
         launch(a)
         place_a = park(a, 2, 12)
@@ -1002,7 +1011,12 @@ def u_unrecorded_address_refuses_then_answers(a, b):
         note(waiting[-1][-150:])
         time.sleep(12)
         no_jumps(since, f"{a.name} at an unrecorded address, refusing to say which LMS it is")
-        still_at(a, place_a, "while the server refuses")
+        # LMS has the relaunched player stopped on its track (nothing restored it yet): not playing, not moved.
+        s = a.oracle.status()
+        note(f"while the server refuses: {a.name} {s['mode']} at track {s['index']} {s['time']:.1f}s")
+        if s["mode"] == "play" or s["index"] != place_a["index"]:
+            raise CheckFailed(f"while the server refuses: {a.name} is {s['mode']} at track {s['index']}, "
+                              f"expected not playing on track {place_a['index']}")
 
         answered = time.time()
         forwarder.refuse_identity(False)
