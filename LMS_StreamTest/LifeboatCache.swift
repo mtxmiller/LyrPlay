@@ -137,10 +137,104 @@ final class LifeboatCache {
     /// Never squeeze the phone: no download below this much free space.
     static let minFreeBytes: Int64 = 1024 * 1024 * 1024
 
+    // MARK: - Whose copies (bd 92bz.3, part 3 of 4)
+    //
+    // Two LMS servers number their tracks independently, so a copy belongs
+    // to the LMS it was downloaded from: its `server_uuid` (ServerIdentity).
+    // Everything the cache holds is per LMS, in `<root>/<uuid>/`: the
+    // copies, the covers and `plan.json`, which also lists the addresses
+    // that LMS was verified at. Downloads are staged in `<root>/staging/`.
+    //
+    // The cache exposes ONE server's folder at a time (`server`), decided
+    // from what the coordinator says about the connection (`Connection`),
+    // which the cache asks for before every use:
+    //
+    //  1. The LMS on the current connection is verified (it answered
+    //     `serverstatus` on this connection and lists our player as
+    //     connected): its folder. Only now does `token` exist, and only with
+    //     a token are plans applied, copies and covers downloaded, legacy
+    //     copies adopted and other servers' folders deleted.
+    //  2. Not verified (no connection, an outage, a probe still out, a 401):
+    //     the LMS that was last verified at the address Settings name, as
+    //     recorded with its copies. They may be played; nothing is fetched,
+    //     planned or deleted.
+    //  3. No such record, or the address's web port answered with another
+    //     uuid (even without listing our player): nothing is exposed.
+    //
+    // Whoever holds a plan reply, a download or a cover passes or checks the
+    // `Token` it started with: another LMS, another connection or a
+    // `removeAll()` since then, and it publishes nothing.
+
+    /// What the coordinator knows about the server now.
+    struct Connection: Equatable {
+        struct Verified: Equatable {
+            let identity: ServerIdentity
+            /// Counts SlimProto connects and disconnects (the coordinator's).
+            let connectionEpoch: Int
+        }
+        /// Host and web port of the active server in Settings: where
+        /// downloads are asked. nil with no server set.
+        var endpoint: ServerEndpoint?
+        /// "host:slimport" of that server: how builds before the per-server
+        /// layout named a plan's server (for adopting their copies).
+        var legacyName: String?
+        /// The LMS verified on the current connection to `endpoint`.
+        var verified: Verified?
+        /// The uuid `endpoint` answered with on this connection without
+        /// listing our player as connected.
+        var unverified: ServerIdentity?
+        /// The primary and, if enabled, the backup server in Settings: the
+        /// folders of the LMS recorded for these are kept.
+        var configured: Set<ServerEndpoint> = []
+        var configuredLegacyNames: Set<String> = []
+    }
+
+    /// The server, connection and `removeAll()` count an operation started
+    /// under. Only a verified connection has one.
+    struct Token: Equatable {
+        let server: ServerIdentity
+        let connectionEpoch: Int
+        let generation: Int
+    }
+
+    /// How the cache reaches the server (replaced in tests).
+    struct Transport {
+        /// A file download; the completion runs on any thread and the file
+        /// at its URL is gone when it returns.
+        var download: (URLRequest, @escaping (URL?, URLResponse?, Error?) -> Void) -> LifeboatDownloadTask
+        /// A small request (a cover); started at once.
+        var data: (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
+        /// The URL of a path on the active server in Settings.
+        var url: (String) -> URL?
+
+        static let lms = Transport(
+            download: { request, completion in URLSession.lms.downloadTask(with: request, completionHandler: completion) },
+            data: { request, completion in URLSession.lms.dataTask(with: request, completionHandler: completion).resume() },
+            url: { URL(string: SettingsManager.shared.buildURLString(path: $0)) })
+    }
+
     private let logger = OSLog(subsystem: "com.lmsstream", category: "Lifeboat")
     private let settings = SettingsManager.shared
-    private let directory: URL
-    private(set) var plan: [Track] = []
+    private let root: URL
+    private let defaults: UserDefaults
+    private let maxBytes: Int64
+    private let transport: Transport
+    private let connection: () -> Connection
+    /// The exposed server changed: a copy of the server before must not go
+    /// on playing. Called on main, after the call that noticed returns.
+    var onServerChange: (() -> Void)?
+
+    /// What `connection()` said when the exposed server was last decided.
+    private var attached: Connection?
+    /// The LMS whose folder is exposed (see the rules above).
+    private var exposed: ServerIdentity?
+    /// Address keys ("host:webport") each LMS was verified at. In memory for
+    /// every LMS verified this launch; on disk in its plan.json.
+    private var records: [ServerIdentity: Set<String>] = [:]
+    /// Counts `removeAll()` (bd 92bz.11). Main thread.
+    private var generation = 0
+
+    private var planTracks: [Track] = []
     /// What FLAC files are streamed as, learned from the stream of a FLAC
     /// track (the setting and the server's prioritizeNative decide it).
     /// Kept per server in UserDefaults so clearing the copies (feature off, a
@@ -149,79 +243,293 @@ final class LifeboatCache {
     /// stopped downloaded originals, then Opus again at play; bd xfk7).
     private var flacVariant: Variant = .original
     private var queue: [Track] = []
-    private var active: URLSessionDownloadTask?
-    private var activeID: String?
+    private var active: LifeboatDownloadTask?
+    /// The download in flight: a completion is acted on only if it is still
+    /// this one (a replacement may be for the same track id).
+    private var activeSerial: Int?
+    private var activeFileName: String?
+    private var downloadSerial = 0
     /// Downloads wait while the stream needs the link (SlimProtoCoordinator
     /// decides once a second, bd xrvg): the task in flight is suspended, not
     /// cancelled, and no new one starts.
-    private(set) var downloadsHeld = false
-    /// "server|variant" the server answered 400 for (no download rule): those
-    /// tracks get originals. Per launch, so installing the rule takes effect.
-    private var unavailable: Set<String> = []
-    /// "id|variant" downloads that failed or came back too short: not again this launch.
-    private var failed: Set<String> = []
+    private var held = false
+    /// What this launch found out about a server's downloads.
+    private struct LaunchRecord {
+        /// Variants the server answered 400 for (no download rule): those
+        /// tracks get originals. Per launch, so installing the rule takes effect.
+        var unavailable: Set<String> = []
+        /// "id|variant" downloads that failed or came back too short: not again this launch.
+        var failed: Set<String> = []
+    }
+    private var launchRecords: [ServerIdentity: LaunchRecord] = [:]
     /// Checked before each download (the network may have become metered).
     private var mayDownload: () -> Bool = { true }
     private var allowExpensive = true
-    /// Format of the stream the copies were made for, and whether LMS applied
-    /// ReplayGain to it: what a cold launch without a server needs to play them.
-    private(set) var streamFormat = ""
-    private(set) var replayGainApplied = false
-    /// The player's `replayGainMode` when the plan was made (bd i1qs).
-    private(set) var replayGainMode = 0
-    /// The server ("host:slimport") the plan's ids and indexes belong to.
-    private(set) var server: String?
-    /// LMS's current track (playlist index) when the plan was made: the first
-    /// `upcoming` track. Not `plan.first`: the plan skips tracks that can't be
-    /// downloaded (radio, streaming services, CUE). Saved with the plan, so a
-    /// phone that lost its recovery index still knows where it was.
-    private(set) var currentIndex: Int?
+    private var planStreamFormat = ""
+    private var planReplayGainApplied = false
+    private var planReplayGainMode = 0
+    private var planCurrentIndex: Int?
+    /// "uuid|cover" being fetched.
     private var artworkInFlight: Set<String> = []
 
     /// The plan, saved next to the files so a relaunch (no server) still knows them.
     /// Older plans (one `variant` for all tracks) still decode: unknown keys are ignored.
     private struct SavedPlan: Codable {
-        let tracks: [Track]
-        let streamFormat: String
-        let replayGainApplied: Bool
+        var tracks: [Track]
+        var streamFormat: String
+        var replayGainApplied: Bool
+        /// "host:slimport", written by builds before the per-server layout.
         var server: String? = nil
         var flacVariant: String? = nil
         var replayGainMode: Int? = nil
         var currentIndex: Int? = nil
+        /// The addresses ("host:webport") this folder's LMS was verified at.
+        var endpoints: [String]? = nil
     }
     private static let planFileName = "plan.json"
+    private static let stagingFolderName = "staging"
 
-    init() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        directory = caches.appendingPathComponent("Lifeboat", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    static var defaultRoot: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Lifeboat", isDirectory: true)
+    }
+
+    /// `root`, `defaults`, `transport` and `connection` are the test seams.
+    /// Nothing is exposed until the first use asks `connection`.
+    init(root: URL = LifeboatCache.defaultRoot, defaults: UserDefaults = .standard,
+         maxBytes: Int64 = LifeboatCache.maxBytes, transport: Transport = .lms,
+         connection: @escaping () -> Connection) {
+        self.root = root
+        self.defaults = defaults
+        self.maxBytes = maxBytes
+        self.transport = transport
+        self.connection = connection
+        let files = FileManager.default
+        // A download staged when the app last ended belongs to nothing now.
+        try? files.removeItem(at: stagingDirectory)
+        try? files.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        for identity in serverFolders() {
+            if let saved = readPlan(of: identity), let endpoints = saved.endpoints, !endpoints.isEmpty {
+                records[identity] = Set(endpoints)
+            }
+        }
+    }
+
+    private var stagingDirectory: URL { root.appendingPathComponent(Self.stagingFolderName, isDirectory: true) }
+
+    /// A server's folder: its uuid, which ServerIdentity guarantees is
+    /// 36 characters of hex digits and dashes.
+    private func folder(of identity: ServerIdentity) -> URL {
+        root.appendingPathComponent(identity.uuid, isDirectory: true)
+    }
+
+    private var directory: URL? { exposed.map(folder(of:)) }
+
+    /// The servers that have a folder.
+    private func serverFolders() -> [ServerIdentity] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).compactMap { name in
+            guard let identity = ServerIdentity(uuid: name), identity.uuid == name else { return nil }
+            return identity
+        }
+    }
+
+    /// Files directly in the root: the layout before per-server folders.
+    private func legacyFileNames() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter { name in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path, isDirectory: &isDirectory)
+                && !isDirectory.boolValue
+        }
+    }
+
+    // MARK: - The exposed server
+
+    /// The LMS whose copies and plan are exposed now; nil: none.
+    var server: ServerIdentity? {
+        refresh()
+        return exposed
+    }
+
+    /// Non-nil while `server` is verified on the current connection: take it
+    /// when an operation starts and hand it back with the result.
+    var token: Token? {
+        refresh()
+        return currentToken
+    }
+
+    private var currentToken: Token? {
+        guard let verified = attached?.verified, verified.identity == exposed else { return nil }
+        return Token(server: verified.identity, connectionEpoch: verified.connectionEpoch, generation: generation)
+    }
+
+    /// The LMS recorded for an address; nil when none or more than one is.
+    private func recordedServer(for endpoint: ServerEndpoint) -> ServerIdentity? {
+        let found = records.filter { $0.value.contains(endpoint.key) }.keys
+        return found.count == 1 ? found.first : nil
+    }
+
+    /// Asks the coordinator where we are and applies the rules above.
+    private func refresh() {
+        let now = connection()
+        guard now != attached else { return }
+        let before = exposed
+        let tokenBefore = currentToken
+        attached = now
+        if let verified = now.verified, let endpoint = now.endpoint {
+            let adopted = noteVerified(verified.identity, at: endpoint, connection: now)
+            expose(verified.identity, reload: adopted)
+        } else if let endpoint = now.endpoint, let recorded = recordedServer(for: endpoint),
+                  now.unverified == nil || now.unverified == recorded {
+            expose(recorded)
+        } else {
+            expose(nil)
+        }
+        if currentToken != tokenBefore {
+            // Another connection or no verified one: what was being fetched
+            // is not published (the next plan queues it again).
+            stopDownloads()
+        }
+        guard exposed != before else { return }
+        os_log(.default, log: logger, "🛟 Saved copies: now %{public}s (was %{public}s)%{public}s",
+               exposed?.uuid ?? "none", before?.uuid ?? "none",
+               exposed == nil ? "" : currentToken == nil ? " - not verified on this connection: play only" : " - verified")
+        if let changed = onServerChange {
+            DispatchQueue.main.async(execute: changed)
+        }
+    }
+
+    private func expose(_ identity: ServerIdentity?, reload: Bool = false) {
+        guard identity != exposed || reload else { return }
+        stopDownloads()
+        exposed = identity
+        planTracks = []
+        planCurrentIndex = nil
+        planStreamFormat = ""
+        planReplayGainApplied = false
+        planReplayGainMode = 0
         // The saved plan's variant names this launch's files until the first
         // plan resolves it (learned for the server, or guessed).
         flacVariant = loadPlan().flatMap(Variant.init(rawValue:)) ?? .original
     }
 
-    /// What FLAC streamed as, per server ("host:slimport" → variant raw value).
+    /// `identity` was verified at `endpoint` on the current connection: the
+    /// address is recorded as this LMS's (and no other's), copies from the
+    /// layout before per-server folders are adopted, and the folders of
+    /// servers that are neither this one nor recorded for a server in
+    /// Settings are deleted. Returns true if copies were adopted.
+    private func noteVerified(_ identity: ServerIdentity, at endpoint: ServerEndpoint, connection: Connection) -> Bool {
+        for (other, endpoints) in records where other != identity && endpoints.contains(endpoint.key) {
+            records[other]?.remove(endpoint.key)
+            os_log(.default, log: logger, "🛟 %{public}s is not server %{public}s any more", endpoint.logDescription, other.uuid)
+            persistRecord(of: other)
+        }
+        let isNew = records[identity, default: []].insert(endpoint.key).inserted
+        let adopted = adoptLegacyCopies(into: identity, connection: connection)
+        if isNew || adopted { persistRecord(of: identity) }
+
+        var keep: Set<ServerIdentity> = [identity]
+        for configured in connection.configured {
+            if let recorded = recordedServer(for: configured) { keep.insert(recorded) }
+        }
+        for other in serverFolders() where !keep.contains(other) {
+            os_log(.default, log: logger, "🛟 Deleting the saved copies of server %{public}s - connected to %{public}s, and no server in Settings is that one",
+                   other.uuid, identity.uuid)
+            removeServer(other)
+        }
+        return adopted
+    }
+
+    private func removeServer(_ identity: ServerIdentity) {
+        try? FileManager.default.removeItem(at: folder(of: identity))
+        records[identity] = nil
+        launchRecords[identity] = nil
+    }
+
+    /// Copies saved by a build before per-server folders lie directly in the
+    /// root, with a plan that names its server as "host:slimport". They
+    /// become the copies of the first LMS that is verified at that address;
+    /// if the plan names the other server in Settings they wait for it; any
+    /// other (or a plan with no server) cannot be attributed and is deleted.
+    private func adoptLegacyCopies(into identity: ServerIdentity, connection: Connection) -> Bool {
+        let names = legacyFileNames()
+        guard !names.isEmpty else { return false }
+        let files = FileManager.default
+        let legacy = (try? Data(contentsOf: root.appendingPathComponent(Self.planFileName)))
+            .flatMap { try? JSONDecoder().decode(SavedPlan.self, from: $0) }
+        guard let name = legacy?.server, let mine = connection.legacyName, name == mine else {
+            if let name = legacy?.server, connection.configuredLegacyNames.contains(name) {
+                return false  // the other server's in Settings: until it is verified
+            }
+            os_log(.default, log: logger, "🛟 %d files saved by an earlier version are not this server's - deleted", names.count)
+            for name in names { try? files.removeItem(at: root.appendingPathComponent(name)) }
+            return false
+        }
+        let destination = folder(of: identity)
+        try? files.createDirectory(at: destination, withIntermediateDirectories: true)
+        var moved = 0
+        for name in names {
+            let from = root.appendingPathComponent(name)
+            let to = destination.appendingPathComponent(name)
+            if files.fileExists(atPath: to.path) {
+                try? files.removeItem(at: from)
+            } else if (try? files.moveItem(at: from, to: to)) != nil {
+                moved += 1
+            } else {
+                try? files.removeItem(at: from)
+            }
+        }
+        // What FLAC streams as was learned under the old name.
+        var learned = learnedFlacVariants()
+        if let old = learned.removeValue(forKey: mine) {
+            if learned[identity.uuid] == nil { learned[identity.uuid] = old }
+            defaults.set(learned, forKey: Self.learnedFlacVariantsKey)
+        }
+        os_log(.default, log: logger, "🛟 Adopted %d files saved by an earlier version as server %{public}s's",
+               moved, identity.uuid)
+        return true
+    }
+
+    private func readPlan(of identity: ServerIdentity) -> SavedPlan? {
+        (try? Data(contentsOf: folder(of: identity).appendingPathComponent(Self.planFileName)))
+            .flatMap { try? JSONDecoder().decode(SavedPlan.self, from: $0) }
+    }
+
+    /// Writes a server's addresses into its plan.json, if it has one (a
+    /// server with nothing saved has no folder; the next plan writes them).
+    private func persistRecord(of identity: ServerIdentity) {
+        guard var saved = readPlan(of: identity) else { return }
+        saved.endpoints = records[identity].map { $0.sorted() }
+        saved.server = nil
+        guard let data = try? JSONEncoder().encode(saved) else { return }
+        try? data.write(to: folder(of: identity).appendingPathComponent(Self.planFileName), options: .atomic)
+    }
+
+    // MARK: - What FLAC streams as
+
+    /// What FLAC streamed as, per server (uuid → variant raw value).
     /// Not promoted from plan.json: a build 3 plan made while stopped holds
     /// the unlearned default.
     private static let learnedFlacVariantsKey = "LifeboatFlacVariants"
-    private static func learnedFlacVariants() -> [String: String] {
-        UserDefaults.standard.dictionary(forKey: learnedFlacVariantsKey) as? [String: String] ?? [:]
-    }
-    private static func learnedKey(_ server: String?) -> String { server ?? "" }
-
-    /// A FLAC stream from `server` has said what FLAC becomes, and the Audio
-    /// Format setting hasn't changed since.
-    func flacVariantLearned(for server: String?) -> Bool {
-        Self.learnedFlacVariants()[Self.learnedKey(server)] != nil
+    private func learnedFlacVariants() -> [String: String] {
+        defaults.dictionary(forKey: Self.learnedFlacVariantsKey) as? [String: String] ?? [:]
     }
 
-    /// Before a plan: the value learned from this server or, given the
-    /// server's prioritizeNative, a guess as LMS would make it. Nothing to
-    /// go on → unchanged.
-    func resolveFlacVariant(server: String?, prioritizeNative: Bool?) {
+    /// A FLAC stream from the exposed server has said what FLAC becomes, and
+    /// the Audio Format setting hasn't changed since.
+    var flacVariantLearned: Bool {
+        refresh()
+        return exposed.map { learnedFlacVariants()[$0.uuid] != nil } ?? false
+    }
+
+    /// Before a plan: the value learned from the exposed server or, given
+    /// the server's prioritizeNative, a guess as LMS would make it. Nothing
+    /// to go on → unchanged.
+    func resolveFlacVariant(prioritizeNative: Bool?) {
+        refresh()
+        guard let server = exposed else { return }
         let resolved: Variant
         let why: String
-        if let learned = Self.learnedFlacVariants()[Self.learnedKey(server)].flatMap(Variant.init(rawValue:)) {
+        if let learned = learnedFlacVariants()[server.uuid].flatMap(Variant.init(rawValue:)) {
             resolved = learned
             why = "learned"
         } else if let prioritizeNative = prioritizeNative {
@@ -252,7 +560,7 @@ final class LifeboatCache {
     /// Settings › Audio Format changed: what FLAC streams as may have too, on
     /// every server. The next plan guesses again until a FLAC streams.
     func audioFormatSettingChanged() {
-        UserDefaults.standard.removeObject(forKey: Self.learnedFlacVariantsKey)
+        defaults.removeObject(forKey: Self.learnedFlacVariantsKey)
     }
 
     // MARK: - Planning
@@ -271,14 +579,24 @@ final class LifeboatCache {
         return picked
     }
 
-    /// New queue from LMS. Starts downloading what's missing and deletes
-    /// copies that left the window.
+    /// New queue from LMS, asked under `token`. Starts downloading what's
+    /// missing and deletes copies that left the window. Returns false, and
+    /// changes nothing, when `token` is not the current one: the reply is
+    /// for another server or connection, or the copies were removed since.
     /// `streamSourceType`: the file type of the track the current stream
     /// belongs to (the next track's while it decodes ahead).
+    @discardableResult
     func update(upcoming: [Track], elapsed: Double, streamFormat: String, streamSourceType: String? = nil,
-                replayGainApplied: Bool = false, replayGainMode: Int = 0, server: String? = nil,
+                replayGainApplied: Bool = false, replayGainMode: Int = 0, token: Token,
                 lookahead: TimeInterval = lookahead,
-                mayDownload: @escaping () -> Bool = { true }, allowExpensive: Bool = true) {
+                mayDownload: @escaping () -> Bool = { true }, allowExpensive: Bool = true) -> Bool {
+        refresh()
+        guard token == currentToken, let directory = directory else {
+            os_log(.default, log: logger, "🛟 Plan for server %{public}s (connection %d) not applied - now %{public}s",
+                   token.server.uuid, token.connectionEpoch,
+                   currentToken.map { "\($0.server.uuid) (connection \($0.connectionEpoch))" } ?? "no verified server")
+            return false
+        }
         self.mayDownload = mayDownload
         self.allowExpensive = allowExpensive
         let wanted = Self.select(upcoming, elapsed: elapsed, lookahead: lookahead)
@@ -290,46 +608,82 @@ final class LifeboatCache {
                 os_log(.info, log: logger, "🛟 FLAC files stream as %{public}s: their copies follow", learned.name)
                 flacVariant = learned
             }
-            var learnedAll = Self.learnedFlacVariants()
-            learnedAll[Self.learnedKey(server)] = learned.rawValue
-            UserDefaults.standard.set(learnedAll, forKey: Self.learnedFlacVariantsKey)
+            var learnedAll = learnedFlacVariants()
+            learnedAll[token.server.uuid] = learned.rawValue
+            defaults.set(learnedAll, forKey: Self.learnedFlacVariantsKey)
         }
-        plan = wanted
-        currentIndex = upcoming.first?.index
-        self.streamFormat = streamFormat
-        self.replayGainApplied = replayGainApplied
-        self.replayGainMode = replayGainMode
-        self.server = server
+        planTracks = wanted
+        planCurrentIndex = upcoming.first?.index
+        planStreamFormat = streamFormat
+        planReplayGainApplied = replayGainApplied
+        planReplayGainMode = replayGainMode
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         savePlan()
         let keep = Set(wanted.map { fileName(for: $0) } + wanted.compactMap { $0.coverID.map(artFileName) })
             .union([Self.planFileName])
         for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        where !keep.contains(name) && !name.hasSuffix(".part") {
+        where !keep.contains(name) {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
-        queue = wanted.filter { !hasFile($0) && $0.id != activeID  // not again while it downloads
+        if let name = activeFileName, !wanted.contains(where: { fileName(for: $0) == name }) {
+            // The file in flight is not wanted any more (the song left the
+            // plan, or its copy is now another variant).
+            stopActiveDownload()
+        }
+        let failed = launchRecords[token.server]?.failed ?? []
+        queue = wanted.filter { !hasFile($0) && fileName(for: $0) != activeFileName  // not again while it downloads
             && !failed.contains("\($0.id)|\(variant(for: $0).rawValue)") }
         if mayDownload() {
             // Copies saved before their cover was (or by an older build).
             for track in wanted where hasFile(track) { downloadArtwork(for: track) }
         }
-        if let activeID = activeID, !wanted.contains(where: { $0.id == activeID }) {
-            active?.cancel()
-            active = nil
-            self.activeID = nil
-        }
         os_log(.info, log: logger, "🛟 Plan: %d tracks (%.0f min), %d to download (%{public}s)",
                wanted.count, wanted.reduce(0) { $0 + $1.duration } / 60, queue.count, flacVariant.name)
         downloadNext()
+        return true
+    }
+
+    /// The exposed server's plan.
+    var plan: [Track] {
+        refresh()
+        return planTracks
+    }
+
+    /// Format of the stream the copies were made for, and whether LMS applied
+    /// ReplayGain to it: what a cold launch without a server needs to play them.
+    var streamFormat: String {
+        refresh()
+        return planStreamFormat
+    }
+
+    var replayGainApplied: Bool {
+        refresh()
+        return planReplayGainApplied
+    }
+
+    /// The player's `replayGainMode` when the plan was made (bd i1qs).
+    var replayGainMode: Int {
+        refresh()
+        return planReplayGainMode
+    }
+
+    /// LMS's current track (playlist index) when the plan was made: the first
+    /// `upcoming` track. Not `plan.first`: the plan skips tracks that can't be
+    /// downloaded (radio, streaming services, CUE). Saved with the plan, so a
+    /// phone that lost its recovery index still knows where it was.
+    var currentIndex: Int? {
+        refresh()
+        return planCurrentIndex
     }
 
     func track(at index: Int) -> Track? {
-        plan.first { $0.index == index }
+        refresh()
+        return planTracks.first { $0.index == index }
     }
 
     /// The downloaded copy of the track at playlist `index`, if complete.
     func fileURL(forIndex index: Int) -> URL? {
-        guard let track = track(at: index), hasFile(track) else { return nil }
+        guard let track = track(at: index), hasFile(track), let directory = directory else { return nil }
         return directory.appendingPathComponent(fileName(for: track))
     }
 
@@ -348,13 +702,14 @@ final class LifeboatCache {
     }
 
     var downloadSummary: DownloadSummary {
+        let plan = self.plan
         let saved = plan.filter { hasFile($0) }
         return DownloadSummary(
             savedSeconds: saved.reduce(0) { $0 + $1.duration },
             plannedSeconds: plan.reduce(0) { $0 + $1.duration },
             savedCount: saved.count, plannedCount: plan.count,
-            pendingCount: queue.count + (activeID == nil ? 0 : 1),
-            storageFull: !queue.isEmpty && activeID == nil && !storageHasRoom())
+            pendingCount: queue.count + (activeSerial == nil ? 0 : 1),
+            storageFull: !queue.isEmpty && activeSerial == nil && !storageHasRoom())
     }
 
     /// The complete copy of the track at playlist `index`, with the strm
@@ -395,52 +750,55 @@ final class LifeboatCache {
     /// The file to fetch for `track`: see `Variant`.
     private func variant(for track: Track) -> Variant {
         guard track.sourceType == "flc", flacVariant != .original,
-              !unavailable.contains("\(server ?? "")|\(flacVariant.rawValue)") else { return .original }
+              !(exposed.flatMap { launchRecords[$0] }?.unavailable.contains(flacVariant.rawValue) ?? false) else { return .original }
         return flacVariant
     }
 
     /// The saved cover of the track at playlist `index`, if downloaded.
     func artworkURL(forIndex index: Int) -> URL? {
-        guard let cover = track(at: index)?.coverID else { return nil }
+        guard let cover = track(at: index)?.coverID, let directory = directory else { return nil }
         let url = directory.appendingPathComponent(artFileName(cover))
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    /// Space the downloaded copies take, for the settings screen.
-    static func storageUsed() -> Int64 {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = caches.appendingPathComponent("Lifeboat", isDirectory: true)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        return names.reduce(Int64(0)) { sum, name in
-            let attrs = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(name).path)
-            return sum + ((attrs?[.size] as? NSNumber)?.int64Value ?? 0)
+    /// Space everything saved takes (every server's folder and the staged
+    /// downloads), for the settings screen and the storage cap.
+    static func storageUsed(in root: URL = defaultRoot) -> Int64 {
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+        var sum: Int64 = 0
+        for case let url as URL in files {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if values?.isRegularFile == true { sum += Int64(values?.fileSize ?? 0) }
         }
+        return sum
     }
 
     /// Delete all downloaded copies (the setting was turned off).
     static func clearStorage() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        let dir = caches.appendingPathComponent("Lifeboat", isDirectory: true)
+        let dir = defaultRoot
         for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
         }
     }
 
-    /// Counts `removeAll()`: a plan reply, download or cover that was under
-    /// way before it publishes nothing afterwards (bd 92bz.11). Main thread.
-    private(set) var generation = 0
-
+    /// Everything goes: every server's folder, the staged downloads, files
+    /// of the layout before per-server folders, what this launch learned
+    /// about failed downloads. A plan reply, download or cover that was under
+    /// way publishes nothing afterwards (bd 92bz.11): its token is void.
+    /// The exposed server stays the exposed server, with nothing saved.
     func removeAll() {
+        refresh()
         generation += 1
-        plan = []
-        currentIndex = nil
-        active?.cancel()
-        active = nil
-        activeID = nil
-        queue = []
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        planTracks = []
+        planCurrentIndex = nil
+        stopDownloads()
+        launchRecords = [:]
+        artworkInFlight = []
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
         }
+        try? FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        records = records.filter { $0.key == exposed }
     }
 
     // MARK: - Downloads (one at a time)
@@ -451,59 +809,64 @@ final class LifeboatCache {
     }
     private func artFileName(_ coverID: String) -> String { "\(coverID).art" }
 
-    /// The cover for the offline player (one per album; small next to the audio).
-    private func downloadArtwork(for track: Track) {
-        guard let cover = track.coverID, !cover.isEmpty else { return }
-        let dest = directory.appendingPathComponent(artFileName(cover))
-        guard !FileManager.default.fileExists(atPath: dest.path), !artworkInFlight.contains(cover),
-              let url = URL(string: settings.buildURLString(path: "/music/\(cover)/cover_600x600.jpg")) else { return }
-        artworkInFlight.insert(cover)
-        let startedIn = generation
+    private func request(_ url: URL) -> URLRequest {
         var request = URLRequest(url: url)
         request.allowsExpensiveNetworkAccess = allowExpensive
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
         if let auth = settings.generateAuthHeader() {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
         }
-        URLSession.lms.dataTask(with: request) { [weak self] data, response, _ in
+        return request
+    }
+
+    /// The cover for the offline player (one per album; small next to the audio).
+    private func downloadArtwork(for track: Track) {
+        guard let cover = track.coverID, !cover.isEmpty, let token = currentToken, let directory = directory else { return }
+        let dest = directory.appendingPathComponent(artFileName(cover))
+        let inFlight = "\(token.server.uuid)|\(cover)"
+        guard !FileManager.default.fileExists(atPath: dest.path), !artworkInFlight.contains(inFlight),
+              let url = transport.url("/music/\(cover)/cover_600x600.jpg") else { return }
+        artworkInFlight.insert(inFlight)
+        transport.data(request(url)) { [weak self] data, response, _ in
             let ok = (response as? HTTPURLResponse)?.statusCode == 200
-            // Written on main, where removeAll() runs: after one, not at all.
+            // Written on main, where the exposed server changes and
+            // removeAll() runs: after either, not at all.
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.artworkInFlight.remove(cover)
-                if let data = data, !data.isEmpty, ok, self.generation == startedIn {
+                self.artworkInFlight.remove(inFlight)
+                self.refresh()
+                if let data = data, !data.isEmpty, ok, self.currentToken == token {
                     try? data.write(to: dest, options: .atomic)
                 }
             }
-        }.resume()
+        }
     }
 
     private func savePlan() {
-        let saved = SavedPlan(tracks: plan, streamFormat: streamFormat,
-                              replayGainApplied: replayGainApplied, server: server,
-                              flacVariant: flacVariant.rawValue, replayGainMode: replayGainMode,
-                              currentIndex: currentIndex)
+        guard let server = exposed else { return }
+        let saved = SavedPlan(tracks: planTracks, streamFormat: planStreamFormat,
+                              replayGainApplied: planReplayGainApplied,
+                              flacVariant: flacVariant.rawValue, replayGainMode: planReplayGainMode,
+                              currentIndex: planCurrentIndex, endpoints: records[server].map { $0.sorted() })
         guard let data = try? JSONEncoder().encode(saved) else { return }
-        try? data.write(to: directory.appendingPathComponent(Self.planFileName), options: .atomic)
+        try? data.write(to: folder(of: server).appendingPathComponent(Self.planFileName), options: .atomic)
     }
 
-    /// Returns the FLAC variant the plan was saved with, if any.
-    @discardableResult
+    /// Loads the exposed server's plan; returns the FLAC variant it was saved with, if any.
     private func loadPlan() -> String? {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(Self.planFileName)),
-              let saved = try? JSONDecoder().decode(SavedPlan.self, from: data) else { return nil }
-        plan = saved.tracks
-        streamFormat = saved.streamFormat
-        replayGainApplied = saved.replayGainApplied
-        replayGainMode = saved.replayGainMode ?? (saved.replayGainApplied ? 1 : 0)  // plans from before bd i1qs
-        server = saved.server
-        currentIndex = saved.currentIndex
-        os_log(.info, log: logger, "🛟 Loaded saved plan: %d tracks", plan.count)
+        guard let server = exposed, let saved = readPlan(of: server) else { return nil }
+        planTracks = saved.tracks
+        planStreamFormat = saved.streamFormat
+        planReplayGainApplied = saved.replayGainApplied
+        planReplayGainMode = saved.replayGainMode ?? (saved.replayGainApplied ? 1 : 0)  // plans from before bd i1qs
+        planCurrentIndex = saved.currentIndex
+        os_log(.info, log: logger, "🛟 Loaded saved plan: %d tracks", planTracks.count)
         return saved.flacVariant
     }
 
     private func hasFile(_ track: Track) -> Bool {
-        FileManager.default.fileExists(atPath: directory.appendingPathComponent(fileName(for: track)).path)
+        guard let directory = directory else { return false }
+        return FileManager.default.fileExists(atPath: directory.appendingPathComponent(fileName(for: track)).path)
     }
 
     /// Smaller than any real copy of `duration` seconds (16 kbit/s): an empty
@@ -513,35 +876,30 @@ final class LifeboatCache {
         bytes < max(16_000, Int64(duration * 2_000))
     }
 
-    private func directorySize() -> Int64 {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        return names.reduce(Int64(0)) { sum, name in
-            let attrs = try? FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(name).path)
-            return sum + ((attrs?[.size] as? NSNumber)?.int64Value ?? 0)
-        }
-    }
-
     /// What the phone would free for important data (purgeable space counts).
     private func freeSpace() -> Int64 {
         #if os(tvOS)
-        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey])
         return values.flatMap { $0.volumeAvailableCapacity.map(Int64.init) } ?? Int64.max
         #else
-        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return values?.volumeAvailableCapacityForImportantUsage ?? Int64.max
         #endif
     }
 
-    /// Under the copies cap and leaving the phone its headroom.
+    /// Under the cap for all servers' copies together, and leaving the phone its headroom.
     private func storageHasRoom() -> Bool {
-        directorySize() < Self.maxBytes && freeSpace() > Self.minFreeBytes
+        Self.storageUsed(in: root) < maxBytes && freeSpace() > Self.minFreeBytes
     }
+
+    /// Downloads wait: see `holdDownloads`.
+    var downloadsHeld: Bool { held }
 
     /// Suspend or resume the downloads (a suspended URLSession task moves no
     /// bytes and has no timeout; it goes on from where it was).
     func holdDownloads(_ hold: Bool) {
-        guard hold != downloadsHeld else { return }
-        downloadsHeld = hold
+        guard hold != held else { return }
+        held = hold
         if hold {
             active?.suspend()
         } else {
@@ -550,76 +908,103 @@ final class LifeboatCache {
         }
     }
 
+    private func stopActiveDownload() {
+        active?.cancel()
+        active = nil
+        activeSerial = nil
+        activeFileName = nil
+    }
+
+    private func stopDownloads() {
+        stopActiveDownload()
+        queue = []
+    }
+
     private func downloadNext() {
-        guard active == nil, !queue.isEmpty, !downloadsHeld else { return }
+        refresh()
+        guard active == nil, !queue.isEmpty, !held, let token = currentToken, let directory = directory else { return }
         guard mayDownload() else {
             os_log(.info, log: logger, "🛟 Not downloading now (metered network)")
             return
         }
+        if !storageHasRoom() {
+            // The server in use comes first: another server's copies (a
+            // backup that is a different LMS) make room for its own.
+            for other in serverFolders() where other != token.server {
+                os_log(.default, log: logger, "🛟 No room - deleting the saved copies of server %{public}s", other.uuid)
+                removeServer(other)
+            }
+        }
         guard storageHasRoom() else {
             os_log(.info, log: logger, "🛟 No room (%lld MB of copies, %lld MB free) - not downloading more",
-                   directorySize() / 1_048_576, freeSpace() / 1_048_576)
+                   Self.storageUsed(in: root) / 1_048_576, freeSpace() / 1_048_576)
             return
         }
         let track = queue.removeFirst()
         let usedVariant = variant(for: track)
-        let path = "/music/\(track.id)/download\(usedVariant.urlSuffix)"
-        guard let url = URL(string: settings.buildURLString(path: path)) else { return }
-        var request = URLRequest(url: url)
-        request.allowsExpensiveNetworkAccess = allowExpensive
-        request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
-        if let auth = settings.generateAuthHeader() {
-            request.setValue(auth, forHTTPHeaderField: "Authorization")
-        }
+        let name = fileName(for: track.id, variant: usedVariant)
+        guard let url = transport.url("/music/\(track.id)/download\(usedVariant.urlSuffix)") else { return }
         let started = Date()
-        let usedServer = server ?? ""
-        let startedIn = generation
-        activeID = track.id
-        let task = URLSession.lms.downloadTask(with: request) { [weak self] location, response, error in
+        downloadSerial += 1
+        let serial = downloadSerial
+        let staging = stagingDirectory
+        activeSerial = serial
+        activeFileName = name
+        let task = transport.download(request(url)) { [weak self] location, response, error in
             // Move the file before returning: the temporary one is deleted afterwards.
-            var stored: URL?
+            var staged: URL?
+            var tooSmall: Int64?
             var status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if let location = location, error == nil, status == 200 || status == 206, let self = self {
+            if let location = location, error == nil, status == 200 || status == 206 {
                 let size = ((try? FileManager.default.attributesOfItem(atPath: location.path))?[.size] as? NSNumber)?.int64Value ?? 0
-                guard !Self.isImplausiblySmall(bytes: size, duration: track.duration) else {
-                    DispatchQueue.main.async {
-                        guard self.activeID == track.id else { return }
-                        os_log(.error, log: self.logger, "🛟 Download of track %{public}s too short (%lld bytes for %.0fs) - not kept",
-                               track.id, size, track.duration)
-                        self.active = nil
-                        self.activeID = nil
-                        self.failed.insert("\(track.id)|\(usedVariant.rawValue)")
-                        self.downloadNext()
+                if Self.isImplausiblySmall(bytes: size, duration: track.duration) {
+                    tooSmall = size
+                } else {
+                    // Out of URLSession's temporary file, but not into the
+                    // server's folder yet: that happens on main, where the
+                    // exposed server changes and removeAll() runs. (The
+                    // staging folder is not made here: after a removeAll()
+                    // it may be gone, and then nothing is kept.)
+                    let part = staging.appendingPathComponent("\(UUID().uuidString).part")
+                    do {
+                        try FileManager.default.moveItem(at: location, to: part)
+                        staged = part
+                    } catch {
+                        status = -1
                     }
-                    return
-                }
-                // Out of URLSession's temporary file, but not into the cache
-                // yet: that happens on main, where removeAll() runs.
-                let staged = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("lifeboat-\(UUID().uuidString).download")
-                do {
-                    try FileManager.default.moveItem(at: location, to: staged)
-                    stored = staged
-                } catch {
-                    status = -1
                 }
             }
             DispatchQueue.main.async {
-                guard let self = self, self.activeID == track.id, self.generation == startedIn else {
-                    if let stored = stored { try? FileManager.default.removeItem(at: stored) }
+                guard let self = self else {
+                    if let staged = staged { try? FileManager.default.removeItem(at: staged) }
+                    return
+                }
+                self.refresh()
+                // Still the download in flight, for the server and the
+                // connection it was started on, and no removeAll() since.
+                guard self.activeSerial == serial, self.currentToken == token else {
+                    if let staged = staged { try? FileManager.default.removeItem(at: staged) }
                     return
                 }
                 self.active = nil
-                self.activeID = nil
-                if let staged = stored {
-                    let dest = self.directory.appendingPathComponent(self.fileName(for: track.id, variant: usedVariant))
+                self.activeSerial = nil
+                self.activeFileName = nil
+                if let size = tooSmall {
+                    os_log(.error, log: self.logger, "🛟 Download of track %{public}s too short (%lld bytes for %.0fs) - not kept",
+                           track.id, size, track.duration)
+                    self.launchRecords[token.server, default: LaunchRecord()].failed.insert("\(track.id)|\(usedVariant.rawValue)")
+                    self.downloadNext()
+                    return
+                }
+                var stored: URL?
+                if let staged = staged {
+                    let dest = directory.appendingPathComponent(name)
                     try? FileManager.default.removeItem(at: dest)
                     do {
                         try FileManager.default.moveItem(at: staged, to: dest)
                         stored = dest
                     } catch {
                         try? FileManager.default.removeItem(at: staged)
-                        stored = nil
                         status = -1
                     }
                 }
@@ -632,12 +1017,14 @@ final class LifeboatCache {
                     // FLAC files only ask for a transcode, so this is the server's rule missing.
                     os_log(.info, log: self.logger, "🛟 Server has no %{public}s download rule - using original files",
                            usedVariant.name)
-                    self.unavailable.insert("\(usedServer)|\(usedVariant.rawValue)")
+                    self.launchRecords[token.server, default: LaunchRecord()].unavailable.insert(usedVariant.rawValue)
                     self.queue.insert(track, at: 0)
                 } else {
                     os_log(.error, log: self.logger, "🛟 Download of track %{public}s failed (HTTP %d, %{public}s)",
                            track.id, status, error?.localizedDescription ?? "-")
-                    if status >= 400 { self.failed.insert("\(track.id)|\(usedVariant.rawValue)") }
+                    if status >= 400 {
+                        self.launchRecords[token.server, default: LaunchRecord()].failed.insert("\(track.id)|\(usedVariant.rawValue)")
+                    }
                 }
                 self.downloadNext()
             }
@@ -646,3 +1033,12 @@ final class LifeboatCache {
         task.resume()
     }
 }
+
+/// A download in flight, as the cache drives it (URLSessionDownloadTask, or a test's).
+protocol LifeboatDownloadTask: AnyObject {
+    func resume()
+    func suspend()
+    func cancel()
+}
+
+extension URLSessionTask: LifeboatDownloadTask {}

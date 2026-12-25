@@ -68,10 +68,14 @@ enum CopyPlaybackDecision: Equatable {
     /// - Parameters:
     ///   - enabled: the setting is on and we are not in a sync group.
     ///   - sameServer: the copies came from the server we are connected to.
+    ///   - serverVerified: that server was verified on this connection (its
+    ///     uuid, bd 92bz.3). Starting a song from its copy needs it; a copy
+    ///     that already plays is kept (handback) on the server last verified
+    ///     at this address.
     ///   - afterDecodeEnd: this strm answers our STMd (the next song, gaplessly).
     ///   - afterDecodeError: an STMn went out since the last strm (LMS skips ahead
     ///     from the failed song, not from the playing one).
-    static func decide(strmFormat: String, enabled: Bool, sameServer: Bool,
+    static func decide(strmFormat: String, enabled: Bool, sameServer: Bool, serverVerified: Bool = true,
                        afterDecodeEnd: Bool, afterDecodeError: Bool,
                        server: ServerState, copies: [Int: SavedCopy],
                        playing: PlayingCopy?, handback: ExpectedHandback?) -> CopyPlaybackDecision {
@@ -83,6 +87,7 @@ enum CopyPlaybackDecision: Equatable {
         guard let current = server.index, server.tracks > 0 else { return .stream("no status") }
 
         if afterDecodeEnd {
+            guard serverVerified else { return .stream("the server is not verified on this connection yet") }
             guard let next = nextIndex(after: current, tracks: server.tracks, repeatMode: server.repeatMode) else {
                 return .stream("end of the playlist")
             }
@@ -103,6 +108,7 @@ enum CopyPlaybackDecision: Equatable {
             return .handback(startOffset: start)
         }
 
+        guard serverVerified else { return .stream("the server is not verified on this connection yet") }
         // Anything else must start at the beginning of the song: LMS reported
         // the start offset clipped to the duration, so a time at the very end is no proof.
         guard let start = server.time, start <= startTolerance,

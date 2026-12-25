@@ -258,7 +258,13 @@ class SlimProtoCoordinator: ObservableObject {
     /// LMS's forgotten-player restart was muted (it would play the wrong place).
     private var lifeboatRestartMuted = false
     /// Downloaded copies of the queue (ride out network loss, phase 2).
-    private let lifeboat = LifeboatCache()
+    /// The cache asks which server this is before every use and exposes only
+    /// that server's copies (bd 92bz.3): see `lifeboatConnection`.
+    private lazy var lifeboat: LifeboatCache = {
+        let cache = LifeboatCache(connection: { [unowned self] in self.lifeboatConnection })
+        cache.onServerChange = { [weak self] in self?.savedCopiesServerChanged() }
+        return cache
+    }()
     /// Playing a downloaded copy now (no stream from LMS).
     private var lifeboatActive = false
     /// A downloaded copy of a LATER track played since LMS last streamed to
@@ -268,6 +274,14 @@ class SlimProtoCoordinator: ObservableObject {
     private var lifeboatUsed = false
     private var lifeboatWatchTimer: Timer?
     private var lifeboatPlanAt: Date?
+    /// Orders the plan replies: one older than the last applied is dropped.
+    private var lifeboatPlanIssued = 0
+    private var lifeboatPlanGate = MonotonicGate()
+    /// When the identity probe of this connection ended without a verified
+    /// server (a 401, our player not listed): asked again at most every
+    /// `identityReprobeInterval` while a download plan waits for it.
+    private var identityProbeEndedAt: Date?
+    static let identityReprobeInterval: TimeInterval = 30
     /// Asks LMS for the queue's `playlist_timestamp` while the 3 s status
     /// poll isn't running (connected, idle), so the copies follow the queue
     /// without a stream (bd tcr5); seen/last: the first reply of a connection
@@ -2058,6 +2072,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         prioritizeNativeOneShot = nil
         serverReplayGainMode = nil
         startQueueWatch()
+        identityProbeEndedAt = nil
         serverIdentityProbe.start()
 
         // UNIFIED RECOVERY: Handle based on trigger type (LMS_StreamTest-6lb)
@@ -2090,6 +2105,8 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         streamRerequest.void()  // the failed open belonged to this connection
         serverIdentityProbe.cancel()
         connectionIdentity = nil
+        identityProbeEndedAt = nil
+        _ = lifeboat.server  // no verified server now: the copies' downloads stop here
         audioManager.forgetSupersededStreamOpen()
         serverUnreachableSince = serverUnreachableSince ?? Date()
         // Copies riding out a dead command channel: now a plain outage, and the
@@ -2607,7 +2624,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // With no copy at all there is nothing to ask. (autostart '0' is not
         // only sync groups: LMS starts a playlist jump with it too. The status
         // below tells a sync group.)
-        guard lifeboatEnabled, lifeboat.server == currentSessionServer,
+        guard lifeboatEnabled, lifeboat.server != nil,
               !handbacks.isEmpty || lifeboat.hasSavedCopies else {
             if !isGapless { statElapsedOffset = 0 }  // gapless: the handed-back song still plays
             startDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain,
@@ -2764,7 +2781,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // reply): this strm answers the one LMS's time is nearest to.
         let handback = CopyPlaybackDecision.expectedJump(handbacks, nearest: server.time)
         let decision = CopyPlaybackDecision.decide(
-            strmFormat: strmFormat, enabled: lifeboatEnabled, sameServer: lifeboat.server == currentSessionServer,
+            strmFormat: strmFormat, enabled: lifeboatEnabled, sameServer: lifeboat.server != nil,
+            serverVerified: lifeboat.token != nil,
             afterDecodeEnd: afterDecodeEnd, afterDecodeError: afterDecodeError,
             server: server, copies: copies, playing: playing, handback: handback)
         if case .handback = decision, let handback = handback {
@@ -3270,6 +3288,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         switch outcome {
         case .identified(let reply):
             connectionIdentity = ConnectionIdentity(token: token, identity: reply.identity, verified: reply.verified)
+            defer { savedCopiesIdentityResolved(verified: reply.verified) }
             guard reply.verified else {
                 // The address is not recorded as this LMS: the SlimProto port may lead elsewhere.
                 os_log(.default, log: logger,
@@ -3290,10 +3309,86 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
                    reply.identity.uuid, token.endpoint.logDescription, alias, token.connectionEpoch)
         case .unknown(let why):
             connectionIdentity = nil
+            savedCopiesIdentityResolved(verified: false)
             os_log(.default, log: logger, "🪪 Server identity unknown at %{public}s - %{public}s (connection %d)",
                    token.endpoint.logDescription, why == .unauthorized ? "the server asks for a login (401)" : "no usable answer",
                    token.connectionEpoch)
         }
+    }
+
+    // MARK: - Saved copies and the server's identity (bd 92bz.3, part 3 of 4)
+
+    /// What the saved copies need to know about the server now. The cache
+    /// (LifeboatCache) asks before every use and exposes one LMS's copies:
+    /// the one verified on this connection, else the one last verified at
+    /// the address Settings name (to play only), else none.
+    private var lifeboatConnection: LifeboatCache.Connection {
+        var connection = LifeboatCache.Connection()
+        let host = settings.activeServerHost
+        guard !host.isEmpty else { return connection }
+        connection.endpoint = ServerEndpoint(host: host, webPort: settings.activeServerWebPort)
+        connection.legacyName = currentSessionServer
+        if let found = currentConnectionIdentity {
+            if found.verified {
+                connection.verified = LifeboatCache.Connection.Verified(identity: found.identity,
+                                                                        connectionEpoch: found.token.connectionEpoch)
+            } else {
+                connection.unverified = found.identity
+            }
+        }
+        if !settings.serverHost.isEmpty {
+            connection.configured.insert(ServerEndpoint(host: settings.serverHost, webPort: settings.serverWebPort))
+            connection.configuredLegacyNames.insert("\(settings.serverHost):\(settings.serverSlimProtoPort)")
+        }
+        if settings.isBackupServerEnabled, !settings.backupServerHost.isEmpty {
+            connection.configured.insert(ServerEndpoint(host: settings.backupServerHost, webPort: settings.backupServerWebPort))
+            connection.configuredLegacyNames.insert("\(settings.backupServerHost):\(settings.backupServerSlimProtoPort)")
+        }
+        return connection
+    }
+
+    /// The probe of this connection ended. Verified: the copies' plan and
+    /// downloads, which waited for it, start. Not verified: asked again
+    /// later, while a plan waits (`reprobeServerIdentityIfDue`).
+    private func savedCopiesIdentityResolved(verified: Bool) {
+        _ = lifeboat.server  // the cache takes the result in now
+        guard verified else {
+            identityProbeEndedAt = Date()
+            return
+        }
+        identityProbeEndedAt = nil
+        lifeboatPlanAt = nil
+        scheduleLifeboatPlan(after: 0)
+    }
+
+    /// The probe gave up on this connection (a 401 while the phone was
+    /// locked, our player not listed yet) and a download plan waits for the
+    /// server's identity: one more round of the probe, at most every
+    /// `identityReprobeInterval`, on a connection that is still live.
+    private func reprobeServerIdentityIfDue() {
+        guard let ended = identityProbeEndedAt, Date().timeIntervalSince(ended) >= Self.identityReprobeInterval,
+              serverConnectionToken != nil, verifiedServerIdentity == nil, connectionIsLive else { return }
+        identityProbeEndedAt = nil
+        os_log(.default, log: logger, "🪪 Server identity asked again - the saved copies wait for it")
+        serverIdentityProbe.start()
+    }
+
+    /// The cache exposes another server's copies than a moment ago, or none:
+    /// Settings name another server, or the LMS at this address is not the
+    /// one the copies came from. A copy of the server before must not go on
+    /// playing or be taken for this server's song: stop it and follow the
+    /// server. (Called after the fact, on main; nothing in use: nothing to do.)
+    private func savedCopiesServerChanged() {
+        guard lifeboatActive || lifeboatUsed || lifeboatPausedLocally || decodingCopy != nil || playingCopy != nil else { return }
+        os_log(.default, log: logger, "🛟 The saved copies in use are another server's than the one in Settings or on this connection - stopping them, following the server")
+        if lifeboatActive || decodingCopy != nil || playingCopy != nil {
+            audioManager.stop()
+            decodingCopy = nil
+            playingCopy = nil
+        }
+        // A strm 's' being decided is left to its status reply: it finds no
+        // copy of this server and streams.
+        abandonLifeboat(stopLocal: false)
     }
 
     /// Send STMu when the output buffer drains after a natural decode completion —
@@ -5643,13 +5738,13 @@ extension SlimProtoCoordinator {
             "id": 1, "method": "slim.request",
             "params": ["", ["pref", "prioritizeNative", "?"]]
         ]
-        let askedServer = currentSessionServer
+        let asked = serverConnectionToken
         prioritizeNativeFetchInFlight = true
         sendJSONRPCCommandDirect(command) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.prioritizeNativeFetchInFlight = false
-                guard self.currentSessionServer == askedServer else { return }  // switched meanwhile: not this server's answer
+                guard self.serverConnectionToken == asked else { return }  // another server or connection meanwhile: not its answer
                 let value = (response["result"] as? [String: Any])?["_p2"]
                 if let value = value {
                     self.serverPrioritizeNative = Self.prefIsOn(value)
@@ -5671,13 +5766,13 @@ extension SlimProtoCoordinator {
             "id": 1, "method": "slim.request",
             "params": [settings.playerMACAddress, ["playerpref", "replayGainMode", "?"]]
         ]
-        let askedServer = currentSessionServer
+        let asked = serverConnectionToken
         replayGainModeFetchInFlight = true
         sendJSONRPCCommandDirect(command) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.replayGainModeFetchInFlight = false
-                guard self.currentSessionServer == askedServer else { return }
+                guard self.serverConnectionToken == asked else { return }
                 // `playerpref <name> ?` answers `{"result": {"_p2": "1"}}`.
                 let p2 = (response["result"] as? [String: Any])?["_p2"]
                 let answered = (p2 as? Int) ?? (p2 as? String).flatMap { Int($0) }
@@ -5711,17 +5806,26 @@ extension SlimProtoCoordinator {
         // Not in a sync group: nothing would play the copies.
         guard lifeboatEnabled else { return }
         startLifeboatWatch()
+        // Planned and downloaded only for a server verified on this
+        // connection (bd 92bz.3). The token is taken now, not when the plan
+        // is sent: the setting turned off, another server or another
+        // connection during the delay, and nothing is asked or applied.
+        // Verification schedules a plan itself (`savedCopiesIdentityResolved`).
+        guard let token = lifeboat.token else {
+            reprobeServerIdentityIfDue()
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             // The plan runs on cellular too with "On Wi-Fi": it drops songs that
             // left the queue and keeps the index map right; only the bytes wait
             // (LifeboatCache checks mayDownload before each download).
             guard let self = self, self.connectionIsLive, !self.lifeboatActive else { return }
+            guard self.lifeboatEnabled, self.lifeboat.token == token else { return }
             if let last = self.lifeboatPlanAt, Date().timeIntervalSince(last) < 1.5 { return }
             // No FLAC has streamed from this server yet (fresh install, feature
             // turned back on, Audio Format changed): ask the server and guess
             // as LMS would before downloading anything.
-            let server = self.currentSessionServer
-            if !self.lifeboat.flacVariantLearned(for: server),
+            if !self.lifeboat.flacVariantLearned,
                self.serverPrioritizeNative == nil, self.prioritizeNativeOneShot == nil {
                 guard !self.prioritizeNativeFetchInFlight else { return }  // its completion re-plans
                 self.fetchServerPrioritizeNative { [weak self] in
@@ -5741,19 +5845,25 @@ extension SlimProtoCoordinator {
             }
             let prioritizeNative = self.serverPrioritizeNative ?? self.prioritizeNativeOneShot
             self.prioritizeNativeOneShot = nil
-            self.lifeboat.resolveFlacVariant(server: server, prioritizeNative: prioritizeNative)
+            self.lifeboat.resolveFlacVariant(prioritizeNative: prioritizeNative)
             self.lifeboatPlanAt = Date()
             let command: [String: Any] = [
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", LifeboatCache.maxTracks + 1, "tags:acdeltxuXYo"]]
             ]
-            let cacheGeneration = self.lifeboat.generation
+            self.lifeboatPlanIssued += 1
+            let issued = self.lifeboatPlanIssued
             self.sendJSONRPCCommandDirect(command) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, let result = response["result"] as? [String: Any] else { return }
-                    // The copies were removed meanwhile (setting Off, reset):
-                    // this plan must not bring them, or plan.json, back.
-                    guard self.lifeboat.generation == cacheGeneration else { return }
+                    // Another server or connection meanwhile, or the copies
+                    // were removed (setting Off, reset): this reply is not
+                    // for what is there now and must not bring copies, or
+                    // plan.json, back. Nor may an older reply follow a newer.
+                    guard self.lifeboat.token == token, self.lifeboatPlanGate.admit(issued) else {
+                        os_log(.default, log: self.logger, "🛟 Plan reply %d dropped - not for this server and connection, or older than the plan applied", issued)
+                        return
+                    }
                     self.queueTimestampSeen = true
                     self.lastQueueTimestamp = Self.queueTimestamp(from: result)
                     self.updateDownloadHold()  // the plan may start a download: hold first if the stream is behind
@@ -5771,7 +5881,7 @@ extension SlimProtoCoordinator {
                                              ? upcoming[streamTrack].sourceType : nil,
                                          replayGainApplied: self.lastStreamReplayGain > 0,
                                          replayGainMode: self.serverReplayGainMode ?? (self.lastStreamReplayGain > 0 ? 1 : 0),
-                                         server: self.currentSessionServer,
+                                         token: token,
                                          lookahead: TimeInterval(self.settings.lifeboatMinutes * 60),
                                          mayDownload: { [weak self] in self?.lifeboatMayDownload ?? false },
                                          allowExpensive: self.settings.lifeboatMode == 2)
@@ -6034,7 +6144,7 @@ extension SlimProtoCoordinator {
     /// this song (review 2026-11-03, H1). Not "newer than LMS": a drain is no
     /// user action, so a pause made elsewhere still wins at the reconnect.
     private func startCopyAfterDrain(index: Int) -> Bool {
-        guard lifeboat.server == currentSessionServer, !connectionManager.isUserInitiatedDisconnect,
+        guard lifeboat.server != nil, !connectionManager.isUserInitiatedDisconnect,
               let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
         os_log(.default, log: logger, "🛟 Drained with the server unreachable - starting the next song's copy (track %d)", index)
         // Drained and stalled: the copy needs a fresh push stream (as sendHeldTrackEnd).
@@ -6107,7 +6217,7 @@ extension SlimProtoCoordinator {
     /// playing (or paused on the phone). Polled by the settings screen.
     var offlinePlaybackStatus: OfflinePlaybackStatus? {
         // From the moment iOS reports no network, not only once a copy takes over.
-        guard lifeboatEnabled, lifeboat.server == (sessionServer ?? currentSessionServer), !linkUsable,
+        guard lifeboatEnabled, lifeboat.server != nil, !linkUsable,
               lifeboatActive || lifeboatPausedLocally
                 || ((networkUnavailable || outageHoldActive) && audioManager.getPlayerState() == "Playing"),
               let index = RecoveryStore.shared.index().value,
@@ -6457,7 +6567,7 @@ extension SlimProtoCoordinator {
         guard lifeboatEnabled, !lifeboatActive, !lifeboatPausedLocally,
               var index = Self.savedMusicIndex(saved: RecoveryStore.shared.index().value,
                                                planCurrent: lifeboat.currentIndex),
-              lifeboat.server == (sessionServer ?? currentSessionServer),  // copies from this server (review H7)
+              lifeboat.server != nil,  // copies from this server (review H7; the cache exposes no other's)
               let saved = lifeboat.track(at: index) else { return nil }
         var position = state == "Paused" ? getCurrentTimeForSaving()
             : max(0, RecoveryStore.shared.position().value)
@@ -6551,8 +6661,8 @@ extension SlimProtoCoordinator {
         guard let connected = lastConnectedAt, lifeboatJumpConnection != connected else { return }
         // The copies came from one server: on another (backup failover, a server
         // switch) their ids and indexes mean nothing there.
-        guard lifeboat.server == currentSessionServer else {
-            os_log(.info, log: logger, "🛟 Connected to another server than the downloaded copies came from - following it")
+        guard lifeboat.server != nil else {
+            os_log(.default, log: logger, "🛟 Connected to another server than the downloaded copies came from - following it")
             abandonLifeboat(stopLocal: true)
             return
         }
