@@ -106,7 +106,7 @@ final class StreamRerequest {
 
     /// The last stream start LMS sent, as accepted.
     private var accepted: (origin: Origin, eligible: Bool)?
-    private var pending: (id: Int, origin: Origin, eligibleAtStart: Bool, task: StreamRerequestCancellable?, asked: Bool)?
+    private var pending: (id: Int, origin: Origin, eligibleAtStart: Bool, began: Date, task: StreamRerequestCancellable?, asked: Bool)?
     private var lastID = 0
     private var times: [Date] = []
 
@@ -203,7 +203,7 @@ final class StreamRerequest {
         times = times.filter { now.timeIntervalSince($0) < Self.window } + [now]
         lastID += 1
         let id = lastID
-        pending = (id, accepted.origin, accepted.eligible, nil, false)
+        pending = (id, accepted.origin, accepted.eligible, now, nil, false)
         let task = environment.requestStatus(Self.statusTimeout) { [weak self] reply in
             self?.statusAnswered(id, reply)
         }
@@ -238,7 +238,13 @@ final class StreamRerequest {
     }
 
     private func statusAnswered(_ id: Int, _ reply: [String: Any]) {
-        guard let step = liveStep(id), pending?.asked == false else { return }
+        guard let step = liveStep(id), let pending = pending, !pending.asked else { return }
+        // A reply queued in time can run late (main stalled, a short
+        // suspension), ahead of the deadline's own block: it is as stale.
+        guard environment.now().timeIntervalSince(pending.began) <= Self.statusTimeout else {
+            finish(id, log: "❌ LMS did not answer the status check - reporting the failed open")
+            return
+        }
         guard step == .ask else {
             finish(id, log: "❌ Stream re-request no longer allowed (sync group or recovery) - reporting the failed open")
             return
@@ -249,15 +255,15 @@ final class StreamRerequest {
         }
         // .default: persisted, so the rig can count it.
         os_log(.default, log: logger, "🔁 A superseded request took this strm's stream - asking LMS to stream the song again (time +0)")
-        pending?.asked = true
-        pending?.task = nil
+        self.pending?.asked = true
+        self.pending?.task = nil
         let task = environment.requestRestart(Self.restartTimeout) { [weak self] reply in
             // Answered: the strm comes over SlimProto, usually first. Not
             // answered: no second try.
             guard reply["result"] == nil else { return }
             self?.finish(id, log: "❌ The stream re-request failed - reporting the failed open")
         }
-        if pending?.id == id { pending?.task = task }
+        if self.pending?.id == id { self.pending?.task = task }
         environment.after(Self.restartTimeout) { [weak self] in
             self?.finish(id, log: "❌ LMS did not stream the song again - reporting the failed open")
         }

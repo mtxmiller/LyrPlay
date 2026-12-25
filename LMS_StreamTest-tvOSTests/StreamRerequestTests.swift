@@ -277,6 +277,21 @@ struct StreamRerequestTests {
         #expect(world.failedOpensReported == 1)
     }
 
+    @Test func aStatusReplyThatRunsAfterTheDeadlineIsNotActedOn() {
+        // Queued on main in time, run late: ahead of the deadline's own block.
+        let world = World()
+        world.strm()
+        world.rerequest.openLostStream()
+        world.now += StreamRerequest.statusTimeout + 0.1
+        world.answerStatus(Self.waiting)
+        #expect(world.restartRequests.isEmpty)
+        #expect(world.statusRequests[0].cancelled)
+        #expect(world.failedOpensReported == 1)
+        world.deadlinesPass()                              // the late timer
+        #expect(world.restartRequests.isEmpty)
+        #expect(world.failedOpensReported == 1)
+    }
+
     @Test func aRestartRequestThatFailsReportsOnceAndIsNotRepeated() {
         let world = World()
         world.strm()
