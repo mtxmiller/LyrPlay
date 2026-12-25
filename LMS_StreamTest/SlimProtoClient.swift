@@ -140,7 +140,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "SlimProtoCore")
     
     // MARK: - Socket Management
-    private var socket: GCDAsyncSocket!
+    private(set) var socket: GCDAsyncSocket!   // read by tests; main thread only
     private var isConnected = false
     /// Track events held while disconnected. Main thread only.
     private var offlineEvents = SlimProtoOfflineEvents()
@@ -150,6 +150,28 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     /// Forget the track events held while offline. Main thread only.
     func discardHeldEvents() {
         _ = offlineEvents.take(afterReconnect: false)
+    }
+
+    /// Reset All Settings (bd 92bz.11): close the connection now, connected
+    /// or still connecting, with no SHUT and no position save. Nothing more
+    /// arrives from it: no command, no connect, no disconnect report (so
+    /// nothing arms a reconnect or a recovery). The next connect() starts on
+    /// a new socket. Main thread only.
+    func abandonConnection() {
+        let old: GCDAsyncSocket = socket
+        // No new callback after this line. One already running on the socket
+        // queue, and what it queues to main, sees that `old` is no longer
+        // the current socket and is dropped.
+        old.synchronouslySetDelegate(nil)
+        old.disconnect()
+        setupSocket()
+        isConnected = false
+        hasRequestedInitialStatus = false
+        socketConnectedAt = nil
+        socketStale = false
+        socketHost = ""   // no server until the next attempt (socketServer is nil)
+        discardHeldEvents()
+        os_log(.info, log: logger, "🔌 Connection abandoned - late commands from it are ignored")
     }
     
     // MARK: - Connection State
@@ -351,7 +373,9 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         os_log(.info, log: logger, "✅ Connected to LMS at %{public}s:%d", host, port)
 
         // Arm the first header read now; the server answers the HELO right away.
-        socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+        // (All I/O in these callbacks is on `sock`, the socket they are for:
+        // `self.socket` belongs to main and may already be a newer one.)
+        sock.readData(toLength: 2, withTimeout: 30, tag: 0)
         os_log(.info, log: logger, "Read data initiated after connect - expecting 2-byte length header")
 
         DispatchQueue.main.async { [weak self] in
@@ -403,8 +427,9 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            // A stale socket's late disconnect must not touch the new one's events.
-            if sock === self.socket { self.offlineEvents.connectionLost() }
+            // An abandoned socket ended on purpose: nothing to report.
+            guard sock === self.socket else { return }
+            self.offlineEvents.connectionLost()
             self.isConnected = false
             self.hasRequestedInitialStatus = false
             self.delegate?.slimProtoDidDisconnect(error: err)
@@ -416,7 +441,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             // Read 2-byte length header
             guard data.count >= 2 else {
                 os_log(.error, log: logger, "Length header too short: %d bytes", data.count)
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
                 return
             }
             
@@ -425,23 +450,23 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
 
             switch SlimProtoFraming.action(forHeader: data) {
             case .readMessage(let length):
-                socket.readData(toLength: UInt(length), withTimeout: 30, tag: 1)
+                sock.readData(toLength: UInt(length), withTimeout: 30, tag: 1)
             case .discardPayload(let length):
                 // The oversized frame's payload is still in the TCP stream —
                 // it must be consumed before the next header read, or every
                 // subsequent "header" is actually message body (permanent desync).
                 os_log(.error, log: logger, "Invalid message length: %d — discarding payload to stay frame-aligned", length)
-                socket.readData(toLength: UInt(length), withTimeout: 30, tag: 2)
+                sock.readData(toLength: UInt(length), withTimeout: 30, tag: 2)
             case .readNextHeader:
                 os_log(.error, log: logger, "Zero message length")
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
             }
 
         } else if tag == 1 {
             // Read complete message
             guard data.count >= 4 else {
                 os_log(.error, log: logger, "Message too short: %d bytes", data.count)
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
                 return
             }
             
@@ -450,7 +475,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             
             guard let commandString = String(data: commandData, encoding: .ascii) else {
                 os_log(.error, log: logger, "Failed to decode command")
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
                 return
             }
             
@@ -463,17 +488,20 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             // Command processing runs on main (single-threaded control plane).
             // Main-queue FIFO preserves server command order.
             DispatchQueue.main.async { [weak self] in
-                if sock === self?.socket { self?.offlineEvents.serverFrameArrived() }
-                self?.delegate?.slimProtoDidReceiveCommand(command)
+                // Received before the session was ended (Reset All Settings):
+                // a late strm or serv must not act on the new state.
+                guard let self = self, sock === self.socket else { return }
+                self.offlineEvents.serverFrameArrived()
+                self.delegate?.slimProtoDidReceiveCommand(command)
             }
 
             // Continue reading
-            socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+            sock.readData(toLength: 2, withTimeout: 30, tag: 0)
 
         } else if tag == 2 {
             // Discarded payload of an invalid-length frame — stream is
             // frame-aligned again, resume header reads.
-            socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+            sock.readData(toLength: 2, withTimeout: 30, tag: 0)
         }
     }
     

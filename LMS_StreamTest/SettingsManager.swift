@@ -1171,8 +1171,70 @@ class SettingsManager: ObservableObject {
         os_log(.info, log: logger, "App marked as configured")
     }
     
+    // MARK: - Reset All Settings (bd 92bz.11)
+
+    /// Every UserDefaults key the app writes is in one of these two lists;
+    /// `ResetAllSettingsTests` fails for a key that is in neither, and for a
+    /// key listed here that a reset leaves changed.
+    ///
+    /// Put back to a fresh install's value by Reset All Settings: the servers,
+    /// every preference, and what the app remembers about the old server.
+    static let keysResetByResetAll: Set<String> = [
+        // Servers and connection
+        Keys.serverHost, Keys.serverWebPort, Keys.serverWebUseHTTPS, Keys.serverAllowSelfSignedCert,
+        Keys.serverSlimProtoPort, Keys.connectionTimeout, Keys.isConfigured,
+        Keys.backupServerHost, Keys.backupServerWebPort, Keys.backupServerWebUseHTTPS,
+        Keys.backupServerAllowSelfSignedCert, Keys.backupServerSlimProtoPort,
+        Keys.isBackupServerEnabled, Keys.automaticFailoverEnabled, Keys.currentActiveServer,
+        // The name is a preference; the player ID is kept (see below)
+        Keys.playerName,
+        // Audio
+        Keys.audioFormat, Keys.customFormatCodes, Keys.maxSampleRate, Keys.dsdGainDB,
+        Keys.flacBufferSeconds, Keys.networkBufferKB, Keys.matchOutputSampleRate,
+        Keys.fixOutputAt100Percent, Keys.experimentalRateMatching,
+        // Playback and interface
+        Keys.enableAppOpenRecovery, Keys.keepScreenAwake, Keys.hardwareVolumeButtonsEnabled,
+        Keys.iOSPlayerFocus, Keys.showFallbackSettingsButton,
+        Keys.enabledLibraryShelves, Keys.showBrowseShelf, Keys.seenPluginShelfKeys,
+        "lyrplay_visualizer_preset", "lyrplay_visualizer_seen_swap_hint",   // tvOS visualizer
+        "tvos.search.history", "tvos_controlled_player_id", "tvos_controlled_player_name",
+        // Offline playback ("Keep Playing Offline"); the view also drops the saved copies
+        "Lifeboat", "LifeboatMinutes", "LifeboatFlacVariants",
+        // What the app remembers about the old server's queue and sync group
+        Keys.syncGroupID, ServerIdentityStore.defaultsKey,
+    ].union(RecoveryStore.allDefaultsKeys)   // the saved position and the server it was saved for
+
+    /// Left as they are by Reset All Settings.
+    static let keysKeptByResetAll: Set<String> = [
+        // The player's identity on the server: a new ID would leave the old
+        // player (and its server-side settings) behind as an orphan.
+        Keys.playerMACAddress,
+        // Launch markers (see `settingsStoreLooksUnreadable`)
+        Keys.settingsVersion,
+        // Owned by the login rules: set while a Keychain delete is still owed,
+        // cleared by the save that deletes the item (bd 92bz.13).
+        Keys.serverLoginDiscardPending, Keys.backupServerLoginDiscardPending,
+        // Developer / rig switches with no UI
+        "SeamlessReconnect", "LayoutProbeFile",
+        "ServerUsername", "ServerPassword",   // rig seed, moved to the Keychain at launch
+        "FLACEnabled",                        // pre-v3 setting, removed by the migration
+        // The icon itself is system state (and may be a purchase): the key only mirrors it
+        "lyrplay_selected_app_icon",
+        // The phone's own volume, owed back to the user while the volume buttons are forwarded
+        "VolumeRockerSavedSystemVolume",
+    ]
+
     func resetConfiguration() {
         os_log(.info, log: logger, "Resetting all configuration")
+
+        // Everything in `keysResetByResetAll` goes; saveSettings() below
+        // writes the defaults for the ones held in memory. Nothing is written
+        // while the store can't be read (before the first unlock).
+        if !settingsStoreUnreadable {
+            for key in Self.keysResetByResetAll {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
 
         // Reset primary server
         serverHost = ""
@@ -1208,7 +1270,32 @@ class SettingsManager: ObservableObject {
         flacBufferSeconds = 15
         networkBufferKB = 512
 
-        os_log(.info, log: logger, "✅ Reset complete: All server settings cleared, active server reset to primary")
+        // Audio, playback and interface preferences: the first-launch values
+        // (the same ones loadSettings() falls back to).
+        audioFormat = Self.defaultAudioFormat
+        customFormatCodes = ""
+        maxSampleRate = 192000
+        dsdGainDB = 0
+        matchOutputSampleRate = false
+        fixOutputAt100Percent = Self.fixOutputAt100PercentDefault
+        experimentalRateMatching = true
+        enableAppOpenRecovery = true
+        keepScreenAwake = Self.keepScreenAwakeDefault
+        hardwareVolumeButtonsEnabled = false
+        iOSPlayerFocus = false
+        showFallbackSettingsButton = true
+        enabledLibraryShelves = Self.defaultEnabledLibraryShelves
+        showBrowseShelf = true
+        seenPluginShelfKeys = []
+        // tvOS Library: what was fetched from the old server. Kept, the same
+        // server set up again would skip the plugin shelf discovery that
+        // turns a fresh install's plugin shelves on.
+        pluginExtraRegistry = []
+        pluginExtraRegistryToken = nil
+        lastSeenLastScan = [:]
+        lastShelfFetchDate = [:]
+
+        os_log(.info, log: logger, "✅ Reset complete: servers, logins and preferences back to defaults, active server reset to primary")
         saveSettings()
         persistActiveServer()  // saveSettings no longer writes this key — persist the reset explicitly
     }

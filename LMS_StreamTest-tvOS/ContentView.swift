@@ -156,7 +156,10 @@ struct ContentView: View {
         // (startPlayerRegistration) and points it at the new server. A new
         // one would run next to this one with the same player MAC, as
         // Change Server did (CLAUDE.md rule #8).
-        coordinator?.disconnect()
+        // End the session before the settings go: playback stops, the
+        // connection (also one still connecting) closes without saving a
+        // position, and late replies write nothing (bd 92bz.11).
+        coordinator?.endSessionForReset()
         coordinator = nil
         unregisterRemoteCommands()
         ControlledPlayer.shared.selectThisDevice()

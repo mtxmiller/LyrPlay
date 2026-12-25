@@ -145,7 +145,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Playback")
                 } footer: {
-                    Text("Resume restores your place after 45+ seconds in the background. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
+                    Text("Resume on App Open returns the player to your place when you open the app after it lost its connection to the server. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
                 }
 
                 offlineSection
@@ -236,10 +236,18 @@ struct SettingsView: View {
         .alert("Reset All Settings?", isPresented: $showingResetAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Reset", role: .destructive) {
+                // End the session before the settings go: playback stops,
+                // the connection closes without saving a position, the saved
+                // copies are removed, and late replies from the old server
+                // write nothing (bd 92bz.11). Then this screen closes.
+                coordinator.endSessionForReset()
                 settings.resetConfiguration()
+                coordinator.savedMusicSettingChanged()
+                PlaybackSessionController.shared.applyIdleTimerSetting()
+                presentationMode.wrappedValue.dismiss()
             }
         } message: {
-            Text("This will reset all settings to defaults and mark the app as unconfigured. You'll need to go through setup again.")
+            Text("This will reset all settings to defaults, remove music saved for offline, and mark the app as unconfigured. You'll need to go through setup again.")
         }
         .alert("Clear Material Cache?", isPresented: $showingCacheClearAlert) {
             Button("Cancel", role: .cancel) { }

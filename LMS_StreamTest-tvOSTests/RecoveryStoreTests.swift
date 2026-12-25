@@ -220,6 +220,10 @@ struct RecoveryStoreTests {
         ])
     }
 
+    @Test func resetAllSettingsRemovesEveryValueAndOwner() {
+        #expect(SettingsManager.keysResetByResetAll.isSuperset(of: RecoveryStore.allDefaultsKeys))
+    }
+
     @Test func aWriteOffTheMainThreadTakesTheOwnerLastSeenOnMain() {
         defer { cleanUp() }
         let connection = Connection(.server(Self.lmsTest))
