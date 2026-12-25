@@ -156,6 +156,11 @@ struct ContentView: View {
         // (startPlayerRegistration) and points it at the new server. A new
         // one would run next to this one with the same player MAC, as
         // Change Server did (CLAUDE.md rule #8).
+        // Stop what is playing (once disconnected nothing could stop the
+        // buffered audio), and drop the offline copies with the offline
+        // setting (bd 92bz.11).
+        AudioManager.shared.stop()
+        coordinator?.clearSavedMusic()
         coordinator?.disconnect()
         coordinator = nil
         unregisterRemoteCommands()

@@ -145,7 +145,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Playback")
                 } footer: {
-                    Text("Resume restores your place after 45+ seconds in the background. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
+                    Text("Resume on App Open returns the player to your place, paused, when you open the app after it lost its connection to the server. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
                 }
 
                 offlineSection
@@ -236,10 +236,21 @@ struct SettingsView: View {
         .alert("Reset All Settings?", isPresented: $showingResetAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Reset", role: .destructive) {
+                // Stop what is playing: after the disconnect below nothing
+                // could stop it, and the buffer holds up to a song (rig
+                // 2026-12-24: it played on for 30 s behind the setup screens).
+                // The saved copies go with the offline setting (as turning it
+                // Off does). Then this screen closes: ContentView's onDismiss
+                // disconnects from the server that was just forgotten.
+                AudioManager.shared.stop()
+                coordinator.clearSavedMusic()
                 settings.resetConfiguration()
+                coordinator.savedMusicSettingChanged()
+                PlaybackSessionController.shared.applyIdleTimerSetting()
+                presentationMode.wrappedValue.dismiss()
             }
         } message: {
-            Text("This will reset all settings to defaults and mark the app as unconfigured. You'll need to go through setup again.")
+            Text("This will reset all settings to defaults, remove music saved for offline, and mark the app as unconfigured. You'll need to go through setup again.")
         }
         .alert("Clear Material Cache?", isPresented: $showingCacheClearAlert) {
             Button("Cancel", role: .cancel) { }
