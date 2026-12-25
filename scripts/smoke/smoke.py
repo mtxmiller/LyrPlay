@@ -23,12 +23,15 @@ Env:
     LYRPLAY_SOAK_SECONDS  S6 soak duration (default 60)
     LYRPLAY_SIM_NAME      simulator the app runs in (default "iPhone 17")
     LYRPLAY_SCENARIO_TIMEOUT  hard limit per scenario, seconds (default 1200)
+    LYRPLAY_LANE          1 (default) or 2: the rig lane (lane.py). Lane 2 has its
+                          own simulator, player name, fault proxy and lock.
 
 Exit code 0 = all selected scenarios passed.
 """
 
 import atexit
 import errno
+import fcntl
 import gzip
 import http.client
 import json
@@ -41,12 +44,18 @@ import time
 import urllib.error
 import urllib.request
 
-LMS_HOST = os.environ.get("LYRPLAY_LMS_HOST", "192.168.1.8")
-LMS_PORT = int(os.environ.get("LYRPLAY_LMS_PORT", "9010"))
-PLAYER_NAME = os.environ.get("LYRPLAY_PLAYER_NAME", "SmokeTest Player")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lane as lanes  # noqa: E402
+
+# Which rig lane this is (LYRPLAY_LANE, default 1): its simulator, player
+# name and ports. Explicit LYRPLAY_* variables are applied in lane.resolve.
+LANE = lanes.resolve()
+LMS_HOST = LANE["lms_host"]
+LMS_PORT = LANE["lms_port"]
+PLAYER_NAME = LANE["player"]
 PLAYER_ID = os.environ.get("LYRPLAY_PLAYER_ID", "")
 SOAK_SECONDS = int(os.environ.get("LYRPLAY_SOAK_SECONDS", "60"))
-SIM_NAME = os.environ.get("LYRPLAY_SIM_NAME", "iPhone 17")
+SIM_NAME = LANE["sim"]   # a name until pin_simulator() makes it the UDID
 SCENARIO_TIMEOUT = int(os.environ.get("LYRPLAY_SCENARIO_TIMEOUT", "1200"))
 BUNDLE_ID = "elm.LMS-StreamTest"
 
@@ -327,6 +336,44 @@ def ensure_playing(oracle, album_id):
 # -- the app in the simulator --------------------------------------------------
 
 
+def pin_simulator():
+    """SIM_NAME becomes the simulator's UDID. With two lanes two simulators
+    are booted and two workers may have a device of the same name on different
+    runtimes: every simctl call names one device exactly, never "booted"."""
+    global SIM_NAME
+    SIM_NAME = lanes.udid(SIM_NAME)
+    return SIM_NAME
+
+
+class whole_server:
+    """For a check that looks at the whole LMS, not only this lane's player
+    (P9 counts the transcoder processes in the container): holds the other
+    lanes' lock files while it runs, and fails at once when another lane is
+    running. The locks are the files `lockf -k` takes (flock)."""
+
+    def __init__(self, what):
+        self.what = what
+        self.held = []
+
+    def __enter__(self):
+        for other, path in lanes.other_locks(LANE["lane"]).items():
+            f = open(path, "a")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                self.__exit__()
+                raise CheckFailed(f"{self.what}: lane {other} is running (its lock {path} is held). "
+                                  "This check must have the server to itself: run it when the other lane is idle.") from None
+            self.held.append(f)
+        return self
+
+    def __exit__(self, *_):
+        for f in self.held:
+            f.close()
+        self.held = []
+
+
 def player_connected(oracle):
     for p in oracle.rpc(["serverstatus", 0, 99]).get("players_loop", []):
         if p.get("playerid") == oracle.player_id:
@@ -576,6 +623,7 @@ def main():
     order, fresh, app_log = parse_args(sys.argv[1:], list(table), set(table))
 
     import appinfo
+    print(f"lane {LANE['lane']}: simulator {pin_simulator()}, player {PLAYER_NAME!r}")
     appinfo.report(SIM_NAME)
     oracle = Oracle(LMS_HOST, LMS_PORT)
     try:

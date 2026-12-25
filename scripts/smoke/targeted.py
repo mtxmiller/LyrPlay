@@ -403,6 +403,7 @@ def main():
         print(__doc__)
         return 2
     selected = set(a.upper() for a in sys.argv[2:]) or {c[0] for c in CHECKS}
+    outage.pin_simulator()   # the lane's simulator by UDID, never "booted"
     oracle = smoke.Oracle(smoke.LMS_HOST, smoke.LMS_PORT)
     oracle.use_curl = True   # LMS sometimes gzips a reply; urllib cannot read it
     oracle.discover(smoke.PLAYER_NAME)

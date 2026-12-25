@@ -66,13 +66,93 @@ another branch's build (it happened twice on 2026-12-24):
   `run.sh` again. A `LYRPLAY_APP_PATH` bundle is named as such and not checked.
 
 The simulator is shared: hold `/tmp/lyrplay-xcodebuild.lock` for a rig run
-(`lockf -k /tmp/lyrplay-xcodebuild.lock scripts/smoke/run.sh …`), start every
+(`lockf -k /tmp/lyrplay-xcodebuild.lock scripts/smoke/run.sh …`; lane 2 has
+its own simulator and lock, see "Two lanes"), start every
 session with `run.sh` (another worktree may have installed its build since),
 and let go of the lock between sessions.
 
+### Two lanes
+
+Two workers can run rig scenarios at the same time, one **lane** each.
+`LYRPLAY_LANE=1` (the default) is the rig exactly as described everywhere
+else in this file; `LYRPLAY_LANE=2` is a second, independent set of
+everything a run needs to itself. `lane.py` holds the table and resolves it
+for `run.sh`, `smoke.py`, `outage.py`, `targeted.py` and `appinfo.py`.
+
+| | lane 1 (default) | lane 2 |
+|---|---|---|
+| simulator | `iPhone 17` | `LyrPlay Rig 2` (iPhone 17, newest runtime; `lane.py setup` creates it) |
+| lock file (`lockf -k`) | `/tmp/lyrplay-xcodebuild.lock` | `/tmp/lyrplay-rig-lane2.lock` |
+| player name on LMS | `SmokeTest Player` | `SmokeTest Player 2` |
+| fault proxy on ser5 (web / SlimProto / control) | 9011 / 3491 / 9099 | 9012 / 3492 / 9097 |
+| build folder | `LyrPlay-smoke-<checkout>-<hash>` | `LyrPlay-smoke-lane2-<checkout>-<hash>` |
+| fake sync player (P8) | `02:00:00:00:99:98`, `/tmp/fakeplayer.py` | `02:00:00:00:99:97`, `/tmp/fakeplayer-lane2.py` |
+| screenshots (`LYRPLAY_SHOT_DIR`) | `/tmp` | `/tmp/lyrplay-lane2` |
+| live app log (`lane.py app-log`) | `/tmp/app.log` | `/tmp/lyrplay-lane2-app.log` |
+
+Both lanes use the same LMS (`lms-test`, 9010 / 3490): the oracle of each
+lane finds its own player by name and only reads and drives that player. The
+app makes up its MAC per install, so the second simulator is a second player.
+(9021 / 3501 / 9098 is the proxy in front of `lms-test2`: not a lane.)
+
+```bash
+export LYRPLAY_LANE=2 LYRPLAY_PROXY=1            # lane 2, the app through lane 2's proxy
+LOCK="$(python3 scripts/smoke/lane.py lock)"     # /tmp/lyrplay-rig-lane2.lock
+LYRPLAY_LAUNCH_ARGS="-Lifeboat 2" lockf -k "$LOCK" scripts/smoke/run.sh S1 S2 S3
+LYRPLAY_LIFEBOAT=1 lockf -k "$LOCK" python3 scripts/smoke/outage.py O2
+python3 scripts/smoke/lane.py                    # everything this lane resolves to
+```
+
+- `LYRPLAY_PROXY=1` sends the app through the lane's own proxy (lane 1:
+  9011 / 3491). The explicit `LYRPLAY_APP_WEB_PORT` / `LYRPLAY_APP_SLIM_PORT`
+  still work, but `lane.py` refuses a setting that points a lane at another
+  lane's proxy, simulator, player name or fake player (and lane 2 at
+  production's or `lms-test2`'s ports): with a shared proxy an outage in one
+  lane cuts the other, and this lane's own outages would be no-ops.
+- Every `simctl` call names the lane's simulator by UDID (`lane.py udid`),
+  never `booted`: with two lanes two simulators are booted.
+- Lane 2's proxy is one more `faultproxy.py` process on ser5. Start it once;
+  it stays until ser5 restarts or it is killed:
+
+  ```bash
+  scp scripts/smoke/faultproxy.py ser5:/tmp/faultproxy-lane2.py
+  ssh ser5 "$(LYRPLAY_LANE=2 python3 scripts/smoke/lane.py proxy)"
+  curl -s http://192.168.1.8:9097/status                        # is it up?
+  ssh ser5 'pkill -f "[p]ython3 /tmp/faultproxy-lane2\.py "'    # stop it (lane 2 idle)
+  ```
+
+  Its log is `/tmp/faultproxy-lane2.log` on ser5.
+- The Mac (M4, 10 cores, 16 GB) carries two iPhone simulators and the Apple
+  TV one. There is no lane 3. Unit suites keep their own simulator
+  ("iPhone 17 Pro") and lock (`/tmp/lyrplay-unittest.lock`); a lane's first
+  build is a full build, so start it when `uptime` shows the machine is not
+  busy with one.
+- `layout.sh` takes its simulator by name: hold the lock of the lane that
+  simulator belongs to.
+
+**What must never run while the other lane does.** Everything below looks
+at, or changes, the whole server and not one player:
+
+| What | Why | How it is kept apart |
+|---|---|---|
+| `outage.py P9` (transcoder leak) | counts every transcoder process in the `lms-test` container (`docker exec lms-test pgrep`): the other lane's songs are counted too | single-lane. P9 takes the other lane's lock file while it runs and fails at once when that lane is running (`smoke.whole_server`) |
+| Server preferences: `prioritizeNative 0` for an Opus run, transcoding rules | both lanes' streams change format under them | by hand: only with both lane locks held, and put back before letting go |
+| Library rescan / wipe, adding or removing test tracks (`LYRPLAY_MIXED_TRACKS`, `TARGET_TRACKS` are ids in this library) | album and track ids both lanes picked at start go stale; a scan slows every reply | no script does it; by hand only with both locks held |
+| Restarting or reconfiguring the `lms-test` container, clearing all players (`client forget` for a player that is not the lane's) | drops the other lane's player and queue mid-scenario | no script does it; both locks held |
+| Stopping or restarting a fault proxy | cuts that lane's app | only the lane's own, with that lane's lock held |
+| A third player with a lane's name or MAC on `lms-test` (a device, a second simulator seeded as `SmokeTest Player`) | discovery is by name: the oracle would drive the wrong player | `lane.py` refuses the other lane's name; do not seed it by hand |
+
+Safe side by side, each on its own player and proxy: S1–S6, O1–O43, P1–P8,
+C1–C4, T1–T7. P8's fake sync player has a MAC, a name and a script file per
+lane, and its cleanup kills only its own. What two lanes still share is the
+LMS process itself (one Perl event loop) and the LMS host: a scenario that
+measures LMS's own timing is as exposed to the other lane's load as it is to
+any other player on that server.
+
 The defaults point at the `lms-test` server on ser5 (web 9010, SlimProto 3490; demo library), so test players never land on the production LMS.
 
-Env knobs (defaults): `LYRPLAY_LMS_HOST` (192.168.1.8), `LYRPLAY_LMS_PORT`
+Env knobs (defaults): `LYRPLAY_LANE` (1), `LYRPLAY_PROXY` (unset; 1 = the app
+goes through the lane's fault proxy), `LYRPLAY_LMS_HOST` (192.168.1.8), `LYRPLAY_LMS_PORT`
 (9010), `LYRPLAY_SLIM_PORT` (3490), `LYRPLAY_SIM_NAME` (iPhone 17),
 `LYRPLAY_PLAYER_NAME` (SmokeTest Player), `LYRPLAY_PLAYER_ID` (skips
 discovery), `LYRPLAY_SOAK_SECONDS` (60), `LYRPLAY_APP_PATH` (prebuilt .app,
@@ -143,8 +223,9 @@ smoke.py   — Oracle (JSON-RPC client + assertion vocabulary),
              pick_album (runtime test-content selection),
              scenarios S1–S6, pass/fail table, exit code
 appinfo.py — build folder per checkout, build records, the "app under test" check
+lane.py    — rig lanes (LYRPLAY_LANE): simulator, lock, player, proxy ports per lane
 limit.sh   — `limit <seconds> <command>` for the shell scripts
-test_rig.py — self-test: gzip replies from a fake server, deadlines, arguments
+test_rig.py — self-test: gzip replies from a fake server, deadlines, arguments, lanes
 ```
 
 Python 3 stdlib only; no new dependencies.
@@ -158,7 +239,7 @@ LMS directly. `outage.py` holds the scenarios; its docstring has the table of
 outages and pass criteria, `faultproxy.py`'s the control API (`:9099`).
 
 ```bash
-export LYRPLAY_APP_WEB_PORT=9011 LYRPLAY_APP_SLIM_PORT=3491   # the app goes through the proxy
+export LYRPLAY_APP_WEB_PORT=9011 LYRPLAY_APP_SLIM_PORT=3491   # the app goes through the proxy (lane 1; any lane: LYRPLAY_PROXY=1)
 LYRPLAY_LAUNCH_ARGS="-Lifeboat 2" scripts/smoke/run.sh        # build + smoke S1–S6
 LYRPLAY_LIFEBOAT=1 python3 scripts/smoke/outage.py O1 O2 O3 O4 O6 O7 O8 O9 O10 O11 O12 O13 O14 O15 O16 O17 O18 O19 O20 O21 O22 O23 O24 O25 O26
 LYRPLAY_LIFEBOAT=1 python3 scripts/smoke/outage.py P1 P2 P3 P4 P5 P6 P7 P8 P9
@@ -227,6 +308,10 @@ xcrun simctl spawn "iPhone 17" log stream --level info \
 python3 scripts/smoke/targeted.py /tmp/app.log            # all
 python3 scripts/smoke/targeted.py /tmp/app.log T6 T7      # a subset
 ```
+
+On lane 2 (`LYRPLAY_LANE=2 LYRPLAY_PROXY=1` exported, no port exports): the
+simulator is `"$(python3 scripts/smoke/lane.py udid)"` and the log file
+`"$(python3 scripts/smoke/lane.py app-log)"`.
 
 T6 is the case behind bd 92bz.30: LMS serves a player's stream to whichever
 `/stream` connection asks (the request names the player, not the song), so a
