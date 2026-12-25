@@ -32,16 +32,43 @@ human-verified.
 
 ```bash
 scripts/smoke/run.sh             # build, boot sim, launch app, all scenarios
-scripts/smoke/run.sh S1 S5       # a subset
+scripts/smoke/run.sh S1 S5       # a subset, in the order named
 python3 scripts/smoke/smoke.py   # scenarios only (app already running)
+python3 scripts/smoke/smoke.py --fresh S5        # relaunch the app before each scenario
+python3 scripts/smoke/test_rig.py                # the rig's own self-test (no simulator, no LMS)
 ```
 
-`run.sh` builds the iOS app (incremental, cached DerivedData in
-`~/Library/Developer/Xcode/DerivedData/LyrPlay-smoke` — deliberately outside the
-repo: the repo lives under `Documents/`, where iCloud's Finder metadata breaks
-codesign), boots the simulator, pre-seeds UserDefaults so the app launches
-already configured against the test server, and runs the scenarios. Exit
-nonzero on any failure.
+`run.sh` builds the iOS app (incremental, cached DerivedData), boots the
+simulator, pre-seeds UserDefaults so the app launches already configured
+against the test server, and runs the scenarios. Exit nonzero on any failure.
+
+### Which build is under test
+
+Several git worktrees share this Mac and its simulator, and the simulator
+runs whatever was installed last. Three things keep a session from certifying
+another branch's build (it happened twice on 2026-12-24):
+
+- **One build folder per checkout**:
+  `~/Library/Developer/Xcode/DerivedData/LyrPlay-smoke-<checkout folder>-<hash of its path>`
+  (`python3 scripts/smoke/appinfo.py dd` prints it). Outside the repo on
+  purpose: under `Documents/` iCloud's Finder metadata breaks codesign.
+  `LYRPLAY_SMOKE_DD` overrides the folder; `LYRPLAY_APP_PATH` tests a prebuilt
+  `.app` and skips the build.
+- **Every build is recorded** (`appinfo.py stamp`, called by `run.sh`): the
+  binary's fingerprint with the checkout, commit and source state it was
+  built from.
+- **`smoke.py` and `outage.py` print the binary under test at start**: the
+  build's path, the checkout and short SHA it was built from. They warn in a
+  `!!!!` box when the app installed in the simulator was built from another
+  checkout, is older than this checkout's app source (commits or uncommitted
+  changes outside `scripts/`, `docs/` and `*.md`), or is not a rig build at
+  all. A warning means the results say nothing about this checkout: run
+  `run.sh` again. A `LYRPLAY_APP_PATH` bundle is named as such and not checked.
+
+The simulator is shared: hold `/tmp/lyrplay-xcodebuild.lock` for a rig run
+(`lockf -k /tmp/lyrplay-xcodebuild.lock scripts/smoke/run.sh …`), start every
+session with `run.sh` (another worktree may have installed its build since),
+and let go of the lock between sessions.
 
 The defaults point at the `lms-test` server on ser5 (web 9010, SlimProto 3490; demo library), so test players never land on the production LMS.
 
@@ -49,7 +76,28 @@ Env knobs (defaults): `LYRPLAY_LMS_HOST` (192.168.1.8), `LYRPLAY_LMS_PORT`
 (9010), `LYRPLAY_SLIM_PORT` (3490), `LYRPLAY_SIM_NAME` (iPhone 17),
 `LYRPLAY_PLAYER_NAME` (SmokeTest Player), `LYRPLAY_PLAYER_ID` (skips
 discovery), `LYRPLAY_SOAK_SECONDS` (60), `LYRPLAY_APP_PATH` (prebuilt .app,
-skips the build).
+skips the build), `LYRPLAY_SMOKE_DD` (build folder), `LYRPLAY_BUILD_TIMEOUT`
+(1800), `LYRPLAY_SCENARIO_TIMEOUT` (1200), `LYRPLAY_LAUNCH_ARGS` (also used
+when a scenario or `--fresh` relaunches the app).
+
+### Nothing waits forever
+
+A driver once held the rig lock for 90 minutes: a bare `wait` in a shell
+script also waited on a background `simctl spawn … log stream`, which never
+ends. In the rig itself every external wait now has a limit:
+
+- `run.sh` / `layout.sh`: each `xcodebuild` and `simctl` step runs under
+  `limit <seconds>` (`limit.sh`; exit 142 and a `TIMED OUT` line).
+- `smoke.py` / `outage.py`: every command goes through `smoke.run` (a
+  deadline, and the command's whole process group is killed at it); JSON-RPC
+  and the fault proxy have request timeouts; each scenario has a hard limit
+  (`LYRPLAY_SCENARIO_TIMEOUT`), after which it is a FAIL and the run goes on.
+- The app's live log (`.info` lines, which the simulator does not keep for
+  `log show`): `--app-log <file>` on `smoke.py` / `outage.py`. The stream is
+  killed when the script exits and ends by itself after two hours.
+
+In a driver script of your own: never `wait` without a PID, never leave a
+`log stream` in the background, and give the lock a command that ends.
 
 ## Scenarios — v0
 
@@ -72,7 +120,12 @@ Notes on intent vs. mechanics:
   called explicitly in every scenario. A stall during an index-wait surfaces
   as that scenario's timeout instead.
 - Scenarios share player state (the loaded album) for speed; `ensure_playing`
-  re-establishes the baseline so any subset is still runnable.
+  re-establishes the baseline so any subset is still runnable. Named
+  scenarios run in the order given (repeats allowed).
+- JSON-RPC replies: the oracle asks for `Accept-Encoding: identity` and still
+  reads a gzip body (LMS sent them unasked on 2026-12-24: `UnicodeDecodeError
+  … 0x8b`); a reply that is not a JSON object is asked for once more and then
+  fails the request, never the run. `outage.py` uses the same client.
 - `wait_until_advancing` separates re-buffering after loads/jumps/seeks from
   genuine stalls — without it, the first measurement window after any stream
   restart reads ~0.5x and false-fails.
@@ -80,18 +133,23 @@ Notes on intent vs. mechanics:
 ## Architecture
 
 ```
-run.sh   — build (always; stale binaries must never get certified),
-           boot sim (newest runtime for the device name),
-           pre-seed UserDefaults (keys/types match SettingsManager.Keys),
-           install + launch, then exec smoke.py
-smoke.py — Oracle (JSON-RPC client + assertion vocabulary),
-           pick_album (runtime test-content selection),
-           scenarios S1–S6, pass/fail table, exit code
+run.sh     — build (always; stale binaries must never get certified) into
+             this checkout's own DerivedData, record the build (appinfo.py),
+             boot sim (newest runtime for the device name),
+             pre-seed UserDefaults (keys/types match SettingsManager.Keys),
+             install + launch, then exec smoke.py
+smoke.py   — Oracle (JSON-RPC client + assertion vocabulary),
+             run / fresh_app / scenario_limit / --app-log (shared with outage.py),
+             pick_album (runtime test-content selection),
+             scenarios S1–S6, pass/fail table, exit code
+appinfo.py — build folder per checkout, build records, the "app under test" check
+limit.sh   — `limit <seconds> <command>` for the shell scripts
+test_rig.py — self-test: gzip replies from a fake server, deadlines, arguments
 ```
 
 Python 3 stdlib only; no new dependencies.
 
-## Outage scenarios (O1–O26, P1–P9)
+## Outage scenarios (O1–O43, P1–P9, C1–C4)
 
 Network drops and offline playback (saved copies). `faultproxy.py` runs on
 the host next to the test LMS and sits between the app and LMS: it freezes,
@@ -105,6 +163,34 @@ LYRPLAY_LAUNCH_ARGS="-Lifeboat 2" scripts/smoke/run.sh        # build + smoke S1
 LYRPLAY_LIFEBOAT=1 python3 scripts/smoke/outage.py O1 O2 O3 O4 O6 O7 O8 O9 O10 O11 O12 O13 O14 O15 O16 O17 O18 O19 O20 O21 O22 O23 O24 O25 O26
 LYRPLAY_LIFEBOAT=1 python3 scripts/smoke/outage.py P1 P2 P3 P4 P5 P6 P7 P8 P9
 ```
+
+### Order independence
+
+A result must not depend on what ran before. Before every scenario the
+runner ends any outage, lifts the cap, waits for the player to be connected
+and turns repeat, shuffle and sync off; each scenario then sets up the queue,
+position, copies and plan it depends on itself. Three that used to depend on
+their predecessor (all passed from a fresh launch):
+
+- **O6** saved nothing under its 400 kbit/s cap when track 0's copy had been
+  dropped (copies behind the playing song are): a FLAC stream takes that link
+  and the downloads wait for it. It now saves the copies first on the open
+  link, then seeks under the cap (a song with a complete copy only streams
+  after a seek) and checks that a stream was open at the cut. The cap is
+  400 kbit/s or 1.25× the song's bitrate, whichever is more.
+- **C4** deleted the copies under the running app, whose download state
+  (the song in flight, a hold, downloads given up for this launch) came from
+  the scenarios before. It now quits the app, deletes them and starts it
+  again.
+- **P1** waited for track 1's copy but not for the app's plan. The app finds
+  copies through the plan and plans again ~3 s after a queue change; after
+  O32 (another queue, track 1 another song) the copy was there at once and
+  the next song was decided against the old plan. P1 now waits until the
+  plan (`Lifeboat/plan.json`) holds the queue (`wait_for_plan`).
+
+When in doubt about leftovers in the app itself: `--fresh` relaunches it
+before every scenario, `--fresh=O6,C4` before those. To check an order, name
+it: `outage.py P1 O32 P1 O6`.
 
 Saved copies played online (bd 5syr): `P1`–`P9` (table in `outage.py`).
 They count the app's `.default` log lines and the proxy's request log
