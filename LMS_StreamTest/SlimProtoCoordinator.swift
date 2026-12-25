@@ -238,6 +238,26 @@ class SlimProtoCoordinator: ObservableObject {
     /// The server ("host:port") of the last connection in this process: a
     /// reconnect HELO is only for the server that has our session.
     private(set) var sessionServer: String?
+    /// The server the saved copies' session is on (bd 92bz.3): the one the
+    /// last ESTABLISHED socket was opened to (from the socket, as
+    /// `recoverySession`; Settings may have moved on while it connected), or
+    /// the server in Settings when saved music was started with no
+    /// connection yet. See `LifeboatCache.Connection.resolve`.
+    private var copiesSession: ServerIdentityProbe.Target?
+    /// Whose saved copy is in use, and what a change of server left to stop.
+    var copyOwnership = CopyOwnership()
+    /// The connection LMS's current stream arrived on, and the LMS verified
+    /// on a connection (by `streamConnectionEpoch`): together, the server
+    /// that supplied the stream. A copy takes over from a stream only if it
+    /// is that server's (`streamIsFromCopiesServer`), and only that server's
+    /// stream teaches what its FLAC files stream as.
+    private var streamArrivedOnEpoch: Int?
+    private var verifiedOnEpoch: [Int: ServerIdentity] = [:]
+    /// The server Settings named when automatic failover first moved them
+    /// with no connection, and the servers failover moves between: until a
+    /// socket is established the saved copies stay those of the session
+    /// (an attempt that reaches nothing changes nothing). nil otherwise.
+    private var failoverPending: (from: ServerIdentityProbe.Target, configured: [ServerIdentityProbe.Target], userSwitches: Int)?
     /// The streaming track's decode ended while we couldn't reach the server.
     /// A cut download ends exactly like a finished one, so its STMd (and the
     /// STMu when the buffer drains) wait until a reconnect HELO, when LMS can
@@ -258,7 +278,13 @@ class SlimProtoCoordinator: ObservableObject {
     /// LMS's forgotten-player restart was muted (it would play the wrong place).
     private var lifeboatRestartMuted = false
     /// Downloaded copies of the queue (ride out network loss, phase 2).
-    private let lifeboat = LifeboatCache()
+    /// The cache asks which server this is before every use and exposes only
+    /// that server's copies (bd 92bz.3): see `lifeboatConnection`.
+    private lazy var lifeboat: LifeboatCache = {
+        let cache = LifeboatCache(connection: { [unowned self] in self.lifeboatConnection })
+        cache.onServerChange = { [weak self] server in self?.savedCopiesServerChanged(to: server) }
+        return cache
+    }()
     /// Playing a downloaded copy now (no stream from LMS).
     private var lifeboatActive = false
     /// A downloaded copy of a LATER track played since LMS last streamed to
@@ -268,6 +294,14 @@ class SlimProtoCoordinator: ObservableObject {
     private var lifeboatUsed = false
     private var lifeboatWatchTimer: Timer?
     private var lifeboatPlanAt: Date?
+    /// Orders the plan replies: one older than the last applied is dropped.
+    private var lifeboatPlanIssued = 0
+    private var lifeboatPlanGate = MonotonicGate()
+    /// When the identity probe of this connection ended without a verified
+    /// server (a 401, our player not listed): asked again at most every
+    /// `identityReprobeInterval` while a download plan waits for it.
+    private var identityProbeEndedAt: Date?
+    static let identityReprobeInterval: TimeInterval = 30
     /// Asks LMS for the queue's `playlist_timestamp` while the 3 s status
     /// poll isn't running (connected, idle), so the copies follow the queue
     /// without a stream (bd tcr5); seen/last: the first reply of a connection
@@ -297,8 +331,6 @@ class SlimProtoCoordinator: ObservableObject {
     private var formatChangedAt: Date?
     /// When the current decode end was held (a server restart after it supersedes it).
     private var decodeEndHeldAt: Date?
-    /// Copies that couldn't be switched to (format, no match): never retried.
-    private var unusableCopies: Set<String> = []
     /// Connection the lifeboat jump was sent on (one per connection).
     private var lifeboatJumpConnection: Date?
     /// LMS's ReplayGain for the last stream (0 = LMS applies none for us).
@@ -846,6 +878,13 @@ class SlimProtoCoordinator: ObservableObject {
         // later unpause finds no old buffer to resume.
         audioManager.stopPushStreamPlayback()
         sessionServer = nil
+        copiesSession = nil
+        copyOwnership.ended()   // the push stream was freed above; claims made before stay void
+        copyOwnership.bufferReleased()
+        _ = copyOwnership.settle()
+        streamArrivedOnEpoch = nil
+        verifiedOnEpoch = [:]
+        failoverPending = nil
         // What the disconnect report does for the stream requests (bd 92bz.30);
         // no report follows this close.
         streamConnectionEpoch += 1
@@ -2053,11 +2092,17 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
 
         let reconnectHelo = client.lastHeloWasReconnect
         sessionServer = currentSessionServer
+        copiesSession = client.socketServer
+        failoverPending = nil      // a socket is established: Settings are what they say again
+        followSavedCopiesServer()  // the saved copies exposed are this socket's server's from here on
         queueTimestampSeen = false  // this connection's first status reply plans the copies
         serverPrioritizeNative = nil  // another server, or the setting changed meanwhile
         prioritizeNativeOneShot = nil
         serverReplayGainMode = nil
         startQueueWatch()
+        // No token (Settings name another server than this socket's): the
+        // probe asks nothing, so it counts as ended and may be asked again.
+        identityProbeEndedAt = serverConnectionToken == nil ? Date() : nil
         serverIdentityProbe.start()
 
         // UNIFIED RECOVERY: Handle based on trigger type (LMS_StreamTest-6lb)
@@ -2090,6 +2135,8 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         streamRerequest.void()  // the failed open belonged to this connection
         serverIdentityProbe.cancel()
         connectionIdentity = nil
+        identityProbeEndedAt = nil
+        followSavedCopiesServer()  // no verified server now: the copies' downloads stop here
         audioManager.forgetSupersededStreamOpen()
         serverUnreachableSince = serverUnreachableSince ?? Date()
         // Copies riding out a dead command channel: now a plain outage, and the
@@ -2215,7 +2262,9 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
            !settings.backupServerHost.isEmpty {
 
             os_log(.info, log: logger, "🔄 Primary server failed after %d attempts - switching to backup (session-only)", reconnectionAttempts)
+            noteAutomaticFailover()
             settings.failoverToBackupServer()
+            followSavedCopiesServer()
 
             // Update client with backup server settings
             client.updateServerSettings(
@@ -2237,7 +2286,9 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
                 !settings.serverHost.isEmpty {
 
             os_log(.info, log: logger, "🔄 Backup server failed after %d attempts - falling back to primary (session-only)", reconnectionAttempts)
+            noteAutomaticFailover()
             settings.failoverToPrimaryServer()
+            followSavedCopiesServer()
 
             // Update client with primary server settings
             client.updateServerSettings(
@@ -2476,6 +2527,14 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
 extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {
+        // What a change of server left to stop is stopped before this stream
+        // starts (not after), no copy's late result is wanted any more, and
+        // a push stream that holds copy audio is freed: this stream plays
+        // on the URL player, and an unpause would find the copy's.
+        stopStaleCopies()
+        copyOwnership.ended()
+        freeBufferedCopyAudio()
+        streamArrivedOnEpoch = streamConnectionEpoch
         lastServerStreamStartAt = Date()
         streamCommandSerial += 1
         streamRerequest.streamStartAccepted()
@@ -2528,6 +2587,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) {
         userPlayUndeliveredSince = nil
+        streamArrivedOnEpoch = streamConnectionEpoch
         lastServerStreamStartAt = Date()
         streamCommandSerial += 1
         // A stream that starts while we play is the next track's (LMS sends it
@@ -2607,7 +2667,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // With no copy at all there is nothing to ask. (autostart '0' is not
         // only sync groups: LMS starts a playlist jump with it too. The status
         // below tells a sync group.)
-        guard lifeboatEnabled, lifeboat.server == currentSessionServer,
+        guard lifeboatEnabled, lifeboat.server != nil,
               !handbacks.isEmpty || lifeboat.hasSavedCopies else {
             if !isGapless { statElapsedOffset = 0 }  // gapless: the handed-back song still plays
             startDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain,
@@ -2764,7 +2824,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // reply): this strm answers the one LMS's time is nearest to.
         let handback = CopyPlaybackDecision.expectedJump(handbacks, nearest: server.time)
         let decision = CopyPlaybackDecision.decide(
-            strmFormat: strmFormat, enabled: lifeboatEnabled, sameServer: lifeboat.server == currentSessionServer,
+            strmFormat: strmFormat, enabled: lifeboatEnabled, sameServer: lifeboat.server != nil,
+            serverVerified: lifeboat.token != nil,  // on THIS connection: until its probe answers, the song streams
             afterDecodeEnd: afterDecodeEnd, afterDecodeError: afterDecodeError,
             server: server, copies: copies, playing: playing, handback: handback)
         if case .handback = decision, let handback = handback {
@@ -2835,6 +2896,17 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     /// Start decoding the strm's song: LMS's stream, or the saved copy chosen for it.
     private func startDirectStream(url: String, format: String, startTime: Double, replayGain: Float,
                                    waitForUnpause: Bool, isGapless: Bool, copy: CopySource?, connectedSent: Bool) {
+        if copy != nil {
+            guard claimCopy() != nil else {
+                // Its server's copies stopped being exposed since the caller looked: nothing of it plays.
+                os_log(.error, log: logger, "📼 The saved copy's server is not the one exposed any more - not started")
+                return
+            }
+        } else {
+            stopStaleCopies()
+            copyOwnership.ended()  // LMS's stream supersedes a copy's pending results (a splice)
+            if !isGapless { copyOwnership.bufferReleased() }  // flushed: no copy audio is left
+        }
         decodingCopy = copy
         if !isGapless {
             playingCopy = copy  // flushed: nothing else plays
@@ -2986,7 +3058,18 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // owner per protocol reply. bd LMS_StreamTest-433.3.3
     }
 
+    /// strm 'f': LMS flushes the song it was streaming ahead; handled as a
+    /// stop, as before, except that a copy's push stream is kept (the
+    /// playing song may go on: only 'q' ends it).
+    func didFlushStream() {
+        stopStream(freeCopyAudio: false)
+    }
+
     func didStopStream() {
+        stopStream(freeCopyAudio: true)
+    }
+
+    private func stopStream(freeCopyAudio: Bool) {
         os_log(.info, log: logger, "⏹️ Server stop command")
         streamCommandSerial += 1
         streamRerequest.void()
@@ -3028,6 +3111,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         statElapsedOffset = 0
         decodingCopy = nil
         playingCopy = nil
+        copyOwnership.ended()  // a splice still under way ends with this stop: its result starts nothing
         // LMS's forgotten-player restart is q then s: decide before the flags clear.
         muteForgottenRestartOverCopies()
         clearHeldTrackEnd()
@@ -3045,6 +3129,11 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             savedPosition: RecoveryStore.shared.position().value)
 
         audioManager.stop()
+        // stop() pauses the push stream and keeps what is buffered. A copy's
+        // audio must not wait there for an unpause: after a change of server
+        // the next 'u' would play it (bd 92bz.3). LMS's own stream is left
+        // as before. Not for strm 'f'.
+        if freeCopyAudio { freeBufferedCopyAudio() }
 
         // If a silent-recovery pause was turned into a STOP by the server, didPauseStream
         // never fires — clear the latch here too so it can't unmute a later unrelated pause.
@@ -3225,7 +3314,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
                 self?.sendServerIdentityRequest(to: token, timeout: timeout, completion: completion)
             },
             schedule: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
-            deliver: { [weak self] token, outcome in self?.applyServerIdentity(outcome, for: token) }))
+            deliver: { [weak self] token, outcome in self?.applyServerIdentity(outcome, for: token) },
+            observe: { [weak self] token, identity in self?.serverIdentityObserved(identity, for: token) }))
     }
 
     /// `serverstatus 0 999` to the token's server, which is the one Settings
@@ -3270,30 +3360,230 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         switch outcome {
         case .identified(let reply):
             connectionIdentity = ConnectionIdentity(token: token, identity: reply.identity, verified: reply.verified)
+            defer { savedCopiesIdentityResolved(verified: reply.verified) }
             guard reply.verified else {
                 // The address is not recorded as this LMS: the SlimProto port may lead elsewhere.
                 os_log(.default, log: logger,
                        "🪪 Server identity %{public}s at %{public}s NOT verified - our player is %{public}s there (connection %d)",
-                       reply.identity.uuid, token.endpoint.logDescription,
+                       reply.identity.logDescription, token.endpoint.logDescription,
                        reply.player == .notListed ? "not listed" : "listed, not connected", token.connectionEpoch)
                 return
             }
             recoverySession.verified(reply.identity, at: token.endpoint)
+            // Which server supplied a stream that arrived on this connection (or will).
+            verifiedOnEpoch = verifiedOnEpoch.filter { $0.key == streamArrivedOnEpoch }
+            verifiedOnEpoch[token.connectionEpoch] = reply.identity
             let alias: String
             switch serverIdentityStore.record(reply.identity, for: token.endpoint) {
             case .new: alias = "new address"
             case .unchanged: alias = "known address"
-            case .changed(let old): alias = "address was \(old.uuid)"
+            case .changed(let old): alias = "address was \(old.logDescription)"
             }
             os_log(.default, log: logger,
                    "🪪 Server identity %{public}s at %{public}s verified - our player is connected (%{public}s, connection %d)",
-                   reply.identity.uuid, token.endpoint.logDescription, alias, token.connectionEpoch)
+                   reply.identity.logDescription, token.endpoint.logDescription, alias, token.connectionEpoch)
         case .unknown(let why):
             connectionIdentity = nil
+            savedCopiesIdentityResolved(verified: false)
             os_log(.default, log: logger, "🪪 Server identity unknown at %{public}s - %{public}s (connection %d)",
                    token.endpoint.logDescription, why == .unauthorized ? "the server asks for a login (401)" : "no usable answer",
                    token.connectionEpoch)
         }
+    }
+
+    // MARK: - Saved copies and the server's identity (bd 92bz.3, part 3 of 4)
+
+    /// The active server in Settings as a connection addresses it; nil with none set.
+    private var settingsTarget: ServerIdentityProbe.Target? {
+        let host = settings.activeServerHost
+        guard !host.isEmpty else { return nil }
+        return ServerIdentityProbe.Target(host: host, webPort: settings.activeServerWebPort,
+                                          slimProtoPort: settings.activeServerSlimProtoPort,
+                                          webUseHTTPS: settings.activeServerWebUseHTTPS)
+    }
+
+    /// The socket was opened to another address (host, either port, http or
+    /// https) than Settings name now. The server's identity is only asked,
+    /// and copies only downloaded, on a connection to the server in
+    /// Settings: after an edit of any of these the connection is replaced.
+    var connectionIsToAnotherAddressThanSettings: Bool {
+        guard let socket = client.socketServer else { return false }
+        return socket != settingsTarget
+    }
+
+    /// What the saved copies need to know about the server now. The cache
+    /// (LifeboatCache) asks before every use and exposes one LMS's copies:
+    /// the rule is `LifeboatCache.Connection.resolve`.
+    var lifeboatConnection: LifeboatCache.Connection {
+        var configured: Set<ServerEndpoint> = []
+        if !settings.serverHost.isEmpty {
+            configured.insert(ServerEndpoint(host: settings.serverHost, webPort: settings.serverWebPort))
+        }
+        if settings.isBackupServerEnabled, !settings.backupServerHost.isEmpty {
+            configured.insert(ServerEndpoint(host: settings.backupServerHost, webPort: settings.backupServerWebPort))
+        }
+        // `verifiedServerIdentity` is for the current token: this socket was
+        // opened to the server Settings still name.
+        let verified = currentConnectionIdentity.flatMap { found in
+            found.verified ? LifeboatCache.Connection.Verified(identity: found.identity,
+                                                               connectionEpoch: found.token.connectionEpoch) : nil
+        }
+        return .resolve(settings: copiesSettingsTarget, session: copiesSession, verified: verified, configured: configured)
+    }
+
+    /// The server in Settings as the saved copies see it. Automatic failover
+    /// moves Settings to the other server before anything has connected
+    /// there: until a socket is established, that is an attempt, and the
+    /// copies stay those of the server Settings named before it (paused
+    /// when the connection was lost, they must still play). The user's own
+    /// switch to the other server, or an edit of a server's address, is
+    /// taken at once.
+    private var copiesSettingsTarget: ServerIdentityProbe.Target? {
+        guard let pending = failoverPending else { return settingsTarget }
+        // Both addresses as they were: an edit of either (the one that
+        // supplied the copies too, while Settings name the other) ends it.
+        guard pending.configured == failoverTargets, pending.userSwitches == settings.userServerSwitches else {
+            failoverPending = nil
+            return settingsTarget
+        }
+        return pending.from
+    }
+
+    /// The primary and the backup as Settings have them.
+    private var failoverTargets: [ServerIdentityProbe.Target] {
+        [ServerIdentityProbe.Target(host: settings.serverHost, webPort: settings.serverWebPort,
+                                    slimProtoPort: settings.serverSlimProtoPort, webUseHTTPS: settings.serverWebUseHTTPS),
+         ServerIdentityProbe.Target(host: settings.backupServerHost, webPort: settings.backupServerWebPort,
+                                    slimProtoPort: settings.backupServerSlimProtoPort,
+                                    webUseHTTPS: settings.backupServerWebUseHTTPS)]
+    }
+
+    /// Automatic failover is about to move Settings to the other server (no connection is up).
+    private func noteAutomaticFailover() {
+        guard failoverPending == nil, let from = settingsTarget else { return }
+        failoverPending = (from, failoverTargets, settings.userServerSwitches)
+    }
+
+    /// The server that supplied LMS's current stream, if it was verified on
+    /// the connection the stream arrived on.
+    private var streamOwner: ServerIdentity? {
+        streamArrivedOnEpoch.flatMap { verifiedOnEpoch[$0] }
+    }
+
+    /// LMS's current stream came from the server whose copies are exposed:
+    /// only then may a copy continue it or follow it. A stream from a
+    /// connection that was never verified (another LMS may answer at the
+    /// address now) is continued by nothing.
+    private var streamIsFromCopiesServer: Bool {
+        guard let server = lifeboat.server else { return false }
+        return streamOwner == server
+    }
+
+    /// The push stream holds a copy's audio (playing, or paused by a stop):
+    /// free it, so no unpause plays it.
+    private func freeBufferedCopyAudio() {
+        guard copyOwnership.bufferedOwner != nil else { return }
+        audioManager.stopPushStreamPlayback()
+        copyOwnership.bufferReleased()
+    }
+
+    /// The LMS whose saved copies are exposed now (nil: none).
+    var savedCopiesServer: ServerIdentity? { lifeboat.server }
+
+    /// The web port of the current connection's server answered as
+    /// `identity` (any usable reply of the probe, verified or not).
+    private func serverIdentityObserved(_ identity: ServerIdentity, for token: ServerIdentityProbe.Token) {
+        guard token == serverConnectionToken else { return }
+        lifeboat.noteObserved(identity, at: token.endpoint)
+        stopStaleCopies()
+    }
+
+    /// Takes in where the connection is now, and stops at once what the
+    /// change left playing of another server's copies.
+    private func followSavedCopiesServer() {
+        _ = lifeboat.server
+        stopStaleCopies()
+    }
+
+    /// The probe of this connection ended. Verified: the copies' plan and
+    /// downloads, which waited for it, start. Not verified: asked again
+    /// later, while a plan waits (`reprobeServerIdentityIfDue`).
+    private func savedCopiesIdentityResolved(verified: Bool) {
+        followSavedCopiesServer()  // the cache takes the result in now
+        guard verified else {
+            identityProbeEndedAt = Date()
+            return
+        }
+        identityProbeEndedAt = nil
+        lifeboatPlanAt = nil
+        scheduleLifeboatPlan(after: 0)
+    }
+
+    /// The probe gave up on this connection (a 401 while the phone was
+    /// locked, our player not listed yet) and a download plan waits for the
+    /// server's identity: one more round of the probe, at most every
+    /// `identityReprobeInterval`, on a connection that is still live.
+    private func reprobeServerIdentityIfDue() {
+        guard let ended = identityProbeEndedAt, Date().timeIntervalSince(ended) >= Self.identityReprobeInterval,
+              serverConnectionToken != nil, verifiedServerIdentity == nil, connectionIsLive else { return }
+        identityProbeEndedAt = nil
+        os_log(.default, log: logger, "🪪 Server identity asked again - the saved copies wait for it")
+        serverIdentityProbe.start()
+    }
+
+    /// The cache exposes another server's copies than a moment ago, or none:
+    /// Settings name another server, or the LMS at this address is not the
+    /// one the copies came from. A copy of the server before must not go on
+    /// playing or be taken for this server's song. The cache calls this
+    /// while it answers a call of ours, so here the copy in use is only
+    /// marked (from now on no result that comes back for it is acted on:
+    /// `copyOwnership`). It is stopped by `stopStaleCopies`: at once where
+    /// the coordinator itself took the change in (`followSavedCopiesServer`),
+    /// before any other copy or stream starts, and otherwise in the next
+    /// turn of the main queue.
+    func savedCopiesServerChanged(to server: ServerIdentity?) {
+        copyOwnership.serverChanged(to: server,
+                                    copyInUse: lifeboatActive || decodingCopy != nil || playingCopy != nil,
+                                    offlineState: lifeboatUsed || lifeboatPausedLocally)
+        guard copyOwnership.stale != nil else { return }
+        DispatchQueue.main.async { [weak self] in self?.stopStaleCopies() }
+    }
+
+    /// Stops what `savedCopiesServerChanged` marked, once. Whatever started
+    /// since is not touched: every start of a copy or a stream settles this
+    /// first, so there is nothing left to stop by then.
+    func stopStaleCopies() {
+        guard let stale = copyOwnership.settle() else { return }
+        os_log(.default, log: logger, "🛟 The saved copies in use are another server's than the one in Settings or on this connection - stopping them, following the server")
+        if stale.audio {
+            // stop() only pauses the push stream, and a paused stream is
+            // resumed by the next unpause: free it, so nothing of the other
+            // server's song is left to play (as endSessionForReset does).
+            audioManager.stop()
+            audioManager.stopPushStreamPlayback()
+            decodingCopy = nil
+            playingCopy = nil
+            copyDecodeEndHeld = false
+            expectingGaplessTransition = false  // nothing to queue the next song behind
+            // A strm 's' being decided as "next song" has nothing to follow either.
+            if copyDecisionPending { drainedDuringCopyDecision = true }
+        }
+        // Our jumps to the copy's song are not answered by a handback any more.
+        expectedHandbacks = []
+        handbackCandidate = nil
+        handbackStopDeferred = false
+        // A strm 's' being decided is left to its status reply: it finds no
+        // copy of this server and streams.
+        abandonLifeboat(stopLocal: false)
+    }
+
+    /// A copy of the exposed server starts decoding or playing: what a
+    /// change of server left is stopped first, and the copy is this
+    /// server's from here. nil: no server's copies are exposed.
+    private func claimCopy() -> CopyOwnership.Claim? {
+        let server = lifeboat.server
+        stopStaleCopies()
+        return server.map { copyOwnership.started(for: $0) }
     }
 
     /// Send STMu when the output buffer drains after a natural decode completion —
@@ -4239,6 +4529,15 @@ extension SlimProtoCoordinator {
     /// the request open while they work (e.g. HitsPlaylist waits on Last.fm).
     @discardableResult
     public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) -> URLSessionDataTask? {
+        sendJSONRPCCommandDirect(jsonRPC, timeout: timeout, sameOriginOnly: false, completion: completion)
+    }
+
+    /// `sameOriginOnly`: an answer from another scheme, host or port than the
+    /// one asked (a redirect) is reported as no answer (the saved copies'
+    /// plan: another server's queue must not be planned into this one's folder).
+    @discardableResult
+    func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, sameOriginOnly: Bool,
+                                  completion: @escaping ([String: Any]) -> Void) -> URLSessionDataTask? {
         // os_log builds its arguments before it checks the level, so only
         // describe the request when debug logging is on (bd 92bz.10).
         if logger.isEnabled(type: .debug) {
@@ -4296,6 +4595,11 @@ extension SlimProtoCoordinator {
             
             if let httpResponse = response as? HTTPURLResponse {
                 os_log(.debug, log: self.logger, "🌐 JSON-RPC response status: %d", httpResponse.statusCode)
+            }
+            if sameOriginOnly, !ServerIdentityProbe.sameOrigin(asked: url, answered: response?.url) {
+                os_log(.default, log: self.logger, "❌ JSON-RPC answer came from another server than the one asked - not used")
+                completion([:])
+                return
             }
 
             guard let data = data else {
@@ -5643,13 +5947,13 @@ extension SlimProtoCoordinator {
             "id": 1, "method": "slim.request",
             "params": ["", ["pref", "prioritizeNative", "?"]]
         ]
-        let askedServer = currentSessionServer
+        let asked = serverConnectionToken
         prioritizeNativeFetchInFlight = true
         sendJSONRPCCommandDirect(command) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.prioritizeNativeFetchInFlight = false
-                guard self.currentSessionServer == askedServer else { return }  // switched meanwhile: not this server's answer
+                guard self.serverConnectionToken == asked else { return }  // another server or connection meanwhile: not its answer
                 let value = (response["result"] as? [String: Any])?["_p2"]
                 if let value = value {
                     self.serverPrioritizeNative = Self.prefIsOn(value)
@@ -5671,13 +5975,13 @@ extension SlimProtoCoordinator {
             "id": 1, "method": "slim.request",
             "params": [settings.playerMACAddress, ["playerpref", "replayGainMode", "?"]]
         ]
-        let askedServer = currentSessionServer
+        let asked = serverConnectionToken
         replayGainModeFetchInFlight = true
         sendJSONRPCCommandDirect(command) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.replayGainModeFetchInFlight = false
-                guard self.currentSessionServer == askedServer else { return }
+                guard self.serverConnectionToken == asked else { return }
                 // `playerpref <name> ?` answers `{"result": {"_p2": "1"}}`.
                 let p2 = (response["result"] as? [String: Any])?["_p2"]
                 let answered = (p2 as? Int) ?? (p2 as? String).flatMap { Int($0) }
@@ -5711,17 +6015,26 @@ extension SlimProtoCoordinator {
         // Not in a sync group: nothing would play the copies.
         guard lifeboatEnabled else { return }
         startLifeboatWatch()
+        // Planned and downloaded only for a server verified on this
+        // connection (bd 92bz.3). The token is taken now, not when the plan
+        // is sent: the setting turned off, another server or another
+        // connection during the delay, and nothing is asked or applied.
+        // Verification schedules a plan itself (`savedCopiesIdentityResolved`).
+        guard let token = lifeboat.token else {
+            reprobeServerIdentityIfDue()
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             // The plan runs on cellular too with "On Wi-Fi": it drops songs that
             // left the queue and keeps the index map right; only the bytes wait
             // (LifeboatCache checks mayDownload before each download).
             guard let self = self, self.connectionIsLive, !self.lifeboatActive else { return }
+            guard self.lifeboatEnabled, self.lifeboat.token == token else { return }
             if let last = self.lifeboatPlanAt, Date().timeIntervalSince(last) < 1.5 { return }
             // No FLAC has streamed from this server yet (fresh install, feature
             // turned back on, Audio Format changed): ask the server and guess
             // as LMS would before downloading anything.
-            let server = self.currentSessionServer
-            if !self.lifeboat.flacVariantLearned(for: server),
+            if !self.lifeboat.flacVariantLearned,
                self.serverPrioritizeNative == nil, self.prioritizeNativeOneShot == nil {
                 guard !self.prioritizeNativeFetchInFlight else { return }  // its completion re-plans
                 self.fetchServerPrioritizeNative { [weak self] in
@@ -5741,19 +6054,26 @@ extension SlimProtoCoordinator {
             }
             let prioritizeNative = self.serverPrioritizeNative ?? self.prioritizeNativeOneShot
             self.prioritizeNativeOneShot = nil
-            self.lifeboat.resolveFlacVariant(server: server, prioritizeNative: prioritizeNative)
+            self.lifeboat.resolveFlacVariant(prioritizeNative: prioritizeNative)
             self.lifeboatPlanAt = Date()
             let command: [String: Any] = [
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", LifeboatCache.maxTracks + 1, "tags:acdeltxuXYo"]]
             ]
-            let cacheGeneration = self.lifeboat.generation
-            self.sendJSONRPCCommandDirect(command) { [weak self] response in
+            self.lifeboatPlanIssued += 1
+            let issued = self.lifeboatPlanIssued
+            // A plan answered by another origin (a redirect) is another server's queue.
+            self.sendJSONRPCCommandDirect(command, timeout: 5.0, sameOriginOnly: true) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, let result = response["result"] as? [String: Any] else { return }
-                    // The copies were removed meanwhile (setting Off, reset):
-                    // this plan must not bring them, or plan.json, back.
-                    guard self.lifeboat.generation == cacheGeneration else { return }
+                    // Another server or connection meanwhile, or the copies
+                    // were removed (setting Off, reset): this reply is not
+                    // for what is there now and must not bring copies, or
+                    // plan.json, back. Nor may an older reply follow a newer.
+                    guard self.lifeboat.token == token, self.lifeboatPlanGate.admit(issued) else {
+                        os_log(.default, log: self.logger, "🛟 Plan reply %d dropped - not for this server and connection, or older than the plan applied", issued)
+                        return
+                    }
                     self.queueTimestampSeen = true
                     self.lastQueueTimestamp = Self.queueTimestamp(from: result)
                     self.updateDownloadHold()  // the plan may start a download: hold first if the stream is behind
@@ -5767,11 +6087,14 @@ extension SlimProtoCoordinator {
                     // the reconnect) says nothing about what FLAC streams as now.
                     let streamIsCurrent = (self.lastServerStreamStartAt ?? .distantPast) >= (self.formatChangedAt ?? .distantPast)
                     self.lifeboat.update(upcoming: upcoming, elapsed: elapsed, streamFormat: self.currentStreamFormat,
-                                         streamSourceType: clear && streamIsCurrent && upcoming.indices.contains(streamTrack)
+                                         // Only this server's own stream says what its FLAC files stream as:
+                                         // after a failover while stopped, the last stream was the other server's.
+                                         streamSourceType: clear && streamIsCurrent && self.streamOwner == token.server
+                                             && upcoming.indices.contains(streamTrack)
                                              ? upcoming[streamTrack].sourceType : nil,
                                          replayGainApplied: self.lastStreamReplayGain > 0,
                                          replayGainMode: self.serverReplayGainMode ?? (self.lastStreamReplayGain > 0 ? 1 : 0),
-                                         server: self.currentSessionServer,
+                                         token: token,
                                          lookahead: TimeInterval(self.settings.lifeboatMinutes * 60),
                                          mayDownload: { [weak self] in self?.lifeboatMayDownload ?? false },
                                          allowExpensive: self.settings.lifeboatMode == 2)
@@ -5821,6 +6144,7 @@ extension SlimProtoCoordinator {
                   self.audioManager.getPlayerState() == "Playing" || self.audioManager.isPushStreamStalled() else { return }
             let stream = self.audioManager.pushStreamState()
             guard stream.connected, !stream.completedNaturally,
+                  self.streamIsFromCopiesServer,  // or the copy would not take over (continueFromCopy)
                   self.audioManager.bufferedPlaybackSeconds() < Self.lifeboatSwitchMargin,
                   let index = RecoveryStore.shared.index().value,
                   self.lifeboat.fileURL(forIndex: stream.decodingAhead ? index + 1 : index) != nil else { return }
@@ -5905,7 +6229,7 @@ extension SlimProtoCoordinator {
                 tolerance: live ? Self.onlineCutTolerance : 3.0)
             if ended {
                 if live { return false }  // normal end of track: STMd now
-                if startLifeboatTrack(index: decodingIndex + 1) { return true }
+                if streamIsFromCopiesServer, startLifeboatTrack(index: decodingIndex + 1) { return true }
             } else {
                 if continueFromCopy(index: decodingIndex, stream: stream) { return true }
                 if live {
@@ -5933,8 +6257,11 @@ extension SlimProtoCoordinator {
 
     /// Continue the cut track at playlist `index` from its downloaded copy.
     private func continueFromCopy(index: Int, stream: AudioStreamDecoder.StreamState) -> Bool {
-        guard lifeboatEnabled, let file = lifeboat.fileURL(forIndex: index),
-              let trackID = lifeboat.track(at: index)?.id, !unusableCopies.contains(trackID) else { return false }
+        // The stream being continued must be the copies' server's own: one
+        // that arrived on a connection that was never verified is not.
+        guard lifeboatEnabled, streamIsFromCopiesServer, let file = lifeboat.fileURL(forIndex: index),
+              !lifeboat.copyIsUnusable(forIndex: index), let claim = claimCopy() else { return false }
+        let epoch = currentSessionEpoch
         let estimate = stream.decodingAhead
             ? (stream.decodedEndSeconds ?? 0)
             : getCurrentInterpolatedTime().time + audioManager.bufferedPlaybackSeconds()
@@ -5953,6 +6280,14 @@ extension SlimProtoCoordinator {
         audioManager.continueFromLocalFile(path: file.path, estimatedSeconds: estimate, searchSeconds: searchSeconds,
                                            minimumConfidence: minimumConfidence) { [weak self] outcome in
             guard let self = self else { return }
+            // Still this copy, of this server, in this session: stopping the
+            // decoder for a change of server or a reset ends the splice with
+            // a failure, and what follows here would start a copy from
+            // whatever folder is exposed now, or set the next session's time.
+            guard self.copyOwnership.holds(claim), self.currentSessionEpoch == epoch else {
+                os_log(.default, log: self.logger, "🛟 Splice into the copy of track %d ended after its server or session was left - ignored", index)
+                return
+            }
             switch outcome {
             case .success(let result):
                 if !stream.decodingAhead {
@@ -5962,7 +6297,7 @@ extension SlimProtoCoordinator {
                 }
             case .failure(let failure):
                 if case .format = failure {
-                    self.unusableCopies.insert(trackID)  // never usable; a no-match may be next time
+                    self.lifeboat.markCopyUnusable(forIndex: index)  // never usable; a no-match may be next time
                 }
                 self.lifeboatActive = false
                 // A fresh start flushes what is buffered, so it begins at the
@@ -5999,6 +6334,7 @@ extension SlimProtoCoordinator {
             os_log(.info, log: logger, "🛟 No downloaded copy of track %d - waiting for the server", index)
             return false
         }
+        guard claimCopy() != nil else { return false }
         let gain = lifeboatGain(index: index)
         os_log(.info, log: logger, "🛟 Offline: queuing the downloaded copy of track %d (gain %.3f)", index, gain)
         decodingCopy = lifeboat.track(at: index).map { CopySource(index: index, id: $0.id) }
@@ -6014,7 +6350,8 @@ extension SlimProtoCoordinator {
     /// `position` (a small jump). Same flags as `startLifeboatTrack`; not a user
     /// action, so a pause made elsewhere still wins at the reconnect.
     private func restartCopy(index: Int, at position: Double) -> Bool {
-        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
+              claimCopy() != nil else { return false }
         decodingCopy = CopySource(index: index, id: track.id)
         playingCopy = decodingCopy
         lifeboatActive = true
@@ -6034,8 +6371,11 @@ extension SlimProtoCoordinator {
     /// this song (review 2026-11-03, H1). Not "newer than LMS": a drain is no
     /// user action, so a pause made elsewhere still wins at the reconnect.
     private func startCopyAfterDrain(index: Int) -> Bool {
-        guard lifeboat.server == currentSessionServer, !connectionManager.isUserInitiatedDisconnect,
-              let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        // After a copy, or after a stream of the copies' own server.
+        guard lifeboat.server != nil, !connectionManager.isUserInitiatedDisconnect,
+              decodingCopy != nil || playingCopy != nil || streamIsFromCopiesServer,
+              let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
+              claimCopy() != nil else { return false }
         os_log(.default, log: logger, "🛟 Drained with the server unreachable - starting the next song's copy (track %d)", index)
         // Drained and stalled: the copy needs a fresh push stream (as sendHeldTrackEnd).
         audioManager.stopPushStreamPlayback()
@@ -6107,7 +6447,7 @@ extension SlimProtoCoordinator {
     /// playing (or paused on the phone). Polled by the settings screen.
     var offlinePlaybackStatus: OfflinePlaybackStatus? {
         // From the moment iOS reports no network, not only once a copy takes over.
-        guard lifeboatEnabled, lifeboat.server == (sessionServer ?? currentSessionServer), !linkUsable,
+        guard lifeboatEnabled, lifeboat.server != nil, !linkUsable,
               lifeboatActive || lifeboatPausedLocally
                 || ((networkUnavailable || outageHoldActive) && audioManager.getPlayerState() == "Playing"),
               let index = RecoveryStore.shared.index().value,
@@ -6193,7 +6533,9 @@ extension SlimProtoCoordinator {
         guard !linkUsable, lifeboat.fileURL(forIndex: index) != nil else { return }
         os_log(.info, log: logger, "📴 Offline: playing the downloaded copy of track %d (chosen in the app)", index)
         prepareToPlaySavedMusic()
-        _ = playLifeboatTrackNow(index: index)
+        if !playLifeboatTrackNow(index: index) {
+            os_log(.default, log: logger, "📴 Offline: the downloaded copy of track %d could not be started", index)
+        }
     }
 
     /// Rest of track `index`, plus each following track while its copy is downloaded.
@@ -6397,6 +6739,13 @@ extension SlimProtoCoordinator {
         // that may be stalled, not reset: its end never comes and nothing
         // would follow it. Play the copy from the paused position instead.
         guard let offer = savedMusicFromLastPosition() else { return }
+        // A socket is up: whose it is must be known, as for a copy LMS's own
+        // strm starts. The address recorded for the copies' server may serve
+        // another LMS now, and with the web side dead nothing has said so.
+        if overLiveLink && lifeboat.token == nil {
+            os_log(.default, log: logger, "📴 Play: not playing the saved copies over a live connection - its server is not verified")
+            return
+        }
         cancelServerRecoveryForCopies()
         if overLiveLink {
             beginCopiesOverDeadCommands()
@@ -6404,7 +6753,10 @@ extension SlimProtoCoordinator {
         }
         os_log(.default, log: logger, "📴 Offline: playing saved music from track %d at %.1fs", offer.index, offer.position)
         prepareToPlaySavedMusic()
-        _ = playLifeboatTrackNow(index: offer.index, from: offer.position)
+        guard playLifeboatTrackNow(index: offer.index, from: offer.position) else {
+            os_log(.default, log: logger, "📴 Offline: the saved copy of track %d could not be started", offer.index)
+            return
+        }
         if overLiveLink, let id = lifeboat.track(at: offer.index)?.id {
             let offset = pressed.map { $0.index == offer.index ? $0.position : 0 } ?? 0
             expectHandback(CopyPlaybackDecision.ExpectedHandback(index: offer.index, id: id, offset: offset), for: Self.lateJumpWindow)
@@ -6457,7 +6809,7 @@ extension SlimProtoCoordinator {
         guard lifeboatEnabled, !lifeboatActive, !lifeboatPausedLocally,
               var index = Self.savedMusicIndex(saved: RecoveryStore.shared.index().value,
                                                planCurrent: lifeboat.currentIndex),
-              lifeboat.server == (sessionServer ?? currentSessionServer),  // copies from this server (review H7)
+              lifeboat.server != nil,  // copies from the session's server (review H7; the cache exposes no other's)
               let saved = lifeboat.track(at: index) else { return nil }
         var position = state == "Paused" ? getCurrentTimeForSaving()
             : max(0, RecoveryStore.shared.position().value)
@@ -6495,7 +6847,9 @@ extension SlimProtoCoordinator {
         }
         os_log(.info, log: logger, "📴 Offline: playing saved music from track %d at %.1fs", offer.index, offer.position)
         prepareToPlaySavedMusic()
-        _ = playLifeboatTrackNow(index: offer.index, from: offer.position)
+        if !playLifeboatTrackNow(index: offer.index, from: offer.position) {
+            os_log(.default, log: logger, "📴 Offline: the saved copy of track %d could not be started", offer.index)
+        }
     }
 
     /// Before starting a copy the user chose with no server.
@@ -6509,7 +6863,14 @@ extension SlimProtoCoordinator {
         // The copies continue the last session on this server: reconnect to it
         // (with the HELO reconnect bit) so LMS doesn't restart its own stream
         // over ours, and the reconnect moves LMS here.
-        if sessionServer == nil { sessionServer = currentSessionServer }
+        if sessionServer == nil {
+            sessionServer = currentSessionServer
+        }
+        if copiesSession == nil {
+            // The copies exposed with no connection yet are this server's: the
+            // one Settings named before an automatic failover that reached nothing.
+            copiesSession = copiesSettingsTarget
+        }
         savedMusicStartedOffline = true
         if lastStreamReplayGain == 0 && lifeboat.replayGainApplied {
             lastStreamReplayGain = 1  // only "LMS applies gain" matters to lifeboatGain
@@ -6518,7 +6879,8 @@ extension SlimProtoCoordinator {
 
     /// Start the copy of track `index` now, from `position` (a skip starts at 0).
     private func playLifeboatTrackNow(index: Int, from position: Double = 0) -> Bool {
-        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
+              claimCopy() != nil else { return false }
         clearHeldTrackEnd()
         streamRerequest.void()  // our own copy plays now: LMS's stream is not wanted
         decodingCopy = CopySource(index: index, id: track.id)
@@ -6551,8 +6913,8 @@ extension SlimProtoCoordinator {
         guard let connected = lastConnectedAt, lifeboatJumpConnection != connected else { return }
         // The copies came from one server: on another (backup failover, a server
         // switch) their ids and indexes mean nothing there.
-        guard lifeboat.server == currentSessionServer else {
-            os_log(.info, log: logger, "🛟 Connected to another server than the downloaded copies came from - following it")
+        guard lifeboat.server != nil else {
+            os_log(.default, log: logger, "🛟 Connected to another server than the downloaded copies came from - following it")
             abandonLifeboat(stopLocal: true)
             return
         }
@@ -6565,6 +6927,11 @@ extension SlimProtoCoordinator {
         let position = getCurrentTimeForSaving()
         let index = RecoveryStore.shared.index().value
         let playedID = index.flatMap { lifeboat.track(at: $0)?.id }
+        // The answer is for the server whose copies were played, on this
+        // connection: another server's queue has other songs under these ids.
+        let owner = lifeboat.server
+        let askedOn = streamConnectionEpoch
+        let claim = copyOwnership.current
         // The queue may have changed while we were away: find the track we
         // played by its id, near the index we think it has.
         let lookup: [String: Any] = [
@@ -6574,6 +6941,18 @@ extension SlimProtoCoordinator {
         sendJSONRPCCommandDirect(lookup) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self, self.lifeboatUsed || self.lifeboatPausedLocally else { return }
+                guard self.streamConnectionEpoch == askedOn, self.lifeboat.server == owner else {
+                    os_log(.default, log: self.logger, "🛟 The answer for the move to the saved copies is for another server or connection than now - ignored")
+                    return
+                }
+                if let now = self.copyOwnership.current, now != claim {
+                    // Another copy started since: the song and position asked
+                    // about are not what plays. Ask again for that one.
+                    os_log(.default, log: self.logger, "🛟 Another saved copy started while asking LMS where to move - asking again")
+                    self.lifeboatJumpConnection = nil
+                    self.jumpLMSToLifeboatPosition()
+                    return
+                }
                 let result = response["result"] as? [String: Any]
                 if result == nil, self.connectionIsLive, self.lifeboatActive || self.lifeboatPausedLocally {
                     // SlimProto up, web side dead again (a flap): carrying on would
@@ -6661,6 +7040,8 @@ extension SlimProtoCoordinator {
             audioManager.stop()
             decodingCopy = nil
             playingCopy = nil
+            copyOwnership.ended()
+            freeBufferedCopyAudio()  // given up, not paused: nothing of the copy is left to resume
         }
         clearHeldTrackEnd()
         endCopiesOverDeadCommands(reason: "following the server")

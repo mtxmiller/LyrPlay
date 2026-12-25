@@ -267,7 +267,7 @@ their predecessor (all passed from a fresh launch):
   copies through the plan and plans again ~3 s after a queue change; after
   O32 (another queue, track 1 another song) the copy was there at once and
   the next song was decided against the old plan. P1 now waits until the
-  plan (`Lifeboat/plan.json`) holds the queue (`wait_for_plan`).
+  plan (`Lifeboat/<server uuid>/plan.json`) holds the queue (`wait_for_plan`).
 
 When in doubt about leftovers in the app itself: `--fresh` relaunches it
 before every scenario, `--fresh=O6,C4` before those. To check an order, name
@@ -289,6 +289,44 @@ songs: `LYRPLAY_MIXED_TRACKS=11,130,12,131,13,132` on the test LMS. Stream forma
 `-AudioFormat <integer>0</integer>` (MP3) or `<integer>2</integer>` (Opus);
 the test LMS needs `prioritizeNative 0` for an Opus stream. The full run
 takes about 2 hours. Design: wiki `Architecture/Offline Playback.md`.
+
+## Two servers (H, D, F, L, P)
+
+Saved copies belong to the LMS they were downloaded from (bd 92bz.3): the
+app keeps them in `Caches/Lifeboat/<server uuid>/` (downloads in flight in
+`Lifeboat/staging/`; which LMS was verified at which address in
+`Lifeboat/addresses.json`), and `outage.py` looks in the folder of the LMS
+under test. The app's log names a server by the first 8 characters of its uuid. `two_servers.py` checks that with a second LMS whose track ids overlap
+the first one's with other songs: `lms-test2` on the same host (web 9020,
+SlimProto 3500; 40 generated tracks, titles "S2 …"), behind its own fault
+proxy:
+
+```bash
+# once, on the LMS host (next to the first proxy, which stays as it is):
+python3 faultproxy.py --web 9021:9020 --slim 3501:3500 --ctl 9098
+# then, with the rig lock:
+export LYRPLAY_LAUNCH_ARGS="-Lifeboat 2 -AudioFormat <integer>2</integer>"
+LYRPLAY_APP_PATH=<this build's .app> LYRPLAY_BASE_APP=<a build from before the per-server folders> \
+    python3 scripts/smoke/two_servers.py H D F L P
+```
+
+H: one LMS at two addresses (direct, then through its proxy) shares one
+folder and fetches nothing again. D: Settings changed to the other LMS: the
+first one's folder is deleted, the same track ids play the other server's
+songs, a cut plays nothing of the first. F: the other LMS as backup: after a
+failover it plays its own songs, the primary's folder is kept, never
+exposed, and plays again after failing back. In D and F a copy that plays on
+the second server is proven to be its own (in its folder, written after the
+switch and before it played, as long as that server's song; needs `ffprobe`).
+L: copies saved by the base build are deleted by the build under test, not
+moved into a server's folder: its first launch, with no network, plays
+nothing, and the queue is downloaded again once the server is verified.
+P: paused, both servers cut with the other LMS as backup: automatic failover
+moves Settings to the backup without connecting, the copies exposed do not
+change, and Play plays the session's saved copies; then the same from a cold
+launch (nothing connected this launch, "Play saved music"). The script's docstring has the pass criteria. It switches
+servers by preferences and a relaunch, or by the app's own failover; it leaves
+the app on lms-test direct.
 
 ## Targeted checks (T1–T7)
 

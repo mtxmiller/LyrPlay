@@ -23,9 +23,12 @@ final class DecoderGenerationGuardTests {
             if lostStreamToSupersededOpen { lostStreams += 1 }
         }
         func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder) {}
-        func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder) {}
-        func audioStreamDecoderDidDrainAfterTrackComplete(_ decoder: AudioStreamDecoder) {}
-        func audioStreamDecoderDidUnderrunMidTrack(_ decoder: AudioStreamDecoder) {}
+        var boundaries = 0
+        var drains = 0
+        var underruns = 0
+        func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder) { boundaries += 1 }
+        func audioStreamDecoderDidDrainAfterTrackComplete(_ decoder: AudioStreamDecoder) { drains += 1 }
+        func audioStreamDecoderDidUnderrunMidTrack(_ decoder: AudioStreamDecoder) { underruns += 1 }
         func audioStreamDecoderDidStartDeferredTrack(_ decoder: AudioStreamDecoder) {}
         func audioStreamDecoderBufferReady(_ decoder: AudioStreamDecoder) {}
         func audioStreamDecoderDidRecreatePushStream(_ decoder: AudioStreamDecoder) {}
@@ -209,6 +212,68 @@ final class DecoderGenerationGuardTests {
             decoder.stopDecoding()
             await mainDrained()
             #expect(recorder.completed == 0)
+        }
+    }
+
+    // MARK: - Boundary and stall callbacks queued across a free of the stream (bd 92bz.3)
+
+    /// BASS fires the boundary and stall syncs on its own thread and they
+    /// are queued to main with the stream and sync they fired for: one that
+    /// runs after the stream was freed is not acted on, and the boundary
+    /// that was pending in the freed stream is forgotten with it.
+    @Test func aBoundaryOrStallQueuedBeforeTheStreamWasFreedIsDropped() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            decoder.initializePushStream()
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 1), format: "wav")
+            await decodeWorkDelivered(decoder)
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 1), format: "wav", isNewTrack: true)
+            await decodeWorkDelivered(decoder)
+            let freed = decoder.activePushStream
+            try #require(freed != 0)
+            #expect(decoder.streamState().decodingAhead, "precondition: the next song's boundary is pending")
+
+            decoder.cleanup()
+            #expect(!decoder.streamState().decodingAhead)   // no boundary is pending in a stream that is gone
+            decoder.handleTrackBoundary(channel: freed, sync: 1)
+            decoder.handleBufferEnd(channel: freed, sync: 1)
+            await mainDrained()
+            #expect(recorder.boundaries == 0)
+            #expect(recorder.drains == 0)
+            #expect(recorder.underruns == 0)
+        }
+    }
+
+    /// The same callbacks after another stream took the freed one's place:
+    /// they are not the new stream's, whose own pending boundary stays.
+    @Test func aBoundaryOrStallOfAFreedStreamIsNotTheNextStreams() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            decoder.initializePushStream()
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 1), format: "wav")
+            await decodeWorkDelivered(decoder)
+            let freed = decoder.activePushStream
+            try #require(freed != 0)
+            decoder.cleanup()
+
+            decoder.initializePushStream()
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 1), format: "wav")
+            await decodeWorkDelivered(decoder)
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 1), format: "wav", isNewTrack: true)
+            await decodeWorkDelivered(decoder)
+            let current = decoder.activePushStream
+            try #require(current != 0 && current != freed)
+            #expect(decoder.streamState().decodingAhead, "precondition: the new stream has a boundary pending")
+            let before = (recorder.boundaries, recorder.drains, recorder.underruns)
+
+            decoder.handleTrackBoundary(channel: freed, sync: 1)
+            decoder.handleBufferEnd(channel: freed, sync: 1)
+            // The stream's handle alone is not enough either: the sync must be one of its own.
+            decoder.handleTrackBoundary(channel: current, sync: HSYNC.max)
+            decoder.handleBufferEnd(channel: current, sync: HSYNC.max)
+            await mainDrained()
+            #expect((recorder.boundaries, recorder.drains, recorder.underruns) == before)
+            #expect(decoder.streamState().decodingAhead)   // the new stream's boundary was not taken for reached
         }
     }
 

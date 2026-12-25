@@ -10,6 +10,7 @@ protocol SlimProtoCommandHandlerDelegate: AnyObject {
     func didPauseStream()
     func didResumeStream()
     func didStopStream()
+    func didFlushStream()
     func didReceiveStatusRequest()
 }
 
@@ -20,6 +21,11 @@ protocol SlimProtoSyncStartTarget: AnyObject {
 }
 
 extension SlimProtoCoordinator: SlimProtoSyncStartTarget {}
+
+extension SlimProtoCommandHandlerDelegate {
+    /// strm 'f' is a stop to a delegate that does not tell them apart.
+    func didFlushStream() { didStopStream() }
+}
 
 class SlimProtoCommandHandler: ObservableObject {
     
@@ -521,7 +527,7 @@ class SlimProtoCommandHandler: ObservableObject {
         isStreamActive = false
         lastKnownPosition = 0.0
         
-        delegate?.didStopStream()
+        delegate?.didFlushStream()
         slimProtoClient?.sendStatus("STMf")
     }
     

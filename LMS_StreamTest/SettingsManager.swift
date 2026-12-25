@@ -1474,14 +1474,20 @@ class SettingsManager: ObservableObject {
     // USER-initiated switches PERSIST the choice — this is the saved server preference.
     func switchToBackupServer() {
         guard isBackupServerEnabled && !backupServerHost.isEmpty else { return }
+        userServerSwitches += 1
         currentActiveServer = .backup
         persistActiveServer()
     }
 
     func switchToPrimaryServer() {
+        userServerSwitches += 1
         currentActiveServer = .primary
         persistActiveServer()
     }
+
+    /// Counts the user's own switches between the servers (never automatic
+    /// failover): what tells one from the other after the fact (bd 92bz.3).
+    private(set) var userServerSwitches = 0
 
     // Automatic-failover switches are SESSION-ONLY: they redirect the live connection (and
     // the WebView, via the @Published change) but do NOT persist, so a transient connect

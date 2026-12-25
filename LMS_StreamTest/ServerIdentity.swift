@@ -29,6 +29,10 @@ struct ServerIdentity: Hashable {
               groups.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) else { return nil }
         self.uuid = text
     }
+
+    /// The first group of the uuid: enough to tell servers apart in a log
+    /// without writing an installation's whole identifier there.
+    var logDescription: String { String(uuid.prefix(8)) }
 }
 
 /// A server as the app addresses it: host and web port. The web port is the

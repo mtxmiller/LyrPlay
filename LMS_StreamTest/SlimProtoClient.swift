@@ -257,7 +257,10 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             return .noHost
         }
 
+        // The whole address: an edit of the web port or of http/https alone
+        // is another server address too (its identity is asked there).
         let sameServer = socketHost == host && socketPort == port
+            && socketWebPort == settings.activeServerWebPort && socketWebUseHTTPS == settings.activeServerWebUseHTTPS
         // Connected but not yet reported on main counts as connecting: didConnect is on its way.
         let connecting = !socket.isDisconnected && (!socket.isConnected || socketConnectedAt == nil)
         let connectedFor = socket.isConnected ? socketConnectedAt.map { Date().timeIntervalSince($0) } : nil
@@ -278,9 +281,28 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
                 self.attemptConnection()
             }
         } else {
+            if !socket.isDisconnected {
+                // Still connecting, to another address than the one asked for
+                // now: left alone it would connect later (a new attempt
+                // cannot start on a socket that is connecting).
+                abandonAttempt()
+            }
             attemptConnection()
         }
         return .started
+    }
+
+    /// Drops a connection attempt that is under way, with no report (it
+    /// never connected). Main thread only.
+    private func abandonAttempt() {
+        let old: GCDAsyncSocket = socket
+        old.synchronouslySetDelegate(nil)
+        old.disconnect()
+        setupSocket()
+        socketConnectedAt = nil
+        socketStale = false
+        socketHost = ""
+        os_log(.info, log: logger, "🔌 Connection attempt to another address abandoned")
     }
     
     /// The network path changed: the next connect() replaces the socket even if it

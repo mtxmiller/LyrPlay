@@ -145,7 +145,13 @@ struct ContentView: View {
             let hostChanged = currentHost != slimProtoCoordinator.lastKnownHost
             let portChanged = currentSlimPort != Int(slimProtoCoordinator.lastKnownPort)
 
-            if hostChanged || portChanged {
+            // The web port or http/https changed with the same host and
+            // SlimProto port: the socket would stay, but the server's
+            // identity is only asked (and offline copies only downloaded) on
+            // a connection opened to the server Settings name (bd 92bz.3).
+            let webChanged = slimProtoCoordinator.connectionIsToAnotherAddressThanSettings
+
+            if hostChanged || portChanged || webChanged {
                 os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"),
                        "🔄 Server settings changed - force updating and reconnecting (host: %{public}s, port: %d)",
                        currentHost, currentSlimPort)
