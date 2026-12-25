@@ -1179,7 +1179,7 @@ class SettingsManager: ObservableObject {
     ///
     /// Put back to a fresh install's value by Reset All Settings: the servers,
     /// every preference, and what the app remembers about the old server.
-    static let keysResetByResetAll: Set<String> = [
+    static let keysResetByResetAll: Set<String> = Set([
         // Servers and connection
         Keys.serverHost, Keys.serverWebPort, Keys.serverWebUseHTTPS, Keys.serverAllowSelfSignedCert,
         Keys.serverSlimProtoPort, Keys.connectionTimeout, Keys.isConfigured,
@@ -1202,9 +1202,7 @@ class SettingsManager: ObservableObject {
         "Lifeboat", "LifeboatMinutes", "LifeboatFlacVariants",
         // What the app remembers about the old server's queue and sync group
         Keys.syncGroupID, ServerIdentityStore.defaultsKey,
-        "lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp",
-        "lyrplay_recovery_index_bumped_at", "lyrplay_backgrounded_at",
-    ]
+    ]).union(RecoveryStore.allDefaultsKeys)   // the saved position and the server it was saved for
 
     /// Left as they are by Reset All Settings.
     static let keysKeptByResetAll: Set<String> = [

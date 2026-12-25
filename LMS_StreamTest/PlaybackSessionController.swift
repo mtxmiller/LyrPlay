@@ -257,9 +257,7 @@ final class PlaybackSessionController {
         if name == "forgetposition" {
             // The phone has no saved position (device log 2026-11-17: "No recovery data").
             os_log(.default, log: logger, "🧪 Debug: forgetting the saved recovery position")
-            for key in ["lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp"] {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
+            RecoveryStore.shared.remove(.index, .position, .timestamp)
             return
         }
         let commands: [String: RemoteCommand] = ["play": .play, "pause": .pause, "next": .next, "previous": .previous]

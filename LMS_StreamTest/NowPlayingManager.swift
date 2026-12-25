@@ -157,7 +157,7 @@ class NowPlayingManager: ObservableObject {
         // This timer runs continuously (never stopped), so position is saved even when
         // disconnected from server. Uses the same interpolated time shown on lock screen.
         if isPlaying && currentTime > 0 {
-            UserDefaults.standard.set(currentTime, forKey: "lyrplay_recovery_position")
+            RecoveryStore.shared.setPosition(currentTime)
             // Debug: Log position saves (throttled)
             if shouldLog {
                 os_log(.info, log: logger, "💾 RECOVERY SAVE: %.2f seconds (source: %{public}s)", currentTime, "\(timeSource)")
