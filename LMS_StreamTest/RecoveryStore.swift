@@ -48,14 +48,18 @@
 // taken, from another thread, is made on the main thread, where the owner
 // is known.
 //
-// Until the web port has answered on a connection, what is written on it is
-// PROVISIONAL: it goes where the record of the address says, and the store
-// notes which values were written and what was there before. If the answer
-// names another LMS, exactly those values move to that LMS's set and the
-// set they were written into is as it was. Nothing is told apart by
-// comparing values.
+// A set kept for an LMS (by uuid) is only ever changed on a connection whose
+// web port has answered as that LMS. Until it has, what is written on the
+// connection (a save, a jump that used the position up) goes to the set of
+// the ADDRESS, which starts as a copy of the set of the LMS recorded for it
+// and is the one in use meanwhile. When the web port answers as that LMS,
+// the address's set becomes the LMS's. When it answers as another LMS than
+// the one recorded there, the address's set is dropped: the recorded LMS's
+// set is as it was, and nothing of it goes to the other. When the
+// connection ends first, both stay as they are.
 //
-// `generation` counts the times the current set became another server's.
+// `generation` counts the times the current set became another server's
+// (not the times the same server's set got another key).
 // An operation that reads the set and acts later (a jump's reply) keeps the
 // generation, and the set's `revision` (it counts the saves), and does
 // nothing to the store if either has moved on.
@@ -455,7 +459,7 @@ final class RecoveryStore {
             if let timestamp = newer.timestamp { result.timestamp = timestamp }
             if let bumpedAt = newer.bumpedAt { result.bumpedAt = bumpedAt }
             result.at = max(at, newer.at)
-            result.revision = max(revision, newer.revision) + 1
+            result.revision = max(revision, newer.revision)
             result.usedAt = [usedAt, newer.usedAt].compactMap { $0 }.max()
             return result
         }
@@ -470,15 +474,6 @@ final class RecoveryStore {
         var copy: [String: NSObject] = [:]
 
         var currentSet: SavedSet? { current.flatMap { sets[$0] } }
-    }
-
-    /// What was written into a set on a connection whose web port has not
-    /// answered yet, and what each value was before (nil: nothing).
-    private struct Provisional {
-        let epoch: Int
-        var before: [String: [Field: Any?]] = [:]      // by set key
-        var revisionBefore: [String: Int] = [:]
-        var usedAtBefore: [String: Date?] = [:]
     }
 
     // MARK: - State
@@ -496,7 +491,8 @@ final class RecoveryStore {
     private var generationCount = 0
     /// Reset All Settings: no write until the next connect.
     private var closed = false
-    private var provisional: Provisional?
+    /// The keys earlier builds of this branch used have been removed (once per launch).
+    private var formerKeysRetired = false
     /// A set that may be this server's is not used: nothing says whose address this is.
     private var undecided = false
 
@@ -521,13 +517,21 @@ final class RecoveryStore {
     /// the operation starts; taken anywhere else it is unknown, and the
     /// write finds out on main.
     func ownerNow() -> OwnerAtStart {
-        guard Thread.isMainThread, let now = connection?() else { return OwnerAtStart(owner: nil, resolved: false) }
+        guard let now = connectionNow() else { return OwnerAtStart(owner: nil, resolved: false) }
         return OwnerAtStart(owner: now.owner, epoch: now.epoch)
+    }
+
+    /// Where the app is: asked on the main thread; on another thread, what
+    /// the main thread last said (nil before it has).
+    private func connectionNow() -> Connection? {
+        if Thread.isMainThread { return connection?() }
+        lock.lock(); defer { lock.unlock() }
+        return attached
     }
 
     /// The same for a playback position: the server whose audio is playing.
     func positionOwnerNow() -> OwnerAtStart {
-        guard Thread.isMainThread, let now = connection?() else { return OwnerAtStart(owner: nil, resolved: false) }
+        guard let now = connectionNow() else { return OwnerAtStart(owner: nil, resolved: false) }
         return OwnerAtStart(owner: now.playback ?? now.owner, epoch: now.epoch)
     }
 
@@ -539,7 +543,6 @@ final class RecoveryStore {
         closed = true
         attached = nil
         settledFor = nil
-        provisional = nil
         undecided = false
         generationCount += 1
     }
@@ -622,10 +625,12 @@ final class RecoveryStore {
         }
     }
 
-    /// The owners that have a set which is not the current one (tests, logs).
+    /// The owners of the sets of other servers than the current one's (tests, logs).
     var parkedOwners: [Owner] {
         withState { state in
-            state.sets.keys.filter { $0 != state.current }.sorted().compactMap(Owner.init(stored:))
+            let current = state.current.flatMap(Owner.init(stored:))
+            return state.sets.keys.filter { $0 != state.current }.sorted().compactMap(Owner.init(stored:))
+                .filter { owner in !(current.map { self.sameServer($0, owner) } ?? false) }
         }
     }
 
@@ -642,6 +647,15 @@ final class RecoveryStore {
     func setTimestamp(_ date: Date, owner: OwnerAtStart? = nil) { write(.timestamp, date, owner) }
     func setIndexBumpedAt(_ secondsSince1970: Double, owner: OwnerAtStart? = nil) { write(.indexBumpedAt, secondsSince1970, owner) }
 
+    /// A complete save, stored in one go: the position and when it was
+    /// saved, with the track index when the server gave one (`indexOwner`:
+    /// the server it was asked on; the position is its audio's server's).
+    func save(index: Int? = nil, indexOwner: OwnerAtStart? = nil, position: Double, at date: Date, owner: OwnerAtStart? = nil) {
+        var values: [(Field, Any, OwnerAtStart?)] = [(.position, position, owner), (.timestamp, date, owner)]
+        if let index = index { values.insert((.index, index, indexOwner), at: 0) }
+        write(values)
+    }
+
     /// Removes values of the current set.
     func remove(_ fields: Field...) {
         if fields.contains(.backgroundedAt) {
@@ -650,11 +664,8 @@ final class RecoveryStore {
         let ofSet = fields.filter { Field.ofSet.contains($0) }
         guard !ofSet.isEmpty else { return }
         withState(evenClosed: true) { state in
-            guard let key = state.current, var set = state.sets[key] else { return }
-            for field in ofSet {
-                self.noteProvisional(key, field, in: set)
-                set[field] = nil
-            }
+            guard let key = self.currentWriteKey(&state), var set = state.sets[key] else { return }
+            for field in ofSet { set[field] = nil }
             if ofSet.contains(.timestamp) || ofSet.contains(.position) {
                 set.usedAt = Date()
                 set.revision += 1
@@ -673,10 +684,9 @@ final class RecoveryStore {
     func jumpLanded(at index: Int, sentAt: Double, generation: Int, revision: Int) -> JumpOutcome {
         withState { state in
             guard !self.closed, generation == self.generationCount else { return .serverChanged }
-            let key = state.current ?? self.attached?.owner.map { self.key(for: $0, in: state) } ?? Self.ownerless
+            guard (state.currentSet?.revision ?? 0) == revision else { return .savedSince }
+            let key = self.currentWriteKey(&state) ?? self.attached?.owner.map { self.writeKey(for: $0, in: &state) } ?? Self.ownerless
             var set = state.sets[key] ?? SavedSet()
-            guard set.revision == revision else { return .savedSince }
-            for field in [Field.index, .position, .timestamp] { self.noteProvisional(key, field, in: set) }
             if (set.bumpedAt ?? 0) < sentAt { set.index = index }
             set.position = nil
             set.timestamp = nil
@@ -704,35 +714,71 @@ final class RecoveryStore {
     }
 
     private func write(_ field: Field, _ value: Any, _ atStart: OwnerAtStart?) {
-        if !Thread.isMainThread, atStart?.resolved != true {
-            // Nobody on the main thread took the owner: the write is made there.
-            DispatchQueue.main.async { self.write(field, value, nil) }
+        write([(field, value, atStart)])
+    }
+
+    /// Writes `values` in one go, each to the set of its owner.
+    private func write(_ values: [(field: Field, value: Any, atStart: OwnerAtStart?)]) {
+        if !Thread.isMainThread, values.contains(where: { $0.atStart?.resolved != true }), connectionNow() == nil {
+            // Nobody has said where the app is yet: the write is made on main, which knows.
+            DispatchQueue.main.async { self.write(values) }
             return
         }
         withState { state in
             guard !self.closed else { return }
             let now = self.attached
-            let isPosition = field == .position || field == .timestamp
-            let writer = atStart.map { $0.owner } ?? (isPosition ? now?.playback ?? now?.owner : now?.owner)
-            let key = writer.map { self.key(for: $0, in: state) } ?? state.current ?? Self.ownerless
-            var set = state.sets[key] ?? SavedSet()
-            if let writer = writer, case .endpoint(let at) = writer, let now = now,
-               now.connected, now.answered == nil, now.settings == at, (atStart?.epoch ?? now.epoch) == now.epoch {
-                // Written on a connection that has not said which LMS it is.
-                self.noteProvisional(key, field, in: set, epoch: now.epoch)
-            }
-            set[field] = value
-            set.at = Date()
-            if field == .timestamp { set.revision += 1 }
-            state.sets[key] = set
-            if state.current == nil {
-                // Nothing was current: this set is, if it is for the server the app is on.
-                let here = now.flatMap { Self.owner(of: Self.reader($0), book: self.book) }
-                if writer == nil || here.map({ self.sameServer(writer!, $0) }) ?? false {
-                    state.current = key
+            for (field, value, atStart) in values {
+                let isPosition = field == .position || field == .timestamp
+                let taken = atStart.flatMap { $0.resolved ? $0 : nil }
+                let writer = taken.map { $0.owner } ?? (isPosition ? now?.playback ?? now?.owner : now?.owner)
+                let key = writer.map { self.writeKey(for: $0, in: &state) } ?? state.current ?? Self.ownerless
+                var set = state.sets[key] ?? SavedSet()
+                set[field] = value
+                set.at = Date()
+                if field == .timestamp { set.revision += 1 }
+                state.sets[key] = set
+                if state.current == nil {
+                    // Nothing was current: this set is, if it is for the server the app is on.
+                    let here = now.flatMap { Self.owner(of: Self.reader($0), book: self.book) }
+                    if writer == nil || here.map({ self.sameServer(writer!, $0) }) ?? false {
+                        state.current = key
+                    }
                 }
             }
         }
+    }
+
+    /// The set a write by `owner` goes to. An LMS's own set, for a write
+    /// taken on a connection that had answered as it. For an address: the
+    /// set of the LMS that has answered there on the current connection,
+    /// else the address's own set, which starts as a copy of the set of the
+    /// LMS recorded for the address (rule at the top) and is the one in use
+    /// from then on.
+    private func writeKey(for owner: Owner, in state: inout State) -> String {
+        guard case .endpoint(let at) = owner else { return owner.stored }
+        if let now = attached, now.connected, now.settings == at, let answered = now.answered {
+            return Owner.server(answered).stored
+        }
+        let key = owner.stored
+        if state.sets[key] == nil, let recorded = aliases.trustedIdentity(for: at).map({ Owner.server($0).stored }),
+           let known = state.sets[recorded] {
+            state.sets[key] = known
+            if state.current == recorded, attached?.settings == at { state.current = key }
+        }
+        return key
+    }
+
+    /// The set a change of the current set goes to (a position used up, a
+    /// value removed): the current one, or the address's copy of it while
+    /// the connection has not said which LMS it is.
+    private func currentWriteKey(_ state: inout State) -> String? {
+        guard let key = state.current else { return nil }
+        guard let now = attached, now.connected, now.answered == nil, let at = now.settings,
+              case .server? = Owner(stored: key) else { return key }
+        let scratch = Owner.endpoint(at).stored
+        if state.sets[scratch] == nil { state.sets[scratch] = state.sets[key] }
+        state.current = scratch
+        return scratch
     }
 
     // Everything below: call with the lock held.
@@ -781,28 +827,6 @@ final class RecoveryStore {
         }
     }
 
-    /// Notes that `field` of the set at `key` is about to be changed on a
-    /// connection whose web port has not answered, with the value it had.
-    /// `epoch` nil: only if the connection is in that state now (main thread).
-    private func noteProvisional(_ key: String, _ field: Field, in set: SavedSet, epoch: Int? = nil) {
-        var epoch = epoch
-        if epoch == nil {
-            guard let now = attached, now.connected, now.answered == nil else { return }
-            epoch = now.epoch
-        }
-        guard let epoch = epoch else { return }
-        var log = provisional.flatMap { $0.epoch == epoch ? $0 : nil } ?? Provisional(epoch: epoch)
-        if log.before[key] == nil {
-            log.before[key] = [:]
-            log.revisionBefore[key] = set.revision
-            log.usedAtBefore[key] = set.usedAt
-        }
-        if log.before[key]?.index(forKey: field) == nil {
-            log.before[key]?.updateValue(set[field], forKey: field)
-        }
-        provisional = log
-    }
-
     // MARK: - UserDefaults
 
     private func oldKeys() -> [String: NSObject] {
@@ -846,6 +870,7 @@ final class RecoveryStore {
     /// Stores `state` if it is not what is stored: the value first, then the copy in the old keys.
     private func store(_ state: State, replacing stored: State?) {
         let copy = state.currentSet?.copy ?? [:]
+        defer { retireFormerKeys() }   // only once what they said is stored (or there was nothing)
         if let stored = stored, state == stored, copy == state.copy { return }
         if state.sets.isEmpty && state.copy.isEmpty {
             if defaults.object(forKey: Self.snapshotKey) != nil { defaults.removeObject(forKey: Self.snapshotKey) }
@@ -867,12 +892,25 @@ final class RecoveryStore {
         }
     }
 
-    /// The first use by this build: what earlier builds left in the old keys.
+    /// The keys earlier builds of this branch used go, after the value
+    /// that replaces them is stored. Doing it again changes nothing.
+    private func retireFormerKeys() {
+        guard !formerKeysRetired else { return }
+        formerKeysRetired = true
+        for key in Field.allCases.compactMap({ $0.formerOwnerKey }) + [Self.formerLiveOwnerKey, Self.formerParkedKey]
+        where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// The first use by this build: what earlier builds left in the old
+    /// keys. Reads only; `store` writes the result and then retires them.
     private func migrate(_ state: inout State, old: [String: NSObject]) {
-        // The builds of parts 2 to 4 kept, per value, the owner it was
-        // written for, with the value (a value an older build wrote since
-        // does not match and has no owner). Values of different owners are
-        // different servers' sets, never one position.
+        // The App Store build wrote the four old keys and no owner: one set
+        // with no owner. The builds of parts 2 and 3 kept, per value, the
+        // owner it was written for, with the value (a value an older build
+        // wrote since does not match and has no owner). Values of different
+        // owners are different servers' sets, never one position.
         var keys: [Field: String] = [:]
         for field in Field.ofSet where field != .indexBumpedAt {
             guard let value = old[field.name] else { continue }
@@ -893,15 +931,7 @@ final class RecoveryStore {
             state.sets[key] = set
         }
         state.current = keys[.timestamp] ?? keys[.position] ?? keys[.index]
-        for (key, value) in defaults.dictionary(forKey: Self.formerParkedKey) ?? [:] where state.sets[key] == nil {
-            guard Owner(stored: key) != nil, let values = value as? [String: Any] else { continue }
-            state.sets[key] = SavedSet(stored: values)
-        }
         state.sets = state.sets.filter { !$0.value.isEmpty }
-        for key in Field.allCases.compactMap({ $0.formerOwnerKey }) + [Self.formerLiveOwnerKey, Self.formerParkedKey]
-        where defaults.object(forKey: key) != nil {
-            defaults.removeObject(forKey: key)
-        }
     }
 
     /// An older build wrote the old keys since this one did (`copy` is what
@@ -939,7 +969,7 @@ final class RecoveryStore {
         let reader = Self.reader(now)
         let book = self.book
         let here = Self.owner(of: reader, book: book)
-        let was = state.current
+        var was = state.current
         var moved = false
 
         // The server the store is in line with.
@@ -955,33 +985,25 @@ final class RecoveryStore {
             settledFor = here
         }
 
-        // What was written on a connection that is over stays where it is.
-        if let log = provisional, log.epoch != now.epoch || !now.connected { provisional = nil }
-
         // A set with no owner is the first established server's.
         if let owner = now.owner, state.sets[Self.ownerless] != nil {
-            move(Self.ownerless, to: self.key(for: owner, in: state), &state)
+            move(Self.ownerless, to: writeKey(for: owner, in: &state), &state, &was)
         }
 
-        // The web port answered: what was written on this connection before
-        // is that LMS's, wherever it went.
-        if let log = provisional, let answered = now.answered {
-            provisional = nil
-            for key in log.before.keys.sorted() {
-                let decision = Self.decide(saved: Owner(stored: key), reader: reader, book: book)
-                if decision == .same || decision == .unknownOwner { continue }
-                giveBack(log, key: key, to: Owner.server(answered), &state)
-            }
-        }
-
-        // A set known by an address is the LMS's that the address turned out to be.
+        // A set known by an address is the LMS's that the address answers
+        // as. This address answering as another LMS than the one recorded
+        // for it: what was written here since is nobody's for certain, and
+        // goes; the recorded LMS's own set is as it was.
         for key in state.sets.keys.sorted() {
-            guard let owner = Owner(stored: key) else { continue }
+            guard let owner = Owner(stored: key), case .endpoint(let at) = owner, let answered = reader.answered else { continue }
             switch Self.decide(saved: owner, reader: reader, book: book) {
             case .same:
-                if case .endpoint = owner, let answered = reader.answered { move(key, to: Owner.server(answered).stored, &state) }
-            case .other(let presumed) where presumed != owner:
-                move(key, to: presumed.stored, &state)
+                move(key, to: Owner.server(answered).stored, &state, &was)
+            case .other where at == reader.endpoint:
+                state.sets[key] = nil
+                if was == key { moved = true }
+                os_log(.default, log: logger, "🏷️ %{public}s answers as another LMS than the one recorded for it: what was saved there unidentified is dropped, the recorded server's position is as it was",
+                       owner.logDescription)
             default:
                 break
             }
@@ -995,9 +1017,9 @@ final class RecoveryStore {
             let decision = Self.decide(saved: Owner(stored: key), reader: reader, book: book)
             let rank: Int
             switch decision {
-            case .same: rank = 4
-            case .provisional: rank = 3
-            case .unknownOwner: rank = 5   // only before a server is established: it is the newest there is
+            case .same: rank = 5
+            case .provisional: rank = key == reader.endpoint.map({ Owner.endpoint($0).stored }) ? 4 : 3   // this address's own set first
+            case .unknownOwner: rank = 6   // only before a server is established: it is the newest there is
             case .cannotTell:
                 guard decision.applies(to: reader) else {
                     if set.timestamp != nil { undecided = true }
@@ -1018,7 +1040,13 @@ final class RecoveryStore {
         }
         self.undecided = undecided
         state.current = pick?.key
-        if was != nil, state.current != was { moved = true }
+        if let was = was, state.current != was {
+            // Another key for the same server (its address, its uuid) is no change of server.
+            let same = Owner(stored: was).flatMap { before in
+                state.current.flatMap(Owner.init(stored:)).map { self.sameServer(before, $0) }
+            } ?? false
+            if !same { moved = true }
+        }
         if moved { generationCount += 1 }
         if state.current != was {
             if let was = was, let owner = Owner(stored: was) {
@@ -1043,8 +1071,9 @@ final class RecoveryStore {
         }
     }
 
-    /// The set at `from` is `to`'s: one set from here on (the later-written on top).
-    private func move(_ from: String, to: String, _ state: inout State) {
+    /// The set at `from` is `to`'s: one set from here on (the later-written
+    /// on top). `was`, the key that was current, follows it.
+    private func move(_ from: String, to: String, _ state: inout State, _ was: inout String?) {
         guard from != to, let set = state.sets[from] else { return }
         if let other = state.sets[to] {
             state.sets[to] = set.at <= other.at ? set.overlaid(by: other) : other.overlaid(by: set)
@@ -1053,39 +1082,6 @@ final class RecoveryStore {
         }
         state.sets[from] = nil
         if state.current == from { state.current = to }
-        if var log = provisional, let before = log.before.removeValue(forKey: from), log.before[to] == nil {
-            log.before[to] = before
-            log.revisionBefore[to] = log.revisionBefore.removeValue(forKey: from)
-            log.usedAtBefore[to] = log.usedAtBefore.removeValue(forKey: from) ?? nil
-            provisional = log
-        }
-    }
-
-    /// The values noted in `log` for the set at `key` were written for
-    /// `owner`: they move to its set, and the set at `key` is as it was.
-    private func giveBack(_ log: Provisional, key: String, to owner: Owner, _ state: inout State) {
-        guard let before = log.before[key] else { return }
-        var set = state.sets[key] ?? SavedSet()
-        var theirs = SavedSet()
-        for (field, value) in before {
-            theirs[field] = set[field]
-            set[field] = value
-        }
-        if set.usedAt != (log.usedAtBefore[key] ?? nil) {
-            // The position was used up on this connection: by that server.
-            theirs.usedAt = set.usedAt
-            set.usedAt = log.usedAtBefore[key] ?? nil
-        }
-        set.revision += 1
-        theirs.at = Date()
-        state.sets[key] = set
-        let target = owner.stored
-        guard target != key else { return }
-        if !theirs.isEmpty || theirs.usedAt != nil {
-            state.sets[target] = (state.sets[target] ?? SavedSet()).overlaid(by: theirs)
-        }
-        os_log(.default, log: logger,
-               "🏷️ What was saved on this connection is %{public}s's, not %{public}s's: moved, and that one's is as it was",
-               owner.logDescription, Owner(stored: key)?.logDescription ?? "nobody")
+        if was == from { was = to }
     }
 }

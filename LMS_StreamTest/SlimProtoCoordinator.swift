@@ -1464,8 +1464,7 @@ class SlimProtoCoordinator: ObservableObject {
         // this is the save before the disconnect), its queue index is
         // another server's: keep the position we have, ask nothing.
         guard let session = recoverySession.endpoint, session == settingsTarget?.endpoint else {
-            RecoveryStore.shared.setPosition(currentPosition, owner: positionOwner)
-            RecoveryStore.shared.setTimestamp(Date(), owner: positionOwner)
+            RecoveryStore.shared.save(position: currentPosition, at: Date(), owner: positionOwner)
             os_log(.default, log: logger, "💾 Saved %.2f seconds without asking the server for its index: commands go to another server than the session's now",
                    currentPosition)
             return
@@ -1503,9 +1502,9 @@ class SlimProtoCoordinator: ObservableObject {
                 // Save to user preferences for recovery (using live position, not server time).
                 // Not after Reset All Settings ended the session this was asked in:
                 // the store takes nothing then.
-                self.setRecoveryIndexFromServer(playlistCurIndex, owner: owner)
-                RecoveryStore.shared.setPosition(currentPosition, owner: positionOwner)
-                RecoveryStore.shared.setTimestamp(Date(), owner: positionOwner)
+                // One save: track, second and when are stored together.
+                RecoveryStore.shared.save(index: self.acceptedServerRecoveryIndex(playlistCurIndex, owner: owner), indexOwner: owner,
+                                          position: currentPosition, at: Date(), owner: positionOwner)
 
                 os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
             }
@@ -1557,22 +1556,29 @@ class SlimProtoCoordinator: ObservableObject {
 
     /// Server-derived index (status poll / position-save roundtrip), stale-guarded.
     func setRecoveryIndexFromServer(_ index: Int, owner: RecoveryStore.OwnerAtStart? = nil) {
+        if let index = acceptedServerRecoveryIndex(index, owner: owner) {
+            RecoveryStore.shared.setIndex(index, owner: owner)
+        }
+    }
+
+    /// `index` if it may be written as the recovery index; nil when it is not ours or stale.
+    private func acceptedServerRecoveryIndex(_ index: Int, owner: RecoveryStore.OwnerAtStart?) -> Int? {
         // Playing downloaded copies: LMS's index is where it was left, not where
         // we are (device log 2026-10-19: a save on a reconnect timeout put back
         // track A after an offline skip to B, and the jump went to A).
         guard !lifeboatUsed else {
             os_log(.info, log: logger, "📍 Ignoring server recovery index %d - playing downloaded copies", index)
-            return
+            return nil
         }
         // Against the set this index is written to: the owner's, which is
         // not the current one when the reply is for the server before.
         let (current, bumpedAt) = RecoveryStore.shared.indexState(for: owner)
         let sinceBump = Date().timeIntervalSince1970 - bumpedAt
-        if Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) {
-            RecoveryStore.shared.setIndex(index, owner: owner)
-        } else {
+        guard Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) else {
             os_log(.info, log: logger, "📍 Rejected stale server recovery index %d (current %d, %.1fs after boundary bump)", index, current, sinceBump)
+            return nil
         }
+        return index
     }
 
     /// Perform playlist jump recovery with context-aware play/pause behavior
@@ -2673,8 +2679,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         // Use interpolated server time (not decoder position) for accurate recovery
         let position = getCurrentTimeForSaving()
         if position > 0 {
-            RecoveryStore.shared.setPosition(position)
-            RecoveryStore.shared.setTimestamp(Date())
+            RecoveryStore.shared.save(position: position, at: Date())
             os_log(.info, log: logger, "💾 Saved recovery state on disconnect: %.2f seconds (interpolated)", position)
         }
 
@@ -4764,8 +4769,7 @@ extension SlimProtoCoordinator {
             // Local save first (instant, survives network transitions like CarPlay disconnect)
             let position = getCurrentTimeForSaving()
             if position > 0 {
-                RecoveryStore.shared.setPosition(position)
-                RecoveryStore.shared.setTimestamp(Date())
+                RecoveryStore.shared.save(position: position, at: Date())
             }
             // Server roundtrip overwrites with authoritative data if reachable
             saveCurrentPositionForRecovery()
@@ -6214,9 +6218,7 @@ extension SlimProtoCoordinator {
                         os_log(.info, log: self.logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
                                target.index, target.position)
                         self.lifeboatRestartMuted = false
-                        RecoveryStore.shared.setIndex(target.index)
-                        RecoveryStore.shared.setPosition(target.position)
-                        RecoveryStore.shared.setTimestamp(Date())
+                        RecoveryStore.shared.save(index: target.index, position: target.position, at: Date())
                         // LMS's restart says "play": still land paused (review H5).
                         self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
                         return
@@ -6999,9 +7001,7 @@ extension SlimProtoCoordinator {
         lifeboatActive = true
         lifeboatUsed = true
         connectionManager.persistForPlayback = true
-        RecoveryStore.shared.setIndex(index)
-        RecoveryStore.shared.setPosition(0.0)
-        RecoveryStore.shared.setTimestamp(Date())
+        RecoveryStore.shared.save(index: index, position: 0.0, at: Date())
         audioManager.startPushStreamPlayback(url: file.absoluteString, format: currentStreamFormat,
                                              replayGain: lifeboatGain(index: index), isGapless: false,
                                              startTime: 0, waitForUnpause: false)
@@ -7189,8 +7189,7 @@ extension SlimProtoCoordinator {
             connectionManager.persistForPlayback = true
             let position = getCurrentTimeForSaving()
             simpleTimeTracker.updateFromServer(time: position, playing: false)
-            RecoveryStore.shared.setPosition(position)
-            RecoveryStore.shared.setTimestamp(Date())
+            RecoveryStore.shared.save(position: position, at: Date())
             endOutageHold(reason: "paused offline")
             os_log(.info, log: logger, "📴 Offline: paused on the phone at %.1fs", position)
             return true
@@ -7505,9 +7504,7 @@ extension SlimProtoCoordinator {
         savedMusicStartedOffline = true  // a skip or a chosen song: newer than LMS's state (review M3)
         connectionManager.persistForPlayback = true
         lifeboatPausedLocally = false
-        RecoveryStore.shared.setIndex(index)
-        RecoveryStore.shared.setPosition(position)
-        RecoveryStore.shared.setTimestamp(Date())
+        RecoveryStore.shared.save(index: index, position: position, at: Date())
         beginOutageHold(reason: "playing offline")
         // Earlier attempts may have given up while nothing played (launched offline).
         connectionManager.resumeReconnecting(reason: "playing offline")
@@ -7623,8 +7620,7 @@ extension SlimProtoCoordinator {
                 }
                 os_log(.info, log: self.logger, "🛟 Back online after playing downloaded copies - moving LMS to track %{public}s at %.1fs (%{public}s)",
                        target.map(String.init) ?? "?", position, shouldPlay ? "playing" : "paused")
-                RecoveryStore.shared.setPosition(position)
-                RecoveryStore.shared.setTimestamp(Date())
+                RecoveryStore.shared.save(position: position, at: Date())
                 self.audibleRecoveryTarget = nil
                 // savedMusicStartedOffline is cleared when the jump's stream arrives
                 // (didStartDirectStream): a flap before that must not lose the offline Play.
@@ -8041,8 +8037,7 @@ extension SlimProtoCoordinator {
                     // Seed the tracker too, so NowPlayingManager's periodic
                     // save doesn't write the poisoned time back.
                     self.simpleTimeTracker.updateFromServer(time: position, playing: false)
-                    RecoveryStore.shared.setPosition(position)
-                    RecoveryStore.shared.setTimestamp(Date())
+                    RecoveryStore.shared.save(position: position, at: Date())
                     os_log(.info, log: self.logger, "💾 Saved recovery state on media services reset: track %{public}s at %.2f seconds",
                            (RecoveryStore.shared.index().value).map(String.init) ?? "unknown", position)
                 }

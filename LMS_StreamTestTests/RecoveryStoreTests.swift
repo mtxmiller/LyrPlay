@@ -79,7 +79,7 @@ struct RecoveryStoreTests {
         return (place, makeStore(place))
     }
 
-    private static let savedAt = Date(timeIntervalSince1970: 1_800_000_000)
+    private static let savedAt = Date(timeIntervalSince1970: 1_700_000_000)   // in the past: a position is used up after it was saved
 
     private func save(_ store: RecoveryStore, index: Int, position: Double) {
         store.setIndex(index)
@@ -310,6 +310,86 @@ struct RecoveryStoreTests {
         #expect(stored?["current"] as? String == "uuid:\(Self.lmsTest2.uuid)")
         #expect(sets?["uuid:\(Self.lmsTest.uuid)"]?["position"] as? Double == 42.5)
         #expect(sets?["uuid:\(Self.lmsTest2.uuid)"]?["position"] as? Double == 10)
+        #expect(defaults.object(forKey: "lyrplay_recovery_parked") == nil)
+        #expect(defaults.object(forKey: "lyrplay_recovery_owner") == nil)
+    }
+
+    /// Records what is written to UserDefaults, in order.
+    private final class RecordingDefaults: UserDefaults {
+        var log: [String] = []
+        override func set(_ value: Any?, forKey defaultName: String) {
+            log.append("set \(defaultName)")
+            super.set(value, forKey: defaultName)
+        }
+        override func removeObject(forKey defaultName: String) {
+            log.append("remove \(defaultName)")
+            super.removeObject(forKey: defaultName)
+        }
+    }
+
+    /// Review round 2, R9a: a complete save (track, second, when) is one
+    /// stored value, so the app killed in the middle leaves the save before
+    /// or this one, never a new track with an old second.
+    @Test func aCompleteSaveIsStoredInOneGo() {
+        defer { cleanUp() }
+        let recording = RecordingDefaults(suiteName: suiteName)!
+        let (place, first) = onLmsTest()
+        save(first, index: 3, position: 42.5)
+        let store = RecoveryStore(defaults: recording, connection: { place.connection })
+        _ = store.resumeUnit()
+        recording.log = []
+
+        store.save(index: 4, position: 7, at: Self.savedAt.addingTimeInterval(60))
+        #expect(recording.log.filter { $0 == "set lyrplay_recovery_sets" }.count == 1)
+        #expect(recording.log.first == "set lyrplay_recovery_sets")
+        let unit = store.resumeUnit()
+        #expect(unit.index == 4 && unit.position == 7 && unit.hasTimestamp)
+        #expect(unit.owner == .server(Self.lmsTest))
+    }
+
+    /// Review round 2, R8: the keys of this branch's earlier builds are read
+    /// without being touched, the new value is stored, and only then do they
+    /// go. Killed in between, the next launch finishes it and reads nothing twice.
+    @Test func formerKeysGoOnlyAfterTheNewValueIsStored() {
+        defer { cleanUp() }
+        let owner = "uuid:\(Self.lmsTest.uuid)"
+        defaults.set(3, forKey: "lyrplay_recovery_index")
+        defaults.set(["owner": owner, "value": 3], forKey: "lyrplay_recovery_index_owner")
+        defaults.set(42.5, forKey: "lyrplay_recovery_position")
+        defaults.set(["owner": owner, "value": 42.5], forKey: "lyrplay_recovery_position_owner")
+        defaults.set(Self.savedAt, forKey: "lyrplay_recovery_timestamp")
+        defaults.set(["owner": owner, "value": Self.savedAt], forKey: "lyrplay_recovery_timestamp_owner")
+        let place = Where()
+        place.connect(to: Self.address)
+        place.answers(as: Self.lmsTest)
+        let recording = RecordingDefaults(suiteName: suiteName)!
+        let store = RecoveryStore(defaults: recording, connection: { place.connection })
+
+        let unit = store.resumeUnit()
+        #expect(unit.index == 3 && unit.position == 42.5 && unit.hasTimestamp)
+        #expect(unit.owner == .server(Self.lmsTest))
+        let stored = recording.log.firstIndex(of: "set lyrplay_recovery_sets")
+        let retired = recording.log.firstIndex(of: "remove lyrplay_recovery_index_owner")
+        #expect(stored != nil && retired != nil)
+        if let stored = stored, let retired = retired {
+            #expect(stored < retired, "the old keys were removed before what they said was stored")
+        }
+
+        // Killed after storing and before the old keys went: they are still
+        // there at the next launch, and say nothing any more.
+        defaults.set(["owner": "uuid:\(Self.lmsTest2.uuid)", "value": 3], forKey: "lyrplay_recovery_index_owner")
+        let later = makeStore(place)
+        #expect(later.resumeUnit() == unit)
+        #expect(later.parkedOwners.isEmpty)
+        #expect(defaults.object(forKey: "lyrplay_recovery_index_owner") == nil)
+
+        // What only this branch's rig builds wrote is dropped.
+        defaults.set(["endpoint:192.168.1.9:9000": ["index": 9, "position": 1.0, "timestamp": Self.savedAt]],
+                     forKey: "lyrplay_recovery_parked")
+        defaults.set("nobody", forKey: "lyrplay_recovery_owner")
+        let third = makeStore(place)
+        #expect(third.resumeUnit() == unit)
+        #expect(third.parkedOwners.isEmpty)
         #expect(defaults.object(forKey: "lyrplay_recovery_parked") == nil)
         #expect(defaults.object(forKey: "lyrplay_recovery_owner") == nil)
     }
@@ -718,100 +798,111 @@ struct RecoveryStoreTests {
 
     /// The answer arrives after the saved position was read for a jump (the
     /// wait for it ran out) and shows another server.
-    @Test func anAnswerThatArrivesAfterTheJumpWentOutLeavesTheOldServersPositionAlone() {
-        defer { cleanUp() }
+    /// lms-test saved (3, 42.5 s) and lms-test2 its own (7, 90 s), each on its own address.
+    private func bothServersHaveAPosition() -> (Where, RecoveryStore) {
         let (place, store) = onLmsTest()
         save(store, index: 3, position: 42.5)
-
         place.drop()
+        place.connect(to: Self.address2)
+        place.answers(as: Self.lmsTest2)
+        book.record(Self.lmsTest2, for: Self.address2)
+        save(store, index: 7, position: 90)
+        place.drop()
+        return (place, store)
+    }
+
+    private func expectComplete(_ store: RecoveryStore, _ server: ServerIdentity, index: Int, position: Double,
+                                _ comment: Comment, sourceLocation: SourceLocation = #_sourceLocation) {
+        let set = store.savedSet(for: .server(server))
+        #expect(set?.index == index, comment, sourceLocation: sourceLocation)
+        #expect(set?.position == position, comment, sourceLocation: sourceLocation)
+        #expect(set?.hasTimestamp == true, comment, sourceLocation: sourceLocation)
+    }
+
+    /// The address recorded for lms-test serves lms-test2 now, and says so
+    /// only after the jump went out and the 1 Hz save ran: nothing written
+    /// before it said so is anybody's, and both servers' positions are as
+    /// they were.
+    @Test func anAnswerThatArrivesAfterTheJumpWentOutLeavesBothServersPositionsAlone() {
+        defer { cleanUp() }
+        let (place, store) = bothServersHaveAPosition()
         place.connect(to: Self.address)
         place.noAnswer()
         let unit = store.resumeUnit()                      // the jump goes out with this
-        #expect(unit.hasTimestamp)
+        #expect(unit.index == 3 && unit.hasTimestamp)
         store.setPosition(44)                              // and the 1 Hz save runs on this connection
-        store.setTimestamp(Self.savedAt.addingTimeInterval(60))
+        store.setIndex(5)
 
         #expect(book.noteAnswer(Self.lmsTest2, at: Self.address))
         place.answers(as: Self.lmsTest2)
-        // The jump's bookkeeping is refused, and nothing of it is written here.
         #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
                                  revision: unit.revision) == .serverChanged)
-        #expect(store.resumeUnit().index == nil)
-        // What was saved on this connection is this server's.
-        #expect(store.resumeUnit().position == 44)
-        #expect(store.resumeUnit().hasTimestamp)
+        expectComplete(store, Self.lmsTest, index: 3, position: 42.5, "lms-test's position changed on a connection that was not its")
+        expectComplete(store, Self.lmsTest2, index: 7, position: 90, "lms-test2 got what was written before it said who it is")
         #expect(store.resumeUnit().owner == .server(Self.lmsTest2))
+        #expect(store.resumeUnit().index == 7)
         #expect(store.parkedOwners == [.server(Self.lmsTest)])
-        let kept = store.savedSet(for: .server(Self.lmsTest))
-        #expect(kept?.index == 3)
-        #expect(kept?.position == 42.5)
-        #expect(kept?.hasTimestamp == true)
 
-        // lms-test's own position is as it was before this connection.
-        place.drop()
-        place.connect(to: Self.address)
-        place.answers(as: Self.lmsTest)
-        #expect(store.resumeUnit().index == 3)
-        #expect(store.resumeUnit().position == 42.5)
+        // From here on writes are lms-test2's.
+        store.setPosition(95)
+        #expect(store.savedSet(for: .server(Self.lmsTest2))?.position == 95)
+        #expect(store.savedSet(for: .server(Self.lmsTest))?.position == 42.5)
     }
 
-    /// Review finding 4: what was written on the new connection is told
-    /// from what was there by where it was written, not by its value. The
-    /// other LMS happens to be on the same track at the same second.
-    @Test func equalValuesWrittenOnTheNewConnectionAreTheNewServers() {
+    /// Review round 2, B2: the jump's answer arrived BEFORE the web port
+    /// said it is another LMS. It used up nothing of either server's.
+    @Test func aJumpThatLandedBeforeTheAnswerUsesUpNeitherServersPosition() {
         defer { cleanUp() }
-        let (place, store) = onLmsTest()
-        save(store, index: 3, position: 42.5)
-
-        place.drop()
-        place.connect(to: Self.address)
-        place.noAnswer()
-        #expect(store.resumeUnit().index == 3)             // used on what is recorded for the address
-        store.setIndex(3)
-        store.setPosition(42.5)
-        #expect(book.noteAnswer(Self.lmsTest2, at: Self.address))
-        place.answers(as: Self.lmsTest2)
-
-        let here = store.resumeUnit()
-        #expect(here.owner == .server(Self.lmsTest2))
-        #expect(here.index == 3, "what was written on this connection was taken for the old server's")
-        #expect(here.position == 42.5)
-        #expect(!here.hasTimestamp)                        // no timestamp was written here
-        let kept = store.savedSet(for: .server(Self.lmsTest))
-        #expect(kept?.index == 3)
-        #expect(kept?.position == 42.5)
-        #expect(kept?.hasTimestamp == true)
-    }
-
-    /// The jump's answer arrived BEFORE the web port said it is another LMS:
-    /// the position it used up is given back to the server it was saved for,
-    /// and the index it wrote is the answering server's.
-    @Test func aJumpThatLandedBeforeTheAnswerDoesNotUseUpTheOldServersPosition() {
-        defer { cleanUp() }
-        let (place, store) = onLmsTest()
-        save(store, index: 3, position: 42.5)
-        place.drop()
+        let (place, store) = bothServersHaveAPosition()
         place.connect(to: Self.address)
         place.noAnswer()
         let unit = store.resumeUnit()
-        #expect(store.jumpLanded(at: 5, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
+        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
                                  revision: unit.revision) == .used)
-        #expect(!store.resumeUnit().hasTimestamp)
+        #expect(!store.resumeUnit().hasTimestamp)          // not jumped to twice on this connection
 
         #expect(book.noteAnswer(Self.lmsTest2, at: Self.address))
         place.answers(as: Self.lmsTest2)
+        expectComplete(store, Self.lmsTest, index: 3, position: 42.5, "a jump that went to another LMS used up lms-test's position")
+        expectComplete(store, Self.lmsTest2, index: 7, position: 90, "lms-test2 lost its own position to lms-test's jump")
         #expect(store.resumeUnit().owner == .server(Self.lmsTest2))
-        #expect(store.resumeUnit().index == 5)
-        #expect(!store.resumeUnit().hasTimestamp)
-        let kept = store.savedSet(for: .server(Self.lmsTest))
-        #expect(kept?.index == 3)
-        #expect(kept?.position == 42.5)
-        #expect(kept?.hasTimestamp == true, "a jump that went to another LMS used up this one's position")
+        #expect(store.resumeUnit().index == 7 && store.resumeUnit().position == 90)
+    }
+
+    /// B2, second half: the connection ends before the web port answers.
+    /// lms-test's own set is untouched; whether the jump used its position
+    /// up is decided by who answers at that address next.
+    @Test func aJumpOnAConnectionThatEndsUnidentifiedIsDecidedByTheNextAnswer() {
+        defer { cleanUp() }
+        for answersNext in [Self.lmsTest, Self.lmsTest2] {
+            cleanUp()
+            let (place, store) = bothServersHaveAPosition()
+            place.connect(to: Self.address)
+            place.noAnswer()
+            let unit = store.resumeUnit()
+            #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
+                                     revision: unit.revision) == .used)
+            place.drop()
+            // A new store: nothing of this is kept in memory only.
+            let later = makeStore(place)
+            expectComplete(later, Self.lmsTest2, index: 7, position: 90, "lms-test2's position")
+            place.connect(to: Self.address)
+            if answersNext == Self.lmsTest {
+                place.answers(as: Self.lmsTest)
+                #expect(!later.resumeUnit().hasTimestamp, "the jump landed on lms-test: its position is used up")
+                #expect(later.resumeUnit().index == 3)
+            } else {
+                #expect(book.noteAnswer(Self.lmsTest2, at: Self.address))
+                place.answers(as: Self.lmsTest2)
+                expectComplete(later, Self.lmsTest, index: 3, position: 42.5, "lms-test's position, after another LMS answered at its address")
+                expectComplete(later, Self.lmsTest2, index: 7, position: 90, "lms-test2's position")
+            }
+        }
     }
 
     /// The same connection, and the answer is the recorded LMS after all:
-    /// what was written is its own, nothing moves.
-    @Test func provisionalWritesStayWhenTheAnswerIsTheRecordedServer() {
+    /// what was written is its own, and it is no change of server.
+    @Test func writesBeforeTheAnswerAreTheRecordedServersOnceItAnswers() {
         defer { cleanUp() }
         let (place, store) = onLmsTest()
         save(store, index: 3, position: 42.5)
@@ -820,12 +911,51 @@ struct RecoveryStoreTests {
         place.connect(to: Self.address)
         store.setPosition(44)
         store.setIndex(4)
+        #expect(store.resumeUnit().index == 4)
+        #expect(store.resumeUnit().hasTimestamp)
+        #expect(store.generation == generation)
         place.answers(as: Self.lmsTest)
         #expect(store.resumeUnit().index == 4)
         #expect(store.resumeUnit().position == 44)
         #expect(store.resumeUnit().hasTimestamp)
+        #expect(store.resumeUnit().owner == .server(Self.lmsTest))
         #expect(store.generation == generation)
         #expect(store.parkedOwners.isEmpty)
+    }
+
+    /// Review round 2, R9b: the server says which LMS it is while a jump is
+    /// out, and it is the one the position was saved for (known by its
+    /// address until then, or by the record of the address). The set gets
+    /// another key; the server did not change, and the jump's answer counts.
+    @Test func aDelayedAnswerOfTheSameServerDoesNotVoidTheJump() {
+        defer { cleanUp() }
+        // Never verified before: the set is the address's.
+        let place = Where()
+        place.connect(to: Self.address)
+        place.noAnswer()
+        let store = makeStore(place)
+        save(store, index: 3, position: 42.5)
+        var unit = store.resumeUnit()
+        #expect(unit.owner == .endpoint(Self.address))
+        place.answers(as: Self.lmsTest)
+        book.record(Self.lmsTest, for: Self.address)
+        #expect(store.resumeUnit().owner == .server(Self.lmsTest))
+        #expect(store.generation == unit.generation, "a set renamed to its server's uuid counted as a change of server")
+        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
+                                 revision: unit.revision) == .used)
+        #expect(!store.hasTimestamp().value)
+
+        // Verified before, a reconnect, and the 1 Hz save ran before the answer.
+        save(store, index: 3, position: 42.5)
+        place.drop()
+        place.connect(to: Self.address)
+        unit = store.resumeUnit()
+        store.setPosition(43)
+        place.answers(as: Self.lmsTest)
+        #expect(store.generation == unit.generation)
+        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
+                                 revision: unit.revision) == .used)
+        #expect(!store.hasTimestamp().value, "the position stayed usable for a second jump")
     }
 
     /// Review finding 8: the jump's answer comes late, after the position
@@ -924,9 +1054,9 @@ struct RecoveryStoreTests {
     }
 
     /// A save from another thread that took no owner (a route-change
-    /// notification) is made on the main thread, where the session's
-    /// server is known: it never just joins whatever set is current.
-    @Test func aWriteFromAnotherThreadWithoutAnOwnerIsMadeOnMainForTheSessionsServer() async throws {
+    /// notification) is for the server the app was on when it was made: it
+    /// does not join whatever set is current when the main thread gets to it.
+    @Test func aWriteFromAnotherThreadWithoutAnOwnerIsForTheServerItWasMadeOn() {
         defer { cleanUp() }
         let (place, store) = onLmsTest()
         save(store, index: 3, position: 42.5)
@@ -935,25 +1065,22 @@ struct RecoveryStoreTests {
         let taken = Taken()
         let work = {
             store.setIndex(9)                  // nobody said for which server
-            taken.owner = store.ownerNow()     // and it cannot be asked here
+            taken.owner = store.ownerNow()
             store.setPosition(50, owner: taken.owner)
         }
         #expect(offMain(work))
-        #expect(taken.owner?.resolved == false)
-        #expect(store.index().value == 3)      // not yet: it waits for main
         // Meanwhile the app is on another server.
         place.drop()
         place.settings = Self.address2
         place.connect(to: Self.address2)
         place.answers(as: Self.lmsTest2)
-        try await Task.sleep(nanoseconds: 100_000_000)
 
-        #expect(store.index().value == 9)
-        #expect(store.position().value == 50)
-        #expect(store.resumeUnit().owner == .server(Self.lmsTest2))
+        #expect(store.resumeUnit().index == nil, "a write made on lms-test landed in lms-test2's set")
+        #expect(store.resumeUnit().position == 0)
         let kept = store.savedSet(for: .server(Self.lmsTest))
-        #expect(kept?.index == 3)
-        #expect(kept?.position == 42.5)
+        #expect(kept?.index == 9)
+        #expect(kept?.position == 50)
+        #expect(kept?.hasTimestamp == true)
     }
 
     /// After a switch the old server's song plays on to its end: its
