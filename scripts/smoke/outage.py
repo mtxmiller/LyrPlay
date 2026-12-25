@@ -7,8 +7,18 @@ LMS directly — the oracle never goes through the proxy, so it keeps working
 while the player's "network" is down.
 
     LYRPLAY_APP_WEB_PORT=9011 LYRPLAY_APP_SLIM_PORT=3491 scripts/smoke/run.sh S1
-    python3 scripts/smoke/outage.py            # all scenarios
-    python3 scripts/smoke/outage.py O1 O3      # a subset
+    python3 scripts/smoke/outage.py            # the default set (O1-O4)
+    python3 scripts/smoke/outage.py O1 O3      # a subset, in the order named
+    python3 scripts/smoke/outage.py P1 O32 P1  # repeats allowed: order checks
+    python3 scripts/smoke/outage.py --fresh O6 C4      # relaunch the app before each scenario
+    python3 scripts/smoke/outage.py --fresh=C4 O7 C4   # ... before C4 only
+    python3 scripts/smoke/outage.py --app-log /tmp/app.log O6   # live app log (.info too)
+
+Every scenario sets up what it depends on (queue, position, saved copies, the
+app's plan) and the runner resets the rest before each one (outage ended, cap
+off, player connected, repeat/shuffle/sync off), so a result does not depend
+on what ran before. Every wait has a time limit, and so has each scenario
+(LYRPLAY_SCENARIO_TIMEOUT, 1200s).
 
 Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
     LYRPLAY_FAULT_CTL   fault proxy control URL (http://<LMS host>:9099)
@@ -21,7 +31,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O3 | 40s, paused, connections reset | still paused at the paused time (±1s); Play resumes there |
 | O4 | 90s, playing, download killed at the start (the buffer runs dry) | same track; resumes where the audio stopped: past LMS's frozen time, behind the wall clock |
 | O5 | 320s, as O4 (LMS forgets the player after 300s) — slow, run only when named | as O4 |
-| O6 | phase 2 (`-Lifeboat 2`): 90s, download killed, stream capped at 400 kbit/s beforehand (like a mobile link) | LMS lands where continuous playback would be (±6s): the downloaded copy took over mid-track |
+| O6 | phase 2 (`-Lifeboat 2`): the copies saved first (uncapped), then a seek under a cap (400 kbit/s, or 1.25× the song's bitrate when that is more: a mobile link that still carries the stream) starts a stream that is cut 20s later, 90s offline | a stream was open at the cut; LMS lands where continuous playback would be (±6s): the downloaded copy took over mid-track |
 | O7 | phase 2: 420s, download killed (crosses track boundaries and LMS's forget time) | as O6, on the right later track |
 | O8 | phase 2: 240s offline, lock-screen Next, Pause, Play (Debug-build button hook) | LMS on the next track at the time played there (±6s) |
 | O9 | phase 2: 90s offline, Pause after 20s | LMS paused afterwards, time not moving |
@@ -57,7 +67,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O39 | web side held 40s and delivered late (after=resume) with the answers dropped 30s (`/oneway`): the press's jump lands at LMS while the copies play | the copy plays on ("the saved copy plays on" in the app log); LMS where the copies got to (-18/+4s) |
 | O40 | as O39, the answers come back with the late delivery | the jump's strm hands back to the copy; LMS where the copies got to (-18/+4s) |
 | O41 | web dead 40s, Play 3s in, up 4s, dead 60s more | no "out of retries"; LMS where the copies got to (-18/+4s) |
-| P1 | saved copies online: seek track 0 to 25s before its end | track 1 plays from its copy (app log), no stream request for it (proxy /requests), the boundary on time (-4/+10s) |
+| P1 | saved copies online: once the app's plan holds this queue, seek track 0 to 25s before its end | track 1 plays from its copy (app log), no stream request for it (proxy /requests), the boundary on time (-4/+10s) |
 | P2 | a song playing from its copy, 150s offline | LMS on the continuous position (±6s), no stream opened |
 | P3 | a song playing from its copy, signal off/on every 3-5s for 2 min (resume and drop alternate) | LMS on the continuous position (±10s), no stream request and no streaming decision |
 | P4 | a copy plays 50s before its end, 120s offline (the next song's copy follows) | LMS on the continuous position (±6s), "Handback" in the app log, no stream after the outage; still continuous 10s before that song ends (after the next song's strm) |
@@ -69,36 +79,31 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | C1 | slow link (bd tes3): the stream capped at half the song's bitrate from the start, 75s | the output runs dry and the app reports it (STMo in the app log), LMS pauses to rebuffer and resumes at least once; LMS still in play, time advancing once the cap is lifted |
 | C2 | slow link (bd jbbf): a song loaded at an eighth of its bitrate, lock-screen Pause right away (LMS still BUFFERING, where it drops a Pause) | LMS paused within 60s, time not moving; the app paused on the phone at the press (app log) and LMS confirmed; Play resumes |
 | C3 | slow link (bd jbbf): the 2026-10-24 car log — a starved stream, lock-screen Pause mid-rebuffering | the phone pauses at once (app log), LMS paused within 45s, time not moving; Play resumes |
-| C4 | slow link (bd xrvg), `-Lifeboat 2`, saved copies cleared first: three times the song's bitrate until a copy download starts (held until the queue is 25s ahead), then half of it for 40s, then uncapped | the app holds the downloads once the queue drains (app log), no new download starts meanwhile; released within 30s of the cap lifting and the suspended copy completes within 60s |
+| C4 | slow link (bd xrvg), `-Lifeboat 2`, saved copies cleared first (app quit, files deleted, app started again): three times the song's bitrate until a copy download starts (held until the queue is 25s ahead), then half of it for 40s, then uncapped | the app holds the downloads once the queue drains (app log), no new download starts meanwhile; released within 30s of the cap lifting and the suspended copy completes within 60s |
 """
 import glob
 import json
 import re
 import shutil
 import os
-import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import smoke  # noqa: E402
-from smoke import CheckFailed  # noqa: E402
+from smoke import CheckFailed, run  # noqa: E402  (run: subprocess with a deadline)
 
 FAULT_CTL = os.environ.get("LYRPLAY_FAULT_CTL", f"http://{smoke.LMS_HOST}:9099")
 
 
 def fault(path):
-    r = subprocess.run(["curl", "-s", "-m", "5", f"{FAULT_CTL}{path}"], capture_output=True, text=True)
+    r = run(["curl", "-s", "-m", "5", f"{FAULT_CTL}{path}"], timeout=10)
     if r.returncode != 0:
         raise CheckFailed(f"fault proxy at {FAULT_CTL} not reachable (curl exit {r.returncode})")
     return r.stdout
 
 
-def connected(oracle):
-    for p in oracle.rpc(["serverstatus", 0, 99]).get("players_loop", []):
-        if p.get("playerid") == oracle.player_id:
-            return bool(p.get("connected"))
-    return False
+connected = smoke.player_connected
 
 
 def fresh_start(oracle, album_id, settle=8):
@@ -248,17 +253,43 @@ def expected_position(durations, index, time_in, elapsed):
 
 
 def lifeboat_continuous(oracle, album_id, secs, kbps=0):
-    # Needs the app launched with -Lifeboat 2 and time to download the queue.
-    # kbps caps the stream like a mobile link, so socket buffers don't hold
-    # the whole track (on the LAN they do, and nothing is left to cut).
-    fault(f"/shape?kbps={kbps}")
-    try:
-        s0 = fresh_start(oracle, album_id, settle=25)
-    finally:
-        fault("/shape?kbps=0")
-    w0 = time.time()
+    # Needs the app launched with -Lifeboat 2. The copies the outage will play
+    # are saved FIRST, on the open link: under the cap a FLAC stream takes the
+    # whole link and the downloads wait for it (bd xrvg), so a copy an earlier
+    # scenario dropped (the ones behind the playing song are) was never saved
+    # again before the cut and the result depended on what ran before.
+    s0 = fresh_start(oracle, album_id, settle=8 if kbps else 25)
     durations = oracle.playlist_durations()
-    fault("/kill?scope=http")
+    last, _ = expected_position(durations, s0["index"], s0["time"], secs + 120)
+    wait_for_copies(oracle, list(range(s0["index"], min(last, len(durations) - 1) + 1)), timeout=180)
+    if kbps:
+        # A stream that is still coming in at the cut: the cap keeps it from
+        # landing in the socket buffers at once (on the LAN the whole track
+        # does, and nothing is left to cut). A song whose copy is complete
+        # only streams after a seek (from its start it plays from the copy,
+        # bd 5syr), so seek, under the cap. The cap stays above the song's
+        # own bitrate: a starved stream rebuffers and is another scenario (C1).
+        cap = max(kbps, song_kbps(oracle) * 5 // 4)
+        fault(f"/shape?kbps={cap}")
+        try:
+            target = oracle.status()["time"] + 10
+            t_seek = time.time()
+            oracle.player_rpc(["time", f"{target:.1f}"])
+            oracle.assert_position(target, tolerance=3.0, timeout=15)
+            oracle.wait_until_advancing(timeout=30)
+            time.sleep(20)   # the seek's time poll and the stream have settled
+            streams = stream_requests(t_seek - 1)
+            s0, w0 = oracle.status(), time.time()
+            fault("/kill?scope=http")
+        finally:
+            fault("/shape?kbps=0")
+        print(f"   … copies saved, then a stream capped at {cap} kbit/s from the seek to {target:.0f}s "
+              f"(stream requests: {len(streams)}); cut at track {s0['index']} {s0['time']:.1f}s", flush=True)
+        if not streams:
+            raise CheckFailed("the seek opened no stream: nothing to cut (the scenario's setup, not the takeover, failed)")
+    else:
+        s0, w0 = oracle.status(), time.time()
+        fault("/kill?scope=http")
     outage(secs, "drop")
     wait_back(oracle, timeout=45)
     time.sleep(6)  # a forgotten player's restart, then our correction jump
@@ -295,14 +326,15 @@ def o25_mixed_formats(oracle, album_id):
         raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected track {idx} {t:.1f}±8s")
 
 
-SIM_NAME = os.environ.get("LYRPLAY_SIM_NAME", "iPhone 17")
+SIM_NAME = smoke.SIM_NAME
+BUNDLE_ID = smoke.BUNDLE_ID
 
 
 def press(button):
     """Press a lock-screen button in the simulator app (Debug builds: Darwin
     notification com.lmsstream.debug.remote.<button>)."""
-    subprocess.run(["xcrun", "simctl", "spawn", SIM_NAME, "notifyutil", "-p",
-                    f"com.lmsstream.debug.remote.{button}"], check=True)
+    run(["xcrun", "simctl", "spawn", SIM_NAME, "notifyutil", "-p",
+         f"com.lmsstream.debug.remote.{button}"], check=True)
     print(f"   … pressed {button}", flush=True)
 
 
@@ -353,8 +385,9 @@ def o9_paused_offline(oracle, album_id):
 
 def relaunch_app():
     # Settings were seeded into the app's preferences by run.sh: a plain launch keeps them.
-    subprocess.run(["xcrun", "simctl", "terminate", SIM_NAME, "elm.LMS-StreamTest"], capture_output=True)
-    subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "elm.LMS-StreamTest"], check=True, capture_output=True)
+    # (No wait for LMS here: O10 relaunches into an outage. smoke.fresh_app waits.)
+    run(["xcrun", "simctl", "terminate", SIM_NAME, BUNDLE_ID])
+    smoke.launch_app()
     print("   … app relaunched", flush=True)
 
 
@@ -386,11 +419,14 @@ def o10_saved_music_launch(oracle, album_id):
 
 
 def app_signal(sig):
-    r = subprocess.run(["pgrep", "-f", "LMS_StreamTest.app/LMS_StreamTest"], capture_output=True, text=True)
-    pids = r.stdout.split()
+    # The app in THIS simulator only: pgrep by name also finds the copy another
+    # worker's unit tests run in another simulator, and would freeze that one too.
+    r = run(["xcrun", "simctl", "spawn", SIM_NAME, "launchctl", "list"])
+    pids = [line.split()[0] for line in r.stdout.splitlines()
+            if f"UIKitApplication:{BUNDLE_ID}[" in line and line.split()[0].isdigit()]
     if not pids:
-        raise CheckFailed("app process not found")
-    subprocess.run(["kill", f"-{sig}"] + pids, check=True)
+        raise CheckFailed(f"app process not found in simulator {SIM_NAME!r}")
+    run(["kill", f"-{sig}"] + pids, check=True)
 
 
 def o11_suspended_play(oracle, album_id):
@@ -615,7 +651,10 @@ def o43_track_end_notice_lost(oracle, album_id):
     oracle.player_rpc(["time", f"{end - 50:.1f}"])   # a short rest of the song, as after the device's jump
     t_seek = time.time()
     time.sleep(3)
+    deadline = time.time() + 45   # 15s of playback, with room for the seek's buffering
     while oracle.status()["time"] < end - 35:
+        if time.time() > deadline:
+            raise CheckFailed(f"playback did not reach {end - 35:.0f}s within 45s of the seek: {oracle.status()}")
         time.sleep(0.5)
     left = end - oracle.status()["time"]
     print(f"   … SlimProto uplink dead {left:.1f}s before the end of track {s0['index']} ({end:.0f}s)", flush=True)
@@ -775,12 +814,10 @@ def o22_missing_copy_in_plan(oracle, album_id):
     ids = play_order_ids(oracle)
     durations = oracle.playlist_durations()
     nxt = s0["index"] + 1
-    container = subprocess.run(["xcrun", "simctl", "get_app_container", SIM_NAME, "elm.LMS-StreamTest", "data"],
-                               capture_output=True, text=True, check=True).stdout.strip()
     # <id>.audio for an original copy, <id>.<variant>.audio for a transcode
-    copies = glob.glob(os.path.join(container, "Library", "Caches", "Lifeboat", f"{ids[nxt]}.*audio"))
+    copies = glob.glob(os.path.join(lifeboat_dir(), f"{ids[nxt]}.*audio"))
     if not copies:
-        raise CheckFailed(f"no copy of the next track (id {ids[nxt]}) to remove in {container}")
+        raise CheckFailed(f"no copy of the next track (id {ids[nxt]}) to remove in {lifeboat_dir()}")
     victim = copies[0]
     os.remove(victim)
     print(f"   … removed the copy of track {nxt} (id {ids[nxt]})", flush=True)
@@ -958,13 +995,13 @@ def paused_then_weak_link(oracle, album_id, new, reopen=False):
     if reopen:
         # The user opens LyrPlay first: its app-open recovery runs on the weak
         # link, and the banner should offer the saved music (review finding 4).
-        subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"], capture_output=True)
+        run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"])
         time.sleep(20)
-        subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "elm.LMS-StreamTest"], capture_output=True)
+        run(["xcrun", "simctl", "launch", SIM_NAME, BUNDLE_ID])
         print("   … LyrPlay in the background 20s, then in front", flush=True)
         time.sleep(12)
         shot = os.path.join(os.environ.get("LYRPLAY_SHOT_DIR", "/tmp"), "o31-weak-link-opened.png")
-        subprocess.run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", shot], capture_output=True)
+        run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", shot])
         print(f"   … screenshot {shot}", flush=True)
     else:
         time.sleep(20)
@@ -1007,14 +1044,14 @@ def o23_background_foreground_offline(oracle, album_id):
     fault("/outage?secs=150&after=drop")
     print("   … outage 150s (after=drop)", flush=True)
     time.sleep(40)
-    subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"], capture_output=True)
+    run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"])
     print("   … Settings app in front (LyrPlay in the background)", flush=True)
     time.sleep(30)
-    subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "elm.LMS-StreamTest"], capture_output=True)
+    run(["xcrun", "simctl", "launch", SIM_NAME, BUNDLE_ID])
     print("   … LyrPlay in front again", flush=True)
     time.sleep(5)
     shot = os.path.join(os.environ.get("LYRPLAY_SHOT_DIR", "/tmp"), "o23-offline-player.png")
-    subprocess.run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", shot], capture_output=True)
+    run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", shot])
     print(f"   … screenshot {shot}", flush=True)
     time.sleep(max(0, 150 - (time.time() - w0)))
     wait_back(oracle, timeout=45)
@@ -1026,11 +1063,13 @@ def o23_background_foreground_offline(oracle, album_id):
         raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected track {idx} {t:.1f}±8s")
 
 
+def data_container():
+    return run(["xcrun", "simctl", "get_app_container", SIM_NAME, BUNDLE_ID, "data"], check=True).stdout.strip()
+
+
 def seed_pref(key, kind, value):
-    container = subprocess.run(["xcrun", "simctl", "get_app_container", SIM_NAME, "elm.LMS-StreamTest", "data"],
-                               capture_output=True, text=True, check=True).stdout.strip()
-    plist = os.path.join(container, "Library", "Preferences", "elm.LMS-StreamTest")
-    subprocess.run(["xcrun", "simctl", "spawn", SIM_NAME, "defaults", "write", plist, key, kind, str(value)], check=True)
+    plist = os.path.join(data_container(), "Library", "Preferences", BUNDLE_ID)
+    run(["xcrun", "simctl", "spawn", SIM_NAME, "defaults", "write", plist, key, kind, str(value)], check=True)
 
 
 def app_log_count(pattern, minutes=5, since=None):
@@ -1038,8 +1077,8 @@ def app_log_count(pattern, minutes=5, since=None):
     keep .info) matching `pattern`, from `since` (epoch) or the last `minutes`."""
     window = (["--start", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))] if since
               else ["--last", f"{minutes}m"])
-    r = subprocess.run(["xcrun", "simctl", "spawn", SIM_NAME, "log", "show", *window, "--info",
-                        "--predicate", 'subsystem == "com.lmsstream"'], capture_output=True, text=True)
+    r = run(["xcrun", "simctl", "spawn", SIM_NAME, "log", "show", *window, "--info",
+             "--predicate", 'subsystem == "com.lmsstream"'], timeout=120)
     return sum(1 for line in r.stdout.splitlines() if pattern in line)
 
 
@@ -1066,7 +1105,7 @@ def o24_backup_server_offline(oracle, album_id):
         for i, at in enumerate((25, 45, 65, 85, 105, 125)):
             time.sleep(max(0, at - (time.time() - w0)))
             path = os.path.join(shots, f"o24-offline-{i}.png")
-            subprocess.run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", path], capture_output=True)
+            run(["xcrun", "simctl", "io", SIM_NAME, "screenshot", path])
         time.sleep(max(0, 150 - (time.time() - w0)))
         wait_back(oracle, timeout=60)
         time.sleep(6)
@@ -1105,9 +1144,60 @@ def download_requests(since):
 
 
 def lifeboat_dir():
-    container = subprocess.run(["xcrun", "simctl", "get_app_container", SIM_NAME, "elm.LMS-StreamTest", "data"],
-                               capture_output=True, text=True, check=True).stdout.strip()
-    return os.path.join(container, "Library", "Caches", "Lifeboat")
+    return os.path.join(data_container(), "Library", "Caches", "Lifeboat")
+
+
+def app_plan():
+    """{play-order index: track id} of the app's plan (Lifeboat/plan.json, saved on every re-plan)."""
+    try:
+        with open(os.path.join(lifeboat_dir(), "plan.json")) as f:
+            return {int(t["index"]): str(t["id"]) for t in json.load(f).get("tracks", [])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def wait_for_plan(oracle, indexes, timeout=30):
+    """The app's plan holds LMS's queue at these indexes. The app plans again
+    ~3s after a stream starts; until then it knows the copies by the queue
+    before, and a song it decides in that window is streamed (its copy is
+    known by another index, or not at all)."""
+    ids = play_order_ids(oracle)
+    deadline = time.time() + timeout
+    while True:
+        plan = app_plan()
+        stale = [i for i in indexes if plan.get(i) != ids[i]]
+        if not stale:
+            return
+        if time.time() > deadline:
+            raise CheckFailed(f"the app's plan does not hold this queue at track(s) {stale} after {timeout}s "
+                              f"(plan {[plan.get(i) for i in stale]}, queue {[ids[i] for i in stale]})")
+        time.sleep(1)
+
+
+def clear_copies(oracle):
+    """No saved copies, in an app that knows it: the app is quit, the files
+    are deleted, the app is started again. Deleting them under the running app
+    leaves what it holds in memory (the download in flight, the downloads it
+    gave up on for this launch, a hold) describing files that are gone, and
+    what it holds depends on the scenarios before."""
+    try:
+        oracle.player_rpc(["stop"])
+    except OSError:
+        pass
+    run(["xcrun", "simctl", "terminate", SIM_NAME, BUNDLE_ID])
+    time.sleep(1)
+    removed = 0
+    for saved in glob.glob(os.path.join(lifeboat_dir(), "*")):
+        if saved.endswith(("audio", ".part")):
+            os.remove(saved)
+            removed += 1
+    deadline = time.time() + 10
+    while time.time() < deadline and connected(oracle):
+        time.sleep(0.5)
+    smoke.launch_app()
+    oracle.discover(smoke.PLAYER_NAME, timeout=60)
+    time.sleep(3)
+    print(f"   … app quit, {removed} saved file(s) deleted, app started again", flush=True)
 
 
 def wait_for_copies(oracle, indexes, timeout=120):
@@ -1168,7 +1258,15 @@ def p1_next_song_from_file(oracle, album_id):
     smoke.load_album(oracle, album_id)
     oracle.wait_until_advancing(timeout=15)
     wait_for_copies(oracle, [1])
+    # The copy alone is not enough: the app finds it through its plan, and
+    # the plan follows a queue change ~3s later. After a scenario that left
+    # another queue (O32: an album inserted, so index 1 was another song) the
+    # copy of track 1 was there at once, the seek went out before the new
+    # plan, and the next song was decided against the old one and streamed.
+    wait_for_plan(oracle, [0, 1])
     s0 = oracle.status()
+    if s0["index"] != 0:
+        raise CheckFailed(f"not on track 0 after loading the album: {s0}")
     oracle.player_rpc(["time", str(s0["duration"] - 25)])
     t_seek = time.time()
     oracle.wait_until_advancing(timeout=15)
@@ -1371,9 +1469,10 @@ def p8_sync_group_streams(oracle, album_id):
     # every song streams: a copy would put us out of step with the others.
     here = os.path.dirname(os.path.abspath(__file__))
     slim_port = int(os.environ.get("LYRPLAY_SLIM_PORT", "3490"))
-    subprocess.run(["scp", "-q", os.path.join(here, "fakeplayer.py"), f"{FAKE_HOST}:/tmp/fakeplayer.py"], check=True)
-    subprocess.run(["ssh", FAKE_HOST, f"nohup python3 /tmp/fakeplayer.py --port {slim_port} --mac {FAKE_PLAYER} "
-                    "> /tmp/fakeplayer.log 2>&1 < /dev/null &"], check=True)
+    ssh = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]   # never a password prompt, never a hung connect
+    run(["scp", "-q", *ssh, os.path.join(here, "fakeplayer.py"), f"{FAKE_HOST}:/tmp/fakeplayer.py"], check=True, timeout=40)
+    run(["ssh", *ssh, FAKE_HOST, f"nohup python3 /tmp/fakeplayer.py --port {slim_port} --mac {FAKE_PLAYER} "
+         "> /tmp/fakeplayer.log 2>&1 < /dev/null &"], check=True, timeout=40)
     try:
         deadline = time.time() + 20
         while not any(p.get("playerid") == FAKE_PLAYER and p.get("connected")
@@ -1415,15 +1514,15 @@ def p8_sync_group_streams(oracle, album_id):
             time.sleep(1)
         except Exception:
             pass
-        subprocess.run(["ssh", FAKE_HOST, 'pkill -f "[p]ython3 /tmp/fakeplayer"; true'])
+        run(["ssh", *ssh, FAKE_HOST, 'pkill -f "[p]ython3 /tmp/fakeplayer"; true'], timeout=40)
         time.sleep(1)
         oracle.rpc(["client", "forget"], player=FAKE_PLAYER)
 
 
 def transcoders():
     # [f]lac: the pattern must not match pgrep's own sh -c command line.
-    r = subprocess.run(["ssh", "ser5", 'docker exec lms-test sh -c "pgrep -af \\"[f]lac|[o]pusenc|[s]ox|[l]ame\\""'],
-                       capture_output=True, text=True)
+    r = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "ser5",
+             'docker exec lms-test sh -c "pgrep -af \\"[f]lac|[o]pusenc|[s]ox|[l]ame\\""'], timeout=40)
     return [line for line in r.stdout.splitlines() if line.strip()]
 
 
@@ -1469,6 +1568,13 @@ def p9_no_transcoder_leak(oracle, album_id):
 # below the stream's bitrate but above a sixth of it: LMS gives a rebuffer 30s
 # before it restarts the song, and its threshold is 5s of the stream.
 SLOW_KBPS = int(os.environ.get("LYRPLAY_SLOW_KBPS", "64"))
+
+
+def song_kbps(oracle):
+    """The playing song's bitrate (LMS's status `r` tag), 0 when LMS does not say."""
+    loop = oracle.player_rpc(["status", "-", 1, "tags:r"]).get("playlist_loop") or [{}]
+    m = re.match(r"(\d+)", str(loop[0].get("bitrate", "")))
+    return int(m.group(1)) if m else 0
 
 
 def slow_kbps(oracle, album_id, divisor):
@@ -1599,8 +1705,7 @@ def c4_downloads_wait_for_the_stream(oracle, album_id):
     # go on and the copy completes.
     base = slow_kbps(oracle, album_id, 1)
     wide, narrow = base * 3, base // 2
-    for saved in glob.glob(os.path.join(lifeboat_dir(), "*audio")):   # earlier scenarios saved this album
-        os.remove(saved)
+    clear_copies(oracle)   # earlier scenarios saved this album
     fault(f"/shape?kbps={wide}")
     t0 = time.time()
     try:
@@ -1752,7 +1857,7 @@ def commands_dead_play(oracle, album_id, reset=True, front=False, forget=False, 
     time.sleep(3)
     s_p = oracle.status()
     if not front:
-        subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"], capture_output=True)
+        run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"])
         time.sleep(3)
     t0 = time.time()
     fault(f"/outage?secs={secs}&after=drop&new=hold&scope=http")
@@ -1807,7 +1912,7 @@ def o38_play_survives_short_web_outage(oracle, album_id):
     fresh_start(oracle, album_id, settle=10)
     oracle.player_rpc(["pause", "1"])
     time.sleep(3)
-    subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"], capture_output=True)
+    run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"])
     time.sleep(3)
     fault("/outage?secs=30&after=drop&new=hold&scope=http")
     fault("/kill?scope=http")
@@ -1835,7 +1940,7 @@ def late_landing(oracle, album_id, answer_after):
     oracle.player_rpc(["pause", "1"])
     time.sleep(3)
     s_p = oracle.status()
-    subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"], capture_output=True)
+    run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"])
     time.sleep(3)
     fault("/outage?secs=40&after=resume&new=hold&scope=http")   # held requests go on at the end
     fault("/kill?scope=http")
@@ -1878,7 +1983,7 @@ def o41_flap_while_copies_play(oracle, album_id):
     oracle.player_rpc(["pause", "1"])
     time.sleep(3)
     s_p = oracle.status()
-    subprocess.run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"], capture_output=True)
+    run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"])
     time.sleep(3)
     fault("/outage?secs=40&after=drop&new=hold&scope=http")
     fault("/kill?scope=http")
@@ -1971,12 +2076,30 @@ SCENARIOS = [
 DEFAULT = {"O1", "O2", "O3", "O4"}
 
 
+def baseline(oracle):
+    """What every scenario may take for granted, whatever ran (or died) before
+    it: no outage and no cap at the proxy, the player connected to LMS, repeat
+    and shuffle off, no sync group."""
+    fault("/end")
+    fault("/shape?kbps=0")
+    deadline = time.time() + 60   # the scenario before may have ended in a drop: the app reconnects
+    while not connected(oracle):
+        if time.time() > deadline:
+            raise CheckFailed("the player is not connected to LMS (60s after the last scenario): relaunch the app (--fresh)")
+        time.sleep(1)
+    r = oracle.player_rpc(["status", "-", 1])
+    for setting in ("repeat", "shuffle"):
+        if int(r.get(f"playlist {setting}", 0) or 0):
+            oracle.player_rpc(["playlist", setting, 0])
+    if r.get("sync_master") or r.get("sync_slaves"):
+        oracle.player_rpc(["sync", "-"])
+
+
 def main():
-    known = {sid for sid, _, _ in SCENARIOS}
-    selected = set(a.upper() for a in sys.argv[1:]) or DEFAULT
-    if selected - known:
-        print(f"unknown scenario(s): {', '.join(sorted(selected - known))}")
-        return 2
+    table = {sid: (label, fn) for sid, label, fn in SCENARIOS}
+    order, fresh, app_log = smoke.parse_args(sys.argv[1:], list(table), DEFAULT)
+    import appinfo
+    appinfo.report(SIM_NAME)
     oracle = smoke.Oracle(smoke.LMS_HOST, smoke.LMS_PORT)
     try:
         fault("/status")
@@ -1987,12 +2110,17 @@ def main():
     except (CheckFailed, OSError) as e:
         print(f"SETUP FAILED — {e}")
         return 1
+    if app_log:
+        smoke.start_app_log(app_log)
     failed = 0
-    for sid, label, fn in SCENARIOS:
-        if sid not in selected:
-            continue
+    for sid in order:
+        label, fn = table[sid]
         try:
-            fn(oracle, album_id)
+            with smoke.scenario_limit():
+                baseline(oracle)
+                if sid in fresh:
+                    smoke.fresh_app(oracle)
+                fn(oracle, album_id)
             result = "PASS"
         except CheckFailed as e:
             result, failed = f"FAIL — {e}", failed + 1
@@ -2001,16 +2129,19 @@ def main():
             traceback.print_exc()
             result, failed = f"FAIL — {type(e).__name__}: {e}", failed + 1
         finally:
-            fault("/end")
-            fault("/shape?kbps=0")   # a scenario that died with the cap on must not slow the rest
+            try:
+                fault("/end")
+                fault("/shape?kbps=0")   # a scenario that died with the cap on must not slow the rest
+            except CheckFailed as e:
+                print(f"   … fault proxy not reset: {e}", flush=True)
         print(f"{sid} {label:<28} {result}", flush=True)
         time.sleep(3)
     try:
         oracle.player_rpc(["stop"])
     except Exception:
         pass
-    n = len([s for s in SCENARIOS if s[0] in selected])
-    print(f"\n{n - failed}/{n} outage scenarios passed")
+    smoke.stop_app_log()
+    print(f"\n{len(order) - failed}/{len(order)} outage scenarios passed")
     return 1 if failed else 0
 
 
