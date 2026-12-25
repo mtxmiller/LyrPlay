@@ -123,6 +123,42 @@ songs: `LYRPLAY_MIXED_TRACKS=11,130,12,131,13,132` on the test LMS. Stream forma
 the test LMS needs `prioritizeNative 0` for an Opus stream. The full run
 takes about 2 hours. Design: wiki `Architecture/Offline Playback.md`.
 
+## Targeted checks (T1–T7)
+
+`targeted.py` drives the decoder's open and supersede paths, which the
+scenarios above only reach by luck: a sample-rate change at a gapless
+boundary, a stream request held, slowed or stranded by the fault proxy, a skip
+while that request is in flight, and rapid skips. Besides LMS's state it reads
+the app's log (info level), so it needs the log streamed to a file. Its
+docstring has the table. Track ids are lms-test's (`TARGET_TRACKS`,
+`TARGET_LONG_TRACKS`).
+
+```bash
+export LYRPLAY_APP_WEB_PORT=9011 LYRPLAY_APP_SLIM_PORT=3491
+LYRPLAY_LAUNCH_ARGS="-Lifeboat 0" scripts/smoke/run.sh S1
+xcrun simctl spawn "iPhone 17" log stream --level info \
+    --predicate 'subsystem == "com.lmsstream"' > /tmp/app.log &
+python3 scripts/smoke/targeted.py /tmp/app.log            # all
+python3 scripts/smoke/targeted.py /tmp/app.log T6 T7      # a subset
+```
+
+T6 is the case behind bd 92bz.30: LMS serves a player's stream to whichever
+`/stream` connection asks (the request names the player, not the song), so a
+superseded request that reaches LMS after the next `strm` takes the start of
+the new song, and the open for that `strm` gets what is left. The app cancels
+a superseded open (`BASS_StreamCancel`), which closes its socket but cannot
+recall a request already sent; when the open for the current `strm` still
+finds no start, the app checks `status` and asks LMS for the stream again
+(`time +0`) instead of reporting STMn. T6 passes on what LMS shows (track 3
+from its start, position following the clock, no STMn), whichever way the
+app got there, and prints which. T7 (rapid skips) and S3 from a fresh launch
+reach the same case without the proxy's help now and then (S3: 2 of 10
+launches before the fix).
+
+Not covered: a `time +0` POST delayed on its own while the user skips again.
+The proxy holds connections by kind or path, not one JSON-RPC request by its
+body, and what it holds it still delivers after the client has closed.
+
 ## Roadmap
 
 - **v1 — log correlation** (`LMS_StreamTest-6b1.2`): stream OSLog (subsystem
