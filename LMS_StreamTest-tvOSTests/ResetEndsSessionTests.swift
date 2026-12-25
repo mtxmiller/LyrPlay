@@ -30,6 +30,8 @@ final class ResetEndsSessionTests: XCTestCase {
         savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
         saved = (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort,
                  settings.serverWebUseHTTPS, settings.currentActiveServer)
+        // A position the host saved before (this simulator's own) is not these tests': tearDown puts it back.
+        for key in RecoveryStore.allDefaultsKeys { UserDefaults.standard.removeObject(forKey: key) }
         slim = try SlimServer()
         web = try WebServer()
         settings.currentActiveServer = .primary
