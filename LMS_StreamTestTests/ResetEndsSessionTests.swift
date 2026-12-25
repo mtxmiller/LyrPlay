@@ -234,10 +234,29 @@ final class ResetEndsSessionTests: XCTestCase {
         return open
     }
 
-    /// Every reply that was on its way when this is called has been handled
-    /// when it returns: a new request is answered after them, and its
-    /// completion hops to main behind theirs.
-    private func settle(_ coordinator: SlimProtoCoordinator) {
+    /// The app's requests the server is holding, as the client sees them.
+    private func heldTasks(containing marker: String) -> [URLSessionTask] {
+        var found: [URLSessionTask] = []
+        let listed = DispatchSemaphore(value: 0)
+        URLSession.lms.getAllTasks { tasks in
+            found = tasks.filter { task in
+                task.originalRequest?.httpBody.map { String(decoding: $0, as: UTF8.self).contains(marker) } ?? false
+            }
+            listed.signal()
+        }
+        XCTAssertEqual(listed.wait(timeout: .now() + 5), .success)
+        return found
+    }
+
+    /// Answers the held requests and returns once the app has handled the
+    /// answers: each held request has completed on the client, the session's
+    /// (serial) delegate queue has passed their completion handlers (a
+    /// request made after them has run its own), and main has drained.
+    private func releaseHeldAndSettle(_ coordinator: SlimProtoCoordinator, marker: String, with body: String) {
+        let tasks = heldTasks(containing: marker)
+        XCTAssertFalse(tasks.isEmpty, "precondition: the held request is a running task of the app's session")
+        web.releaseHeld(with: body)
+        XCTAssertTrue(runMain(upTo: 8) { tasks.allSatisfy { $0.state == .completed } }, "the held request did not complete")
         var done = false
         coordinator.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": ["", ["version", "?"]]]) { _ in
             DispatchQueue.main.async { done = true }
@@ -290,8 +309,7 @@ final class ResetEndsSessionTests: XCTestCase {
 
         coordinator.endSessionForReset()
         XCTAssertFalse(coordinator.remotePlayPending)
-        web.releaseHeld(with: #"{"result":{"mode":"pause","player_connected":1}}"#)
-        settle(coordinator)
+        releaseHeldAndSettle(coordinator, marker: #""status","-",1"#, with: #"{"result":{"mode":"pause","player_connected":1}}"#)
 
         XCTAssertEqual(coordinator.pendingRecoveryTrigger, .none, "the Play started a recovery after the reset")
         XCTAssertFalse(sessionIsOpen(coordinator), "the Play reconnected after the reset")
@@ -312,14 +330,91 @@ final class ResetEndsSessionTests: XCTestCase {
 
         coordinator.endSessionForReset()
         let mark = web.requestCount
-        web.releaseHeld(with: #"{"result":{"mode":"play","playlist_cur_index":3,"time":1}}"#)
-        settle(coordinator)
+        releaseHeldAndSettle(coordinator, marker: #""status",0,"#, with: #"{"result":{"mode":"play","playlist_cur_index":3,"time":1}}"#)
 
         recoveryKeys.forEach { XCTAssertNil(UserDefaults.standard.object(forKey: $0), $0) }
         XCTAssertEqual(coordinator.pendingRecoveryTrigger, .none)
         XCTAssertFalse(sessionIsOpen(coordinator))
         XCTAssertEqual(web.requests(since: mark).filter { $0.contains("jump") || $0.contains("pause") }, [],
                        "the correction sent commands after the reset")
+    }
+
+    /// A pause LMS never confirmed holds the next unpause and is sent again.
+    /// After a reset that would be the new server's unpause.
+    func testAnUnconfirmedUserPauseDoesNotReachTheNextSession() throws {
+        let coordinator = try openSession()
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertTrue(coordinator.holdUnpauseForPendingUserPause(),
+                      "precondition: an unpause now is held and answered with a pause")
+        // That pause belongs to the old session: let it arrive before the reset.
+        XCTAssertTrue(runMain(upTo: 5) { self.web.requests(since: 0).contains { $0.contains(#""pause""#) } })
+
+        coordinator.endSessionForReset()
+        try connect(coordinator, expectedConnections: 2)
+        let mark = web.requestCount
+        XCTAssertFalse(coordinator.holdUnpauseForPendingUserPause(), "the new server's unpause was held for the old pause")
+        // The delayed sends of the old pause (0.5 s) and its retries would be out by now.
+        let wait = Date().addingTimeInterval(0.8)
+        runMain(upTo: 1) { Date() >= wait }
+        XCTAssertEqual(web.requests(since: mark).filter { $0.contains(#""pause""#) }, [], "a pause was sent to the new server")
+    }
+
+    /// A silent (app-open) recovery that sent its jump pauses the stream when
+    /// it starts playing, muted. After a reset that stream is the next
+    /// session's own playback.
+    func testASilentRecoveryDoesNotPauseOrMuteTheNextSession() throws {
+        let coordinator = try openSession()
+        let audio = AudioManager.shared
+        UserDefaults.standard.set(2, forKey: "lyrplay_recovery_index")
+        UserDefaults.standard.set(30.0, forKey: "lyrplay_recovery_position")
+        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        audio.enableSilentRecoveryMode()
+        coordinator.performPlaylistRecovery(shouldPlay: false)
+        XCTAssertTrue(runMain(upTo: 8) { self.web.requests(since: 0).contains { $0.contains("jump") } },
+                      "precondition: the silent recovery sent its jump")
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the silent recovery is armed")
+
+        coordinator.endSessionForReset()
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "the output was left muted")
+
+        try connect(coordinator, expectedConnections: 2)
+        let mark = web.requestCount
+        audio.startPushStreamPlayback(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "wav")
+        XCTAssertTrue(runMain(upTo: 10) { audio.getPlayerState() == "Playing" }, "the new session's stream did not play")
+        // Past the pause on playback start and its 0.5 s fallback.
+        let wait = Date().addingTimeInterval(1.0)
+        runMain(upTo: 2) { Date() >= wait }
+        XCTAssertEqual(web.requests(since: mark).filter { $0.contains(#""pause""#) }, [], "the old recovery paused the new session")
+        XCTAssertEqual(audio.getPlayerState(), "Playing")
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "the new session plays muted")
+    }
+
+    /// A silent recovery still waiting to hear the server goes on waiting on
+    /// the next connection (by design): not across a reset.
+    func testASilentRecoveryWaitingForTheServerEndsWithTheSession() throws {
+        let coordinator = hostCoordinator()
+        coordinator.endSessionForReset()
+        recoveryKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        coordinator.connect()   // connected, but the server says nothing
+        XCTAssertTrue(runMain(upTo: 5) { self.slim.connectionCount == 1 && coordinator.isConnected })
+        UserDefaults.standard.set(2, forKey: "lyrplay_recovery_index")
+        UserDefaults.standard.set(30.0, forKey: "lyrplay_recovery_position")
+        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        coordinator.performPlaylistRecovery(shouldPlay: false)
+        drainMain()
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the silent recovery is waiting")
+
+        coordinator.endSessionForReset()
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+        UserDefaults.standard.set(2, forKey: "lyrplay_recovery_index")
+        UserDefaults.standard.set(30.0, forKey: "lyrplay_recovery_position")
+        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        try connect(coordinator, expectedConnections: 2)   // the server talks: the wait would go on now
+        let wait = Date().addingTimeInterval(SlimProtoCoordinator.serverWaitInterval * 4)
+        runMain(upTo: 3) { Date() >= wait }
+        XCTAssertFalse(web.requests(since: 0).contains { $0.contains("jump") }, "the old recovery jumped on the new session")
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
     }
 
     /// Reset with a paused push stream, then the same server is set up

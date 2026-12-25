@@ -169,6 +169,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         hasRequestedInitialStatus = false
         socketConnectedAt = nil
         socketStale = false
+        socketHost = ""   // no server until the next attempt (socketServer is nil)
         discardHeldEvents()
         os_log(.info, log: logger, "🔌 Connection abandoned - late commands from it are ignored")
     }

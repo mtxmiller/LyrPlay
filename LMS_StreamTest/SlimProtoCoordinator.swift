@@ -839,13 +839,29 @@ class SlimProtoCoordinator: ObservableObject {
         streamConnectionEpoch += 1
         streamRerequest.void()
         audioManager.forgetSupersededStreamOpen()
+        // A playlist recovery under way stands down (as when a user play
+        // takes a silent one over): its server wait, its pause and its
+        // re-sends are for the old session. Nothing stays muted for the next.
+        recoveryGeneration += 1
+        isRecoveryInProgress = false
+        currentRecoveryIsSilent = false
+        silentRecoveryPauseGeneration = nil
+        silentRecoveryWaiting = false
+        awaitingSilentRecoveryUnmute = false
         audioManager.disableSilentRecoveryMode()
         lifeboatRestartMuted = false
-        // Nothing the user asked for is still wanted.
+        // Nothing the user asked for is still wanted: a pause LMS never
+        // confirmed would hold the next server's unpause and be sent again.
         remotePlayIntent = nil
         resumeInPlaceCheck = nil
         userPauseIntent = nil
+        userPausePendingSince = nil
+        commandHandler.isPausedByLockScreen = false
+        resetSlowLinkStateForNewStream()
         sendJSONRPCPlayGeneration += 1
+        // What the disconnect report does for the server's identity (no report follows).
+        serverIdentityProbe.cancel()
+        connectionIdentity = nil
         copyDecisionGeneration += 1
         copyDecisionPending = false
         decodingCopy = nil
@@ -1092,7 +1108,7 @@ class SlimProtoCoordinator: ObservableObject {
     private var silentRecoveryWaiting = false
 
     /// A silent recovery owns the mute: waiting, mid jump, or waiting to pause or unmute.
-    private var silentRecoveryOwnsMute: Bool {
+    var silentRecoveryOwnsMute: Bool {   // not private: tests
         silentRecoveryWaiting
             || (isRecoveryInProgress && currentRecoveryIsSilent)
             || silentRecoveryPauseGeneration != nil
@@ -1379,8 +1395,9 @@ class SlimProtoCoordinator: ObservableObject {
         // The old recoveryQueue hop didn't serialize against main-thread clears, so
         // two near-simultaneous triggers could both pass the guard and interleave
         // (double playlist jump / double mute-unmute). bd LMS_StreamTest-433.3.2
+        let epoch = currentSessionEpoch   // Reset All Settings ends what was queued or waiting
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.currentSessionEpoch == epoch else { return }
 
             // Saved copies ride out a dead command channel: a recovery started
             // by a status that was already in flight would re-seed the clock to
@@ -1436,7 +1453,7 @@ class SlimProtoCoordinator: ObservableObject {
                         self.silentRecoveryWaiting = true
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + Self.serverWaitInterval) { [weak self] in
-                        guard let self = self else { return }
+                        guard let self = self, self.currentSessionEpoch == epoch else { return }
                         // Silent, but another recovery ran meanwhile (an audible one: it
                         // lifted the mute and owns playback now). Restoring paused would
                         // undo it.
@@ -1795,6 +1812,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// Handle pending recovery based on trigger type - called from slimProtoDidConnect()
     /// This is the SINGLE entry point for all recovery scenarios, preventing conflicts
     func handlePendingRecovery() {
+        let epoch = currentSessionEpoch   // the delayed starts below are dropped after Reset All Settings
         let trigger = pendingRecoveryTrigger
         pendingRecoveryTrigger = .none  // Reset immediately to prevent double-execution
 
@@ -1872,7 +1890,8 @@ class SlimProtoCoordinator: ObservableObject {
             if carPlayConnected {
                 os_log(.info, log: logger, "🚗 App open recovery: CarPlay connected - resuming (jump + play, no mute/pause)")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.performPlaylistRecovery(shouldPlay: true)
+                    guard let self = self, self.currentSessionEpoch == epoch else { return }
+                    self.performPlaylistRecovery(shouldPlay: true)
                 }
                 return
             }
@@ -1890,7 +1909,7 @@ class SlimProtoCoordinator: ObservableObject {
             os_log(.info, log: logger, "🔊 Lock screen recovery: playing")
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // A pause meanwhile ended the hold: don't start playing anyway.
                 guard self.outageHoldActive else {
                     os_log(.info, log: self.logger, "🔊 Lock screen recovery: paused meanwhile - not playing")
@@ -1921,7 +1940,7 @@ class SlimProtoCoordinator: ObservableObject {
             let shouldPlay = wasPlayingBeforeDisconnect
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // LMS restarts a known playing client itself right after HELO.
                 // Jumping on top of that collides; let the server's restart run
                 // and the outage-hold watchdog retry if it doesn't produce audio.

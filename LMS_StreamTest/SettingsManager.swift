@@ -1201,7 +1201,7 @@ class SettingsManager: ObservableObject {
         // Offline playback ("Keep Playing Offline"); the view also drops the saved copies
         "Lifeboat", "LifeboatMinutes", "LifeboatFlacVariants",
         // What the app remembers about the old server's queue and sync group
-        Keys.syncGroupID,
+        Keys.syncGroupID, ServerIdentityStore.defaultsKey,
         "lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp",
         "lyrplay_recovery_index_bumped_at", "lyrplay_backgrounded_at",
     ]
