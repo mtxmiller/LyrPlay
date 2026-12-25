@@ -307,7 +307,7 @@ python3 faultproxy.py --web 9021:9020 --slim 3501:3500 --ctl 9098
 # then, with the rig lock:
 export LYRPLAY_LAUNCH_ARGS="-Lifeboat 2 -AudioFormat <integer>2</integer>"
 LYRPLAY_APP_PATH=<this build's .app> LYRPLAY_BASE_APP=<a build from before the per-server folders> \
-    python3 scripts/smoke/two_servers.py H D F L P R B X
+    python3 scripts/smoke/two_servers.py H D F L P R B X U
 ```
 
 H: one LMS at two addresses (direct, then through its proxy) shares one
@@ -333,7 +333,13 @@ the app pointed at one server, the other, and back. B: failover to the other
 LMS and back; Play on the backup continues the backup's song, Play back on
 the primary the primary's. X: one address (a forwarder the script starts on
 this Mac, 127.0.0.1:19031/13531) that leads to lms-test, then lms-test2,
-then lms-test again. The script's docstring has the pass criteria. It switches
+then lms-test again. U: lms-test paused at its place, then reached at an
+address the app has no record of (a forwarder on 127.0.0.1:19032/13532) that
+answers the identity question with 401: no jump goes out while it refuses,
+the position is kept, and once it answers the app restores it there. In R, B
+and X a server gets at most one jump of its own per step (none when the
+paused stream is still on the server, and none on a live foreground).
+The script's docstring has the pass criteria. It switches
 servers by preferences and a relaunch, or by the app's own failover; it leaves
 the app on lms-test direct.
 

@@ -23,6 +23,7 @@ struct RecoveryStoreTests {
         var awaiting = false
         var epoch = 0
         var playback: RecoveryStore.Owner?
+        var configured: Set<ServerEndpoint> = []
 
         /// The server at `address` spoke on a new connection; its web port has been asked.
         func connect(to address: ServerEndpoint) {
@@ -51,7 +52,8 @@ struct RecoveryStoreTests {
 
         var connection: RecoveryStore.Connection {
             RecoveryStore.Connection(owner: owner, settings: settings, connected: connected, answered: answered,
-                                     awaitingAnswer: awaiting, epoch: epoch, playback: playback)
+                                     awaitingAnswer: awaiting, epoch: epoch, playback: playback,
+                                     configured: configured)
         }
     }
 
@@ -131,7 +133,10 @@ struct RecoveryStoreTests {
         #expect(defaults.double(forKey: "lyrplay_recovery_position") == 123.45)
         #expect(defaults.object(forKey: "lyrplay_recovery_timestamp") as? Date == Self.savedAt)
         #expect(defaults.double(forKey: "lyrplay_recovery_index_bumped_at") == 1_800_000_123.5)
-        #expect(defaults.string(forKey: "lyrplay_recovery_owner") == "uuid:d71510ba-4436-4eaa-b612-c536c0fe77e9")
+        // And the store's own value, which says whose it is.
+        let stored = defaults.dictionary(forKey: "lyrplay_recovery_sets")
+        #expect(stored?["current"] as? String == "uuid:d71510ba-4436-4eaa-b612-c536c0fe77e9")
+        #expect((stored?["sets"] as? [String: Any])?.count == 1)
     }
 
     @Test func nothingSavedReadsAsItAlwaysDid() {
@@ -153,10 +158,12 @@ struct RecoveryStoreTests {
         defaults.set(1_800_000_000.0, forKey: "lyrplay_recovery_index_bumped_at")
     }
 
-    @Test func valuesOfAnOlderBuildReadTheSameWithNoOwner() {
+    @Test func valuesOfAnOlderBuildReadTheSameWithNoOwnerBeforeAnythingConnects() {
         defer { cleanUp() }
         saveAsAnOlderBuild()
-        let (_, store) = onLmsTest()
+        let place = Where()
+        place.settings = Self.address
+        let store = makeStore(place)
 
         #expect(store.index().value == 3)
         #expect(store.index().owner == nil)
@@ -164,48 +171,147 @@ struct RecoveryStoreTests {
         #expect(store.position().value == 42.5)
         #expect(store.hasTimestamp().value)
         #expect(store.indexBumpedAt().value == 1_800_000_000.0)
+        // The old keys are as the older build left them.
+        #expect(defaults.integer(forKey: "lyrplay_recovery_index") == 3)
+        #expect(defaults.double(forKey: "lyrplay_recovery_position") == 42.5)
     }
 
-    /// The update itself: whatever an older build saved is used wherever the
-    /// app connects first, as that build would have used it.
-    @Test func aSetWithNoOwnerIsUsedOnWhateverServerTheAppIsOn() {
+    /// The update itself (the App Store build records no owner): what it
+    /// saved is used on the first server the app establishes, as that build
+    /// would have used it, whether or not the web port says which LMS it is.
+    /// From then on it is that server's and no other's (review finding 7).
+    @Test func aSetWithNoOwnerIsTheFirstEstablishedServers() {
         defer { cleanUp() }
         saveAsAnOlderBuild()
         let place = Where()
         let store = makeStore(place)
         place.settings = Self.address2
         #expect(store.resumeUnit().hasTimestamp)
+        #expect(store.resumeUnit().owner == nil)
         place.connect(to: Self.address2)
         #expect(store.resumeUnit().hasTimestamp)
-        place.noAnswer()
+        #expect(store.resumeUnit().owner == .endpoint(Self.address2))
+        place.noAnswer()                                   // a 401: still used
         #expect(store.resumeUnit().hasTimestamp)
+        #expect(!store.hasUndecidedPosition)
         place.answers(as: Self.lmsTest2)
         let unit = store.resumeUnit()
         #expect(unit.index == 3)
         #expect(unit.position == 42.5)
-        #expect(unit.owner == nil)
+        #expect(unit.owner == .server(Self.lmsTest2))
         #expect(store.parkedOwners.isEmpty)
 
-        // It becomes this server's once every value in it was saved here.
-        store.setPosition(50)
-        #expect(store.resumeUnit().owner == nil)
-        store.setIndex(4)
-        store.setTimestamp(Date())
-        #expect(store.resumeUnit().owner == .server(Self.lmsTest2))
+        // Another server does not get it, with one value rewritten or none.
+        place.drop()
+        place.settings = Self.address
+        place.connect(to: Self.address)
+        place.answers(as: Self.lmsTest)
+        #expect(!store.resumeUnit().hasTimestamp)
+        #expect(store.resumeUnit().index == nil)
+        #expect(store.savedSet(for: .server(Self.lmsTest2))?.position == 42.5)
     }
 
-    @Test func aValueChangedBehindTheStoreMakesTheSetOneOfNoOwner() {
+    /// A downgrade and a second update: the older build saved on whatever
+    /// server it was on. What the old keys hold is its set, whole, with no
+    /// owner; the set this build had kept stays its server's.
+    @Test func valuesAnOlderBuildWroteSinceAreASetOfNoOwner() {
         defer { cleanUp() }
-        let (_, store) = onLmsTest()
+        let (place, store) = onLmsTest()
         save(store, index: 3, position: 42.5)
-        // A downgrade: the older build saves a position, on whatever server it is on.
+        place.drop()
+        place.owner = nil                                  // a new launch: no session yet
         defaults.set(4, forKey: "lyrplay_recovery_index")
         defaults.set(17.0, forKey: "lyrplay_recovery_position")
+        let later = makeStore(place)
 
-        #expect(store.index().value == 4)
-        #expect(store.index().owner == nil)
-        #expect(store.position().value == 17.0)
-        #expect(store.resumeUnit().owner == nil)
+        #expect(later.index().value == 4)
+        #expect(later.index().owner == nil)
+        #expect(later.position().value == 17.0)
+        #expect(later.resumeUnit().owner == nil)
+        let kept = later.savedSet(for: .server(Self.lmsTest))
+        #expect(kept?.index == 3)
+        #expect(kept?.position == 42.5)
+    }
+
+    /// The builds of parts 2 and 3 kept an owner per value. Values of
+    /// different servers are different servers' sets: never one position
+    /// (review finding 7).
+    @Test func valuesRecordedForDifferentServersAreNeverOnePosition() {
+        defer { cleanUp() }
+        defaults.set(3, forKey: "lyrplay_recovery_index")
+        defaults.set(["owner": "uuid:\(Self.lmsTest.uuid)", "value": 3], forKey: "lyrplay_recovery_index_owner")
+        defaults.set(42.5, forKey: "lyrplay_recovery_position")
+        defaults.set(["owner": "uuid:\(Self.lmsTest2.uuid)", "value": 42.5], forKey: "lyrplay_recovery_position_owner")
+        defaults.set(Self.savedAt, forKey: "lyrplay_recovery_timestamp")
+        defaults.set(["owner": "uuid:\(Self.lmsTest2.uuid)", "value": Self.savedAt], forKey: "lyrplay_recovery_timestamp_owner")
+        let place = Where()
+        place.connect(to: Self.address2)
+        place.answers(as: Self.lmsTest2)
+        let store = makeStore(place)
+
+        let unit = store.resumeUnit()
+        #expect(unit.hasTimestamp)
+        #expect(unit.position == 42.5)
+        #expect(unit.index == nil, "the index of one server is offered with the position of another")
+        #expect(unit.owner == .server(Self.lmsTest2))
+        let other = store.savedSet(for: .server(Self.lmsTest))
+        #expect(other?.index == 3)
+        #expect(other?.hasTimestamp == false)
+        // The old owner keys are gone, and the old keys hold this server's values only.
+        #expect(defaults.object(forKey: "lyrplay_recovery_index_owner") == nil)
+        #expect(defaults.object(forKey: "lyrplay_recovery_index") == nil)
+
+        // A value with a record next to one without: two sets as well.
+        cleanUp()
+        defaults.set(5, forKey: "lyrplay_recovery_index")
+        defaults.set(["owner": "uuid:\(Self.lmsTest.uuid)", "value": 5], forKey: "lyrplay_recovery_index_owner")
+        defaults.set(9.0, forKey: "lyrplay_recovery_position")     // an older build wrote it since
+        defaults.set(["owner": "uuid:\(Self.lmsTest.uuid)", "value": 8.0], forKey: "lyrplay_recovery_position_owner")
+        defaults.set(Self.savedAt, forKey: "lyrplay_recovery_timestamp")
+        let offline = Where()
+        let second = makeStore(offline)
+        #expect(second.resumeUnit().position == 9.0)
+        #expect(second.resumeUnit().index == nil)
+        #expect(second.resumeUnit().owner == nil)
+        #expect(second.savedSet(for: .server(Self.lmsTest))?.index == 5)
+    }
+
+    /// The old keys are a copy written after the store's own value. A copy
+    /// cut short (the app was killed between two writes) is finished at the
+    /// next use, and is not taken for an older build's set.
+    @Test func aCopyLeftHalfWrittenIsFinishedNotTakenForAnOlderBuilds() {
+        defer { cleanUp() }
+        let (place, store) = onLmsTest()
+        save(store, index: 3, position: 42.5)
+        store.setPosition(50)
+        defaults.set(42.5, forKey: "lyrplay_recovery_position")   // the copy of the last write never landed
+
+        let later = makeStore(place)
+        #expect(later.position().value == 50)
+        #expect(later.position().owner == .server(Self.lmsTest))
+        #expect(later.index().value == 3)
+        #expect(defaults.double(forKey: "lyrplay_recovery_position") == 50)
+    }
+
+    /// A change of server is one write: the store's value names every set
+    /// and the current one together.
+    @Test func aChangeOfServerIsStoredAsOneValue() {
+        defer { cleanUp() }
+        let (place, store) = onLmsTest()
+        save(store, index: 3, position: 42.5)
+        place.drop()
+        place.settings = Self.address2
+        place.connect(to: Self.address2)
+        place.answers(as: Self.lmsTest2)
+        save(store, index: 1, position: 10)
+
+        let stored = defaults.dictionary(forKey: "lyrplay_recovery_sets")
+        let sets = stored?["sets"] as? [String: [String: Any]]
+        #expect(stored?["current"] as? String == "uuid:\(Self.lmsTest2.uuid)")
+        #expect(sets?["uuid:\(Self.lmsTest.uuid)"]?["position"] as? Double == 42.5)
+        #expect(sets?["uuid:\(Self.lmsTest2.uuid)"]?["position"] as? Double == 10)
+        #expect(defaults.object(forKey: "lyrplay_recovery_parked") == nil)
+        #expect(defaults.object(forKey: "lyrplay_recovery_owner") == nil)
     }
 
     // MARK: - Owner
@@ -302,7 +408,7 @@ struct RecoveryStoreTests {
             "lyrplay_recovery_index_bumped_at", "lyrplay_backgrounded_at",
             "lyrplay_recovery_index_owner", "lyrplay_recovery_position_owner", "lyrplay_recovery_timestamp_owner",
             "lyrplay_recovery_index_bumped_at_owner",
-            "lyrplay_recovery_owner", "lyrplay_recovery_parked",
+            "lyrplay_recovery_owner", "lyrplay_recovery_parked", "lyrplay_recovery_sets",
         ])
     }
 
@@ -498,13 +604,41 @@ struct RecoveryStoreTests {
         #expect(store.resumeUnit().hasTimestamp)           // nothing can be asked: stays
         place.connect(to: Self.address2)
         #expect(store.resumeUnit().hasTimestamp)           // asked: stays while the answer is awaited
+        #expect(!store.hasUndecidedPosition)
         place.noAnswer()
-        #expect(!store.resumeUnit().hasTimestamp)
+        #expect(!store.resumeUnit().hasTimestamp)          // no blind jump
         #expect(store.parkedOwners == [.server(Self.lmsTest)])   // kept, not deleted
+        // But it is not forgotten: it may be this server's (review finding 1).
+        #expect(store.hasUndecidedPosition)
+        #expect(store.hasPositionToRestore)
+        // A new launch with only that: there is something to restore.
+        let launched = Where()
+        launched.settings = Self.address2
+        let later = makeStore(launched)
+        #expect(later.hasPositionToRestore)
+        #expect(later.resumeUnit().hasTimestamp)
+        // The web port says which LMS it is.
         place.answers(as: Self.lmsTest)
         #expect(store.resumeUnit().index == 3)
         #expect(store.resumeUnit().position == 42.5)
         #expect(store.parkedOwners.isEmpty)
+        #expect(!store.hasUndecidedPosition)
+    }
+
+    /// The same, and it turns out to be another LMS: nothing was undecided after all.
+    @Test func anUndecidedPositionOfAnotherServerIsNotThisOnes() {
+        defer { cleanUp() }
+        let (place, store) = onLmsTest()
+        save(store, index: 3, position: 42.5)
+        place.drop()
+        place.settings = Self.address2
+        place.connect(to: Self.address2)
+        place.noAnswer()
+        #expect(store.hasUndecidedPosition)
+        place.answers(as: Self.lmsTest2)
+        #expect(!store.hasUndecidedPosition)
+        #expect(!store.hasPositionToRestore)
+        #expect(store.savedSet(for: .server(Self.lmsTest))?.position == 42.5)
     }
 
     // MARK: - Two servers
@@ -600,12 +734,18 @@ struct RecoveryStoreTests {
         #expect(book.noteAnswer(Self.lmsTest2, at: Self.address))
         place.answers(as: Self.lmsTest2)
         // The jump's bookkeeping is refused, and nothing of it is written here.
-        #expect(!store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation))
+        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
+                                 revision: unit.revision) == .serverChanged)
         #expect(store.resumeUnit().index == nil)
         // What was saved on this connection is this server's.
         #expect(store.resumeUnit().position == 44)
+        #expect(store.resumeUnit().hasTimestamp)
         #expect(store.resumeUnit().owner == .server(Self.lmsTest2))
         #expect(store.parkedOwners == [.server(Self.lmsTest)])
+        let kept = store.savedSet(for: .server(Self.lmsTest))
+        #expect(kept?.index == 3)
+        #expect(kept?.position == 42.5)
+        #expect(kept?.hasTimestamp == true)
 
         // lms-test's own position is as it was before this connection.
         place.drop()
@@ -615,12 +755,106 @@ struct RecoveryStoreTests {
         #expect(store.resumeUnit().position == 42.5)
     }
 
+    /// Review finding 4: what was written on the new connection is told
+    /// from what was there by where it was written, not by its value. The
+    /// other LMS happens to be on the same track at the same second.
+    @Test func equalValuesWrittenOnTheNewConnectionAreTheNewServers() {
+        defer { cleanUp() }
+        let (place, store) = onLmsTest()
+        save(store, index: 3, position: 42.5)
+
+        place.drop()
+        place.connect(to: Self.address)
+        place.noAnswer()
+        #expect(store.resumeUnit().index == 3)             // used on what is recorded for the address
+        store.setIndex(3)
+        store.setPosition(42.5)
+        #expect(book.noteAnswer(Self.lmsTest2, at: Self.address))
+        place.answers(as: Self.lmsTest2)
+
+        let here = store.resumeUnit()
+        #expect(here.owner == .server(Self.lmsTest2))
+        #expect(here.index == 3, "what was written on this connection was taken for the old server's")
+        #expect(here.position == 42.5)
+        #expect(!here.hasTimestamp)                        // no timestamp was written here
+        let kept = store.savedSet(for: .server(Self.lmsTest))
+        #expect(kept?.index == 3)
+        #expect(kept?.position == 42.5)
+        #expect(kept?.hasTimestamp == true)
+    }
+
+    /// The jump's answer arrived BEFORE the web port said it is another LMS:
+    /// the position it used up is given back to the server it was saved for,
+    /// and the index it wrote is the answering server's.
+    @Test func aJumpThatLandedBeforeTheAnswerDoesNotUseUpTheOldServersPosition() {
+        defer { cleanUp() }
+        let (place, store) = onLmsTest()
+        save(store, index: 3, position: 42.5)
+        place.drop()
+        place.connect(to: Self.address)
+        place.noAnswer()
+        let unit = store.resumeUnit()
+        #expect(store.jumpLanded(at: 5, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
+                                 revision: unit.revision) == .used)
+        #expect(!store.resumeUnit().hasTimestamp)
+
+        #expect(book.noteAnswer(Self.lmsTest2, at: Self.address))
+        place.answers(as: Self.lmsTest2)
+        #expect(store.resumeUnit().owner == .server(Self.lmsTest2))
+        #expect(store.resumeUnit().index == 5)
+        #expect(!store.resumeUnit().hasTimestamp)
+        let kept = store.savedSet(for: .server(Self.lmsTest))
+        #expect(kept?.index == 3)
+        #expect(kept?.position == 42.5)
+        #expect(kept?.hasTimestamp == true, "a jump that went to another LMS used up this one's position")
+    }
+
+    /// The same connection, and the answer is the recorded LMS after all:
+    /// what was written is its own, nothing moves.
+    @Test func provisionalWritesStayWhenTheAnswerIsTheRecordedServer() {
+        defer { cleanUp() }
+        let (place, store) = onLmsTest()
+        save(store, index: 3, position: 42.5)
+        let generation = store.generation
+        place.drop()
+        place.connect(to: Self.address)
+        store.setPosition(44)
+        store.setIndex(4)
+        place.answers(as: Self.lmsTest)
+        #expect(store.resumeUnit().index == 4)
+        #expect(store.resumeUnit().position == 44)
+        #expect(store.resumeUnit().hasTimestamp)
+        #expect(store.generation == generation)
+        #expect(store.parkedOwners.isEmpty)
+    }
+
+    /// Review finding 8: the jump's answer comes late, after the position
+    /// was saved again (paused later, a disconnect save). The newer save stays.
+    @Test func aJumpThatLandsLateLeavesANewerSave() {
+        defer { cleanUp() }
+        let (_, store) = onLmsTest()
+        save(store, index: 3, position: 42.5)
+        let unit = store.resumeUnit()
+        let sent = Date().timeIntervalSince1970
+        store.setPosition(140)
+        store.setTimestamp(Date())
+        #expect(store.jumpLanded(at: 3, sentAt: sent, generation: unit.generation, revision: unit.revision) == .savedSince)
+        #expect(store.hasTimestamp().value, "the newer save was cleared by the older jump's answer")
+        #expect(store.position().value == 140)
+        // The 1 Hz position alone is not a save: the jump still uses its own up.
+        let again = store.resumeUnit()
+        store.setPosition(141)
+        #expect(store.jumpLanded(at: 3, sentAt: sent, generation: again.generation, revision: again.revision) == .used)
+        #expect(!store.hasTimestamp().value)
+    }
+
     @Test func aJumpThatLandedUsesUpThePositionAndKeepsTheIndex() {
         defer { cleanUp() }
         let (_, store) = onLmsTest()
         save(store, index: 3, position: 42.5)
         let unit = store.resumeUnit()
-        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation))
+        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970, generation: unit.generation,
+                                 revision: unit.revision) == .used)
         #expect(store.index().value == 3)
         #expect(store.index().owner == .server(Self.lmsTest))
         #expect(!store.hasTimestamp().value)
@@ -630,7 +864,8 @@ struct RecoveryStoreTests {
         save(store, index: 3, position: 42.5)
         store.setIndex(4)
         store.setIndexBumpedAt(Date().timeIntervalSince1970)
-        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970 - 5, generation: store.generation))
+        #expect(store.jumpLanded(at: 3, sentAt: Date().timeIntervalSince1970 - 5, generation: store.generation,
+                                 revision: store.resumeUnit().revision) == .used)
         #expect(store.index().value == 4)
     }
 
@@ -688,9 +923,12 @@ struct RecoveryStoreTests {
         #expect(store.resumeUnit().position == 88.25)
     }
 
-    @Test func aWriteFromAnotherThreadWithoutAnOwnerJoinsTheLiveSet() {
+    /// A save from another thread that took no owner (a route-change
+    /// notification) is made on the main thread, where the session's
+    /// server is known: it never just joins whatever set is current.
+    @Test func aWriteFromAnotherThreadWithoutAnOwnerIsMadeOnMainForTheSessionsServer() async throws {
         defer { cleanUp() }
-        let (_, store) = onLmsTest()
+        let (place, store) = onLmsTest()
         save(store, index: 3, position: 42.5)
 
         final class Taken { var owner: RecoveryStore.OwnerAtStart? }
@@ -701,12 +939,21 @@ struct RecoveryStoreTests {
             store.setPosition(50, owner: taken.owner)
         }
         #expect(offMain(work))
+        #expect(taken.owner?.resolved == false)
+        #expect(store.index().value == 3)      // not yet: it waits for main
+        // Meanwhile the app is on another server.
+        place.drop()
+        place.settings = Self.address2
+        place.connect(to: Self.address2)
+        place.answers(as: Self.lmsTest2)
+        try await Task.sleep(nanoseconds: 100_000_000)
 
-        #expect(taken.owner?.owner == nil)
         #expect(store.index().value == 9)
         #expect(store.position().value == 50)
-        #expect(store.resumeUnit().owner == .server(Self.lmsTest))
-        #expect(store.parkedOwners.isEmpty)
+        #expect(store.resumeUnit().owner == .server(Self.lmsTest2))
+        let kept = store.savedSet(for: .server(Self.lmsTest))
+        #expect(kept?.index == 3)
+        #expect(kept?.position == 42.5)
     }
 
     /// After a switch the old server's song plays on to its end: its
@@ -753,6 +1000,35 @@ struct RecoveryStoreTests {
         #expect(store.resumeUnit().position == 42.5)       // the live set is not one of them
     }
 
+    /// Review finding 9: keeping many servers' positions never costs a
+    /// server in Settings its own, however old, nor the one being restored.
+    @Test func theSetsOfTheServersInSettingsAreNeverTheOnesToGo() {
+        defer { cleanUp() }
+        let (place, store) = onLmsTest()
+        place.configured = [Self.address, Self.address2]
+        save(store, index: 3, position: 42.5)
+        place.drop()
+        place.settings = Self.address2
+        place.connect(to: Self.address2)
+        place.answers(as: Self.lmsTest2)
+        book.record(Self.lmsTest2, for: Self.address2)
+        #expect(!store.hasTimestamp().value)
+        for number in 0..<12 {
+            let other = ServerIdentity(uuid: String(format: "00000000-0000-4000-8000-%012d", number))!
+            store.setPosition(Double(number + 1), owner: RecoveryStore.OwnerAtStart(owner: .server(other)))
+        }
+        #expect(store.parkedOwners.contains(.server(Self.lmsTest)), "the primary's position was evicted")
+        #expect(store.parkedOwners.count == RecoveryStore.maxParked)
+
+        place.drop()
+        place.settings = Self.address
+        place.connect(to: Self.address)
+        place.answers(as: Self.lmsTest)
+        #expect(store.resumeUnit().index == 3)
+        #expect(store.resumeUnit().position == 42.5)
+        #expect(store.parkedOwners.count <= RecoveryStore.maxParked)
+    }
+
     // MARK: - Reset All Settings
 
     @Test func nothingIsWrittenBetweenAResetAndTheNextConnect() {
@@ -775,7 +1051,7 @@ struct RecoveryStoreTests {
         store.setIndexBumpedAt(1)
         let late = { store.setPosition(88, owner: owner) }
         #expect(offMain(late))
-        #expect(!store.jumpLanded(at: 3, sentAt: 0, generation: before.generation))
+        #expect(store.jumpLanded(at: 3, sentAt: 0, generation: before.generation, revision: before.revision) == .serverChanged)
         for key in RecoveryStore.allDefaultsKeys {
             #expect(defaults.object(forKey: key) == nil, "\(key) was written after the reset")
         }

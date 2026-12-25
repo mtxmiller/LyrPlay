@@ -100,7 +100,9 @@ def terminate():
 
 
 RECOVERY_KEYS = ["lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp",
-                 "lyrplay_recovery_index_bumped_at", "lyrplay_recovery_owner", "lyrplay_recovery_parked"]
+                 "lyrplay_recovery_index_bumped_at", "lyrplay_recovery_sets",
+                 # written by earlier builds of this branch:
+                 "lyrplay_recovery_owner", "lyrplay_recovery_parked"]
 
 
 def forget_positions():
@@ -657,13 +659,34 @@ def jumped_to_own(server, place, since, what):
         raise CheckFailed(f"{what}: the app did not jump to {server.name}'s own saved place: {jumps}")
 
 
+def no_jumps(since, what):
+    """No recovery jump at all since `since`: nothing needed restoring."""
+    jumps = jumps_logged(since)
+    note(f"{what}: recovery jumps {jumps}")
+    if jumps:
+        raise CheckFailed(f"{what}: the app jumped though nothing needed restoring: {jumps}")
+
+
+NO_RECOVERY_NEEDED = "paused stream still on the server - no recovery needed"
+
+
 def only_own_jumps(server, place, since, what):
-    """Whatever recovery jumps there were since `since` went to `server`'s own place.
-    (Paused, a reconnect keeps LMS's session and needs none.)"""
+    """What the app did about its saved place since `since`, and that it did
+    something: either it jumped, once, to `server`'s own place, or it found
+    LMS still holding its paused stream (a reconnect keeps LMS's session)
+    and said so. No jump and no such decision is a failure: the check would
+    otherwise pass on an app that never looked."""
     jumps = jumps_logged(since)
     note(f"{what}: recovery jumps {jumps}")
     if any(j[0] != place["index"] or abs(j[1] - place["time"]) > 4 for j in jumps):
         raise CheckFailed(f"{what}: a jump went somewhere else than {server.name}'s own place: {jumps}")
+    if len(jumps) > 1:
+        raise CheckFailed(f"{what}: more than one recovery jump: {jumps}")
+    if not jumps:
+        decided = log_lines(since, NO_RECOVERY_NEEDED)
+        if not decided:
+            raise CheckFailed(f"{what}: no recovery jump, and the app never decided that none was needed")
+        note(f"{what}: no jump needed ({len(decided)}x '{NO_RECOVERY_NEEDED}')")
 
 
 def freeze_and_open(server, seconds=40):
@@ -709,18 +732,21 @@ def r_position_stays_with_its_server(a, b):
     configure(a.proxied())
     since = time.time()
     launch(a)
-    back = wait_log(since, "its saved position is in use again", timeout=30)
+    back = wait_log(since, "its saved position is the one in use", timeout=30)
     note(back[-1][-100:])
     time.sleep(10)
     no_jump_to(place_b, since, f"launch back on {a.name}")
     jumped_to_own(a, place_a, since, f"launch back on {a.name}")
     still_at(a, place_a, "after the launch")
 
-    # Rule 9, the live path: background and foreground with the connection alive.
+    # Rule 9, the live path: background and foreground with the connection
+    # alive. Nothing needs restoring, so nothing may jump.
+    live = time.time()
     run(["xcrun", "simctl", "launch", SIM, "com.apple.Preferences"])
     time.sleep(8)
     run(["xcrun", "simctl", "launch", SIM, BUNDLE])
     time.sleep(8)
+    no_jumps(live, "after background and foreground (connection alive)")
     still_at(a, place_a, "after background and foreground (connection alive)")
 
     # Rule 9, the other path: suspended until LMS dropped us, then opened.
@@ -804,6 +830,31 @@ class Forwarder:
     CODE = r"""
 import socket, sys, threading
 target = {}
+refuse = [False]
+REFUSAL = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"LMS\"\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+def first_request(client):
+    # The whole first request of a JSON-RPC connection (the app sends one per connection).
+    data = b""
+    client.settimeout(5)
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = client.recv(65536)
+            if not chunk: return data
+            data += chunk
+            if not data.startswith(b"POST /jsonrpc.js"): return data
+        head, _, body = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"): length = int(line.split(b":")[1])
+        while len(body) < length:
+            chunk = client.recv(65536)
+            if not chunk: break
+            body += chunk; data += chunk
+    except OSError:
+        pass
+    finally:
+        client.settimeout(None)
+    return data
 def pipe(a, b):
     try:
         while True:
@@ -821,19 +872,34 @@ def serve(kind, port):
     listener.bind(("127.0.0.1", port)); listener.listen(64)
     while True:
         client, _ = listener.accept()
-        try:
-            upstream = socket.create_connection(target[kind], timeout=10); upstream.settimeout(None)
-        except (OSError, KeyError):
-            client.close(); continue
-        threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
-        threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+        threading.Thread(target=handle, args=(kind, client), daemon=True).start()
+def handle(kind, client):
+    first = b""
+    if kind == "web" and refuse[0]:
+        # The server asks for a login when asked which LMS it is; all else passes.
+        first = first_request(client)
+        if first.startswith(b"POST /jsonrpc.js") and b"serverstatus" in first:
+            try: client.sendall(REFUSAL)
+            except OSError: pass
+            client.close(); return
+    try:
+        upstream = socket.create_connection(target[kind], timeout=10); upstream.settimeout(None)
+        if first: upstream.sendall(first)
+    except (OSError, KeyError):
+        client.close(); return
+    threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
 web, slim = int(sys.argv[1]), int(sys.argv[2])
 for kind, port in (("web", web), ("slim", slim)):
     threading.Thread(target=serve, args=(kind, port), daemon=True).start()
 print("ready", flush=True)
-for line in sys.stdin:   # "host webport slimport"
-    host, w, s = line.split()
-    target["web"], target["slim"] = (host, int(w)), (host, int(s))
+for line in sys.stdin:   # "host webport slimport", or "refuse 1" / "refuse 0"
+    words = line.split()
+    if words[0] == "refuse":
+        refuse[0] = words[1] == "1"
+    else:
+        host, w, s = words
+        target["web"], target["slim"] = (host, int(w)), (host, int(s))
     print("ok", flush=True)
 """
 
@@ -854,6 +920,13 @@ for line in sys.stdin:   # "host webport slimport"
         self.child.stdin.flush()
         if self.child.stdout.readline().strip() != "ok":
             raise CheckFailed("the local forwarder did not take its target")
+
+    def refuse_identity(self, on):
+        """`serverstatus` is answered with a 401 (the server asks for a login); everything else passes."""
+        self.child.stdin.write(f"refuse {1 if on else 0}\n")
+        self.child.stdin.flush()
+        if self.child.stdout.readline().strip() != "ok":
+            raise CheckFailed("the local forwarder did not take the order")
 
     def ports(self):
         return (self.web, self.slim)
@@ -907,6 +980,54 @@ def x_same_address_another_lms(a, b):
         forwarder.stop()
 
 
+def u_unrecorded_address_refuses_then_answers(a, b):
+    """Review round 1, finding 1: the LMS a position was saved for, reached
+    at an address the app has no record of, refusing to say which LMS it is.
+    No blind jump there, and the resume is not lost: the app keeps asking,
+    and restores the position when the server answers."""
+    forwarder = Forwarder(web=19032, slim=13532)   # not scenario X's address: nothing is recorded for this one
+    try:
+        terminate()
+        configure(a.proxied())
+        launch(a)
+        place_a = park(a, 2, 12)
+        terminate()
+
+        forwarder.point_at(a)
+        forwarder.refuse_identity(True)
+        configure(forwarder.ports(), host="127.0.0.1")
+        since = time.time()
+        launch(a)
+        waiting = wait_log(since, "may be this server's, which has not said which LMS it is", timeout=60)
+        note(waiting[-1][-150:])
+        time.sleep(12)
+        no_jumps(since, f"{a.name} at an unrecorded address, refusing to say which LMS it is")
+        still_at(a, place_a, "while the server refuses")
+
+        answered = time.time()
+        forwarder.refuse_identity(False)
+        restored = wait_log(answered, "the saved position is its own - restoring it now", timeout=90)
+        note(restored[-1][-150:])
+        time.sleep(12)
+        jumps = jumps_logged(answered)
+        if len(jumps) != 1:
+            raise CheckFailed(f"expected exactly one recovery jump once the server answered: {jumps}")
+        jumped_to_own(a, place_a, answered, "once the server said which LMS it is")
+        still_at(a, place_a, "after the position was restored")   # paused there: the silent recovery's pause landed
+
+        # And it is used up: opening the app again restores nothing twice.
+        again = time.time()
+        run(["xcrun", "simctl", "launch", SIM, "com.apple.Preferences"])
+        time.sleep(6)
+        run(["xcrun", "simctl", "launch", SIM, BUNDLE])
+        time.sleep(8)
+        no_jumps(again, "opening the app again")
+        still_at(a, place_a, "after opening the app again")
+        terminate()
+    finally:
+        forwarder.stop()
+
+
 SCENARIOS = [
     ("H", "one LMS at two addresses shares the copies", h_one_lms_two_addresses),
     ("D", "another server never plays the first one's copies", d_switch_servers),
@@ -916,6 +1037,8 @@ SCENARIOS = [
     ("R", "the saved position stays with its server", r_position_stays_with_its_server),
     ("B", "failover to another LMS and back keeps the primary's resume point", b_failover_and_back_keeps_resume),
     ("X", "the same address, another LMS: no jump to the first one's place", x_same_address_another_lms),
+    ("U", "an unrecorded address that refuses to say which LMS it is: no blind jump, resume when it answers",
+     u_unrecorded_address_refuses_then_answers),
 ]
 
 

@@ -880,6 +880,7 @@ class SettingsManager: ObservableObject {
                              endpoint: currentLoginEndpoint(for: .primary)) {
                 primaryCredentialsUnreadable = false
                 setDiscardPending(false, for: .primary)
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             }
         case .delete:
             let deleted = keychain.delete(for: .primary)
@@ -899,6 +900,7 @@ class SettingsManager: ObservableObject {
                              endpoint: currentLoginEndpoint(for: .backup)) {
                 backupCredentialsUnreadable = false
                 setDiscardPending(false, for: .backup)
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             }
         case .delete:
             let deleted = keychain.delete(for: .backup)

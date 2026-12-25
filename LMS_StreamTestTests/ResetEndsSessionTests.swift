@@ -864,6 +864,7 @@ final class WebServer {
     private let lock = NSLock()
     private var bodies: [String] = []
     private var holdMarker: String?
+    private var holdSkips = 0
     private var held: [NWConnection] = []
     private var heldBodies: [String] = []
     private var streams = 0
@@ -907,10 +908,12 @@ final class WebServer {
         return held.count
     }
 
-    /// Requests whose body contains `marker` wait for `releaseHeld`.
-    func holdRequests(containing marker: String) {
+    /// Requests whose body contains `marker` wait for `releaseHeld`;
+    /// the first `afterFirst` of them are answered as usual.
+    func holdRequests(containing marker: String, afterFirst: Int = 0) {
         lock.lock()
         holdMarker = marker
+        holdSkips = afterFirst
         lock.unlock()
     }
 
@@ -991,7 +994,11 @@ final class WebServer {
         }
         lock.lock()
         bodies.append(body)
-        let hold = holdMarker.map { body.contains($0) } ?? false
+        var hold = holdMarker.map { body.contains($0) } ?? false
+        if hold, holdSkips > 0 {
+            holdSkips -= 1
+            hold = false
+        }
         if hold {
             held.append(connection)
             heldBodies.append(body)
