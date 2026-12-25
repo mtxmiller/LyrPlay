@@ -641,14 +641,15 @@ def jumps_logged(since):
     after LMS forgot the player, and the next track when LMS never heard
     that one ended)."""
     found = []
-    for line in log_lines(since, "Performing playlist recovery: jump to track"):
-        words = line.split("jump to track", 1)[1].split()
-        found.append((int(words[0]), float(words[2])))
-    for line in log_lines(since, "jumping to where the audio stopped: track"):
-        words = line.split("audio stopped: track", 1)[1].split()
-        found.append((int(words[0]), float(words[2])))
-    for line in log_lines(since, "(still in play, time not moving) - starting track"):
-        found.append((int(line.rsplit("starting track", 1)[1].split()[0]), 0.0))
+    for line in log_lines(since, " track "):   # one read of the log for all three
+        if "Performing playlist recovery: jump to track" in line:
+            words = line.split("jump to track", 1)[1].split()
+            found.append((int(words[0]), float(words[2])))
+        elif "jumping to where the audio stopped: track" in line:
+            words = line.split("audio stopped: track", 1)[1].split()
+            found.append((int(words[0]), float(words[2])))
+        elif "(still in play, time not moving) - starting track" in line:
+            found.append((int(line.rsplit("starting track", 1)[1].split()[0]), 0.0))
     return found
 
 
