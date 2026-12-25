@@ -658,6 +658,13 @@ class SlimProtoConnectionManager {
         stopHealthMonitoring()
     }
 
+    /// Reset All Settings: the connection was closed on purpose and no
+    /// disconnect report follows, so nothing is retried (bd 92bz.11).
+    func sessionEnded() {
+        userInitiatedDisconnection()
+        connectionState = .disconnected
+    }
+
     // MARK: - Reconnection Attempt Management
     func getReconnectionAttempts() -> Int {
         return reconnectionAttempts

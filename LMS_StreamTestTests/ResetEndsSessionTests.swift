@@ -1,0 +1,651 @@
+import XCTest
+import Foundation
+import Network
+import CocoaAsyncSocket
+#if os(tvOS)
+@testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
+
+/// bd 92bz.11: Reset All Settings ends the session. Nothing that was on its
+/// way from the old server (a SlimProto command, a disconnect report, a
+/// JSON-RPC reply, a delayed retry) may act or save anything afterwards, and
+/// the next connection is a new one.
+///
+/// Uses listeners on 127.0.0.1. The shared SettingsManager's server address
+/// is changed in memory only and put back.
+final class ResetEndsSessionTests: XCTestCase {
+
+    private let settings = SettingsManager.shared
+    private var saved: (host: String, slimPort: Int, webPort: Int, https: Bool, active: SettingsManager.ServerType)?
+    private var slim: SlimServer!
+    private var web: WebServer!
+    private let bundleID = Bundle.main.bundleIdentifier ?? "elm.LMS-StreamTest"
+    private var savedDefaults: [String: Any]?
+    private let recoveryKeys = ["lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp"]
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
+        saved = (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort,
+                 settings.serverWebUseHTTPS, settings.currentActiveServer)
+        slim = try SlimServer()
+        web = try WebServer()
+        settings.currentActiveServer = .primary
+        settings.serverHost = "127.0.0.1"
+        settings.serverSlimProtoPort = slim.port
+        settings.serverWebPort = web.port
+        settings.serverWebUseHTTPS = false
+    }
+
+    override func tearDown() {
+        // The host's coordinator must not stay connected to a listener that is going away.
+        AudioManager.shared.slimClient?.endSessionForReset()
+        slim?.stop()
+        web?.stop()
+        if let saved {
+            settings.serverHost = saved.host
+            settings.serverSlimProtoPort = saved.slimPort
+            settings.serverWebPort = saved.webPort
+            settings.serverWebUseHTTPS = saved.https
+            settings.currentActiveServer = saved.active
+        }
+        UserDefaults.standard.setPersistentDomain(savedDefaults ?? [:], forName: bundleID)
+        super.tearDown()
+    }
+
+    // MARK: - Waiting on real conditions
+
+    /// Runs the main run loop (blocks queued to main only run while it does)
+    /// until `done`, at most `seconds`.
+    @discardableResult
+    private func runMain(upTo seconds: TimeInterval, until done: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done() {
+            if Date() >= deadline { return false }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        return true
+    }
+
+    /// Waits WITHOUT running main, so what is queued to main stays queued.
+    private func waitOffMain(upTo seconds: TimeInterval, until done: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done() {
+            if Date() >= deadline { return false }
+            usleep(2_000)
+        }
+        return true
+    }
+
+    /// Everything queued to main before this call has run when it returns.
+    private func drainMain() {
+        var ran = false
+        DispatchQueue.main.async { ran = true }
+        XCTAssertTrue(runMain(upTo: 5) { ran })
+    }
+
+    // MARK: - SlimProto connection
+
+    private final class Recorder: SlimProtoClientDelegate {
+        var connects = 0
+        var disconnects = 0
+        var commands: [String] = []
+        var payloadSizes: [Int] = []
+        func slimProtoDidConnect() { connects += 1 }
+        func slimProtoDidDisconnect(error: Error?) { disconnects += 1 }
+        func slimProtoDidReceiveCommand(_ command: SlimProtoCommand) {
+            commands.append(command.type)
+            payloadSizes.append(command.payload.count)
+        }
+        func slimProtoShouldHeloReconnect() -> Bool { false }
+    }
+
+    private static let servPayload: [UInt8] = [127, 0, 0, 1] + Array("1234567890".utf8)
+
+    private static func frame(_ tag: String, payload: [UInt8]) -> Data {
+        let length = UInt16(4 + payload.count)
+        return Data([UInt8(length >> 8), UInt8(length & 0xff)]) + Data(tag.utf8) + Data(payload)
+    }
+
+    private func connectedClient() throws -> (SlimProtoClient, Recorder) {
+        let client = SlimProtoClient()
+        let recorder = Recorder()
+        client.delegate = recorder
+        client.connect()
+        XCTAssertTrue(runMain(upTo: 5) { recorder.connects == 1 }, "precondition: connected to the local listener")
+        XCTAssertTrue(waitOffMain(upTo: 5) { self.slim.connectionCount == 1 })
+        return (client, recorder)
+    }
+
+    /// A `serv` (it would save a sync group) arrives, then the peer closes.
+    /// Returns once the socket queue has handed BOTH to main, where they
+    /// wait: main has not run since.
+    private func commandAndCloseQueuedToMain() throws -> (SlimProtoClient, Recorder) {
+        let (client, recorder) = try connectedClient()
+        let socket: GCDAsyncSocket = client.socket
+        slim.send(Self.frame("serv", payload: Self.servPayload), thenClose: true)
+        XCTAssertTrue(waitOffMain(upTo: 5) { socket.isDisconnected }, "the peer's close did not arrive")
+        socket.delegateQueue?.sync { }   // its read and disconnect callbacks have run
+        XCTAssertEqual(recorder.commands, [], "precondition: nothing delivered yet")
+        XCTAssertEqual(recorder.disconnects, 0, "precondition: nothing delivered yet")
+        return (client, recorder)
+    }
+
+    func testALateCommandAndDisconnectAreDeliveredNormally() throws {
+        let (_, recorder) = try commandAndCloseQueuedToMain()
+        drainMain()
+        XCTAssertEqual(recorder.commands, ["serv"])
+        XCTAssertEqual(recorder.disconnects, 1)
+    }
+
+    func testAnAbandonedConnectionDeliversNoCommandAndNoDisconnect() throws {
+        let (client, recorder) = try commandAndCloseQueuedToMain()
+        client.abandonConnection()   // the command and the disconnect are already queued
+        drainMain()
+        XCTAssertEqual(recorder.commands, [], "a command received before the reset must not act after it")
+        XCTAssertEqual(recorder.disconnects, 0, "no disconnect report: it would arm a reconnect and a recovery")
+    }
+
+    /// tvOS can reset while the first connect is still under way.
+    func testAbandoningASocketThatIsStillConnecting() {
+        settings.serverHost = "192.0.2.1"   // documentation address: never answers
+        settings.serverSlimProtoPort = 3483
+        let client = SlimProtoClient()
+        let recorder = Recorder()
+        client.delegate = recorder
+        client.connect()
+        let old: GCDAsyncSocket = client.socket
+        client.abandonConnection()
+        XCTAssertTrue(waitOffMain(upTo: 5) { old.isDisconnected })
+        drainMain()
+        XCTAssertEqual(recorder.connects, 0)
+        XCTAssertEqual(recorder.disconnects, 0)
+        // The next connect starts a new attempt instead of keeping the old one.
+        XCTAssertEqual(client.connect(), .started)
+        client.abandonConnection()
+    }
+
+    /// A read callback of the old socket that was already dispatched when the
+    /// reset replaced the socket: its command is dropped…
+    func testACommandFromASocketThatIsNotTheCurrentOneIsDropped() throws {
+        let (client, recorder) = try connectedClient()
+        let body = Self.frame("serv", payload: Self.servPayload).dropFirst(2)
+        client.socket(GCDAsyncSocket(), didRead: Data(body), withTag: 1)
+        drainMain()
+        XCTAssertEqual(recorder.commands, [])
+        client.abandonConnection()
+    }
+
+    /// …and its next read is not put on the new socket, where it would take
+    /// the first bytes of the new server's frame as an old frame's payload.
+    func testAHeaderFromASocketThatIsNotTheCurrentOneLeavesTheCurrentSocketAlone() throws {
+        let (client, recorder) = try connectedClient()
+        // The old socket's header callback: "an 8 byte message follows".
+        client.socket(GCDAsyncSocket(), didRead: Data([0, 8]), withTag: 0)
+        slim.send(Self.frame("serv", payload: Self.servPayload), thenClose: false)
+        XCTAssertTrue(runMain(upTo: 5) { !recorder.commands.isEmpty }, "the frame on the current socket was not delivered")
+        XCTAssertEqual(recorder.commands, ["serv"])
+        XCTAssertEqual(recorder.payloadSizes, [Self.servPayload.count], "the frame was cut by a read that belonged to another socket")
+        client.abandonConnection()
+    }
+
+    // MARK: - The coordinator
+
+    /// The test host's own coordinator. A host that was never set up has
+    /// none (the configured ContentView makes it): then one is made and
+    /// registered the way ContentView does, so the app would reuse it. Never
+    /// a second one.
+    private func hostCoordinator() -> SlimProtoCoordinator {
+        if let existing = AudioManager.shared.slimClient { return existing }
+        let made = SlimProtoCoordinator(audioManager: AudioManager.shared)
+        AudioManager.shared.setSlimClient(made)
+        return made
+    }
+
+    /// A fresh session with the local listeners: connected, and heard from
+    /// the server (so the connection counts as live).
+    private func openSession() throws -> SlimProtoCoordinator {
+        let coordinator = hostCoordinator()
+        coordinator.endSessionForReset()   // whatever the host was doing
+        UserDefaults.standard.removeObject(forKey: "SyncGroupID")
+        UserDefaults.standard.removeObject(forKey: "SeamlessReconnect")
+        recoveryKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        try connect(coordinator, expectedConnections: 1)
+        return coordinator
+    }
+
+    private func connect(_ coordinator: SlimProtoCoordinator, expectedConnections: Int) throws {
+        coordinator.connect()
+        XCTAssertTrue(runMain(upTo: 5) { self.slim.connectionCount == expectedConnections && coordinator.isConnected },
+                      "precondition: the coordinator connected to the local listener")
+        XCTAssertTrue(runMain(upTo: 5) { self.slim.helo(ofConnection: expectedConnections - 1) != nil }, "no HELO")
+        slim.send(Self.frame("vers", payload: Array("9.0.0".utf8)), thenClose: false)
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.connectionIsLive }, "precondition: the connection is live")
+        var open = false
+        coordinator.whileSessionOpen { open = true }
+        XCTAssertTrue(open, "precondition: a connect opens the session")
+    }
+
+    private func sessionIsOpen(_ coordinator: SlimProtoCoordinator) -> Bool {
+        var open = false
+        coordinator.whileSessionOpen { open = true }
+        return open
+    }
+
+    /// The app's requests the server is holding, as the client sees them.
+    private func heldTasks(containing marker: String) -> [URLSessionTask] {
+        var found: [URLSessionTask] = []
+        let listed = DispatchSemaphore(value: 0)
+        URLSession.lms.getAllTasks { tasks in
+            found = tasks.filter { task in
+                task.originalRequest?.httpBody.map { String(decoding: $0, as: UTF8.self).contains(marker) } ?? false
+            }
+            listed.signal()
+        }
+        XCTAssertEqual(listed.wait(timeout: .now() + 5), .success)
+        return found
+    }
+
+    /// Answers the held requests and returns once the app has handled the
+    /// answers: each held request has completed on the client, the session's
+    /// (serial) delegate queue has passed their completion handlers (a
+    /// request made after them has run its own), and main has drained.
+    private func releaseHeldAndSettle(_ coordinator: SlimProtoCoordinator, marker: String, with body: String) {
+        let tasks = heldTasks(containing: marker)
+        XCTAssertFalse(tasks.isEmpty, "precondition: the held request is a running task of the app's session")
+        web.releaseHeld(with: body)
+        XCTAssertTrue(runMain(upTo: 8) { tasks.allSatisfy { $0.state == .completed } }, "the held request did not complete")
+        var done = false
+        coordinator.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": ["", ["version", "?"]]]) { _ in
+            DispatchQueue.main.async { done = true }
+        }
+        XCTAssertTrue(runMain(upTo: 8) { done }, "the settling request was not answered")
+        drainMain()
+    }
+
+    func testRepliesFromAnEndedSessionAreDroppedAndSaveNothing() throws {
+        let coordinator = try openSession()
+
+        func statusReply(endSessionFirst: Bool) -> [String: Any]? {
+            web.holdRequests(containing: #""status","-",1"#)
+            var reply: [String: Any]?
+            coordinator.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": ["", ["status", "-", 1]]]) { answer in
+                DispatchQueue.main.async { reply = answer }
+            }
+            XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount == 1 }, "the request did not reach the server")
+            if endSessionFirst { coordinator.endSessionForReset() }
+            web.releaseHeld(with: #"{"result":{"playlist_cur_index":7,"mode":"play"}}"#)
+            XCTAssertTrue(runMain(upTo: 8) { reply != nil }, "no completion")
+            return reply
+        }
+
+        // An open session: the reply arrives.
+        let normal = statusReply(endSessionFirst: false)
+        XCTAssertEqual((normal?["result"] as? [String: Any])?["playlist_cur_index"] as? Int, 7,
+                       "precondition: a reply in the same session is delivered")
+
+        // The reset: the reply to a request already at the server is reported as failed…
+        let late = statusReply(endSessionFirst: true)
+        XCTAssertEqual(late?.isEmpty, true, "a reply from before the reset must not be delivered: \(String(describing: late))")
+
+        // …and nothing can save a position until the next connect.
+        coordinator.setRecoveryIndexFromServer(7)
+        XCTAssertFalse(sessionIsOpen(coordinator))
+        XCTAssertNil(UserDefaults.standard.object(forKey: "lyrplay_recovery_index"))
+        XCTAssertFalse(coordinator.isConnected, "the connection is closed, not left to a later disconnect")
+        XCTAssertEqual(coordinator.pendingRecoveryTrigger, .none)
+    }
+
+    /// A remote Play asks LMS how to resume and takes a failed answer as
+    /// "recover": reconnect, recovery trigger, outage hold.
+    func testARemotePlayStillBeingDecidedStartsNothingAfterTheReset() throws {
+        let coordinator = try openSession()
+        web.holdRequests(containing: #""status","-",1"#)
+        coordinator.sendLockScreenCommand("play")
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount == 1 }, "the remote Play did not ask the server")
+        XCTAssertTrue(coordinator.remotePlayPending, "precondition: the Play is waiting for the answer")
+
+        coordinator.endSessionForReset()
+        XCTAssertFalse(coordinator.remotePlayPending)
+        releaseHeldAndSettle(coordinator, marker: #""status","-",1"#, with: #"{"result":{"mode":"pause","player_connected":1}}"#)
+
+        XCTAssertEqual(coordinator.pendingRecoveryTrigger, .none, "the Play started a recovery after the reset")
+        XCTAssertFalse(sessionIsOpen(coordinator), "the Play reconnected after the reset")
+        XCTAssertEqual(coordinator.connectionState, "Disconnected")
+        XCTAssertEqual(slim.connectionCount, 1)
+        recoveryKeys.forEach { XCTAssertNil(UserDefaults.standard.object(forKey: $0), $0) }
+    }
+
+    /// Paused offline, the forgotten-restart correction goes on without an
+    /// answer from LMS: it saves a position and starts a silent recovery.
+    func testAForgottenRestartCorrectionWritesNothingAfterTheReset() throws {
+        let coordinator = try openSession()
+        web.holdRequests(containing: #""status",0,"#)
+        coordinator.reconnectTarget = SlimProtoCoordinator.RecoveryTarget(index: 3, position: 42)
+        coordinator.lifeboatPausedLocally = true
+        coordinator.correctForgottenRestart()
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount == 1 }, "the correction did not ask the server")
+
+        coordinator.endSessionForReset()
+        let mark = web.requestCount
+        releaseHeldAndSettle(coordinator, marker: #""status",0,"#, with: #"{"result":{"mode":"play","playlist_cur_index":3,"time":1}}"#)
+
+        recoveryKeys.forEach { XCTAssertNil(UserDefaults.standard.object(forKey: $0), $0) }
+        XCTAssertEqual(coordinator.pendingRecoveryTrigger, .none)
+        XCTAssertFalse(sessionIsOpen(coordinator))
+        XCTAssertEqual(web.requests(since: mark).filter { $0.contains("jump") || $0.contains("pause") }, [],
+                       "the correction sent commands after the reset")
+    }
+
+    /// A pause LMS never confirmed holds the next unpause and is sent again.
+    /// After a reset that would be the new server's unpause.
+    func testAnUnconfirmedUserPauseDoesNotReachTheNextSession() throws {
+        let coordinator = try openSession()
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertTrue(coordinator.holdUnpauseForPendingUserPause(),
+                      "precondition: an unpause now is held and answered with a pause")
+        // That pause belongs to the old session: let it arrive before the reset.
+        XCTAssertTrue(runMain(upTo: 5) { self.web.requests(since: 0).contains { $0.contains(#""pause""#) } })
+
+        coordinator.endSessionForReset()
+        try connect(coordinator, expectedConnections: 2)
+        let mark = web.requestCount
+        XCTAssertFalse(coordinator.holdUnpauseForPendingUserPause(), "the new server's unpause was held for the old pause")
+        // The delayed sends of the old pause (0.5 s) and its retries would be out by now.
+        let wait = Date().addingTimeInterval(0.8)
+        runMain(upTo: 1) { Date() >= wait }
+        XCTAssertEqual(web.requests(since: mark).filter { $0.contains(#""pause""#) }, [], "a pause was sent to the new server")
+    }
+
+    /// A silent (app-open) recovery that sent its jump pauses the stream when
+    /// it starts playing, muted. After a reset that stream is the next
+    /// session's own playback.
+    func testASilentRecoveryDoesNotPauseOrMuteTheNextSession() throws {
+        let coordinator = try openSession()
+        let audio = AudioManager.shared
+        UserDefaults.standard.set(2, forKey: "lyrplay_recovery_index")
+        UserDefaults.standard.set(30.0, forKey: "lyrplay_recovery_position")
+        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        audio.enableSilentRecoveryMode()
+        coordinator.performPlaylistRecovery(shouldPlay: false)
+        XCTAssertTrue(runMain(upTo: 8) { self.web.requests(since: 0).contains { $0.contains("jump") } },
+                      "precondition: the silent recovery sent its jump")
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the silent recovery is armed")
+
+        coordinator.endSessionForReset()
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "the output was left muted")
+
+        try connect(coordinator, expectedConnections: 2)
+        let mark = web.requestCount
+        audio.startPushStreamPlayback(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "wav")
+        XCTAssertTrue(runMain(upTo: 10) { audio.getPlayerState() == "Playing" }, "the new session's stream did not play")
+        // Past the pause on playback start and its 0.5 s fallback.
+        let wait = Date().addingTimeInterval(1.0)
+        runMain(upTo: 2) { Date() >= wait }
+        XCTAssertEqual(web.requests(since: mark).filter { $0.contains(#""pause""#) }, [], "the old recovery paused the new session")
+        XCTAssertEqual(audio.getPlayerState(), "Playing")
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "the new session plays muted")
+    }
+
+    /// A silent recovery still waiting to hear the server goes on waiting on
+    /// the next connection (by design): not across a reset.
+    func testASilentRecoveryWaitingForTheServerEndsWithTheSession() throws {
+        let coordinator = hostCoordinator()
+        coordinator.endSessionForReset()
+        recoveryKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        coordinator.connect()   // connected, but the server says nothing
+        XCTAssertTrue(runMain(upTo: 5) { self.slim.connectionCount == 1 && coordinator.isConnected })
+        UserDefaults.standard.set(2, forKey: "lyrplay_recovery_index")
+        UserDefaults.standard.set(30.0, forKey: "lyrplay_recovery_position")
+        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        coordinator.performPlaylistRecovery(shouldPlay: false)
+        drainMain()
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the silent recovery is waiting")
+
+        coordinator.endSessionForReset()
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+        UserDefaults.standard.set(2, forKey: "lyrplay_recovery_index")
+        UserDefaults.standard.set(30.0, forKey: "lyrplay_recovery_position")
+        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        try connect(coordinator, expectedConnections: 2)   // the server talks: the wait would go on now
+        let wait = Date().addingTimeInterval(SlimProtoCoordinator.serverWaitInterval * 4)
+        runMain(upTo: 3) { Date() >= wait }
+        XCTAssertFalse(web.requests(since: 0).contains { $0.contains("jump") }, "the old recovery jumped on the new session")
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+    }
+
+    /// Reset with a paused push stream, then the same server is set up
+    /// again: that connection must not say "reconnect" (LMS would skip its
+    /// stop and restart handling and an unpause would resume the old buffer).
+    func testTheNextHeloAfterAResetIsAPlainOne() throws {
+        let coordinator = try openSession()
+        let audio = AudioManager.shared
+        audio.startPushStreamPlayback(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "wav")
+        XCTAssertTrue(runMain(upTo: 10) { audio.getPlayerState() == "Playing" },
+                      "precondition: the push stream plays (state \(audio.getPlayerState()))")
+        audio.pause()
+        XCTAssertTrue(runMain(upTo: 5) { audio.getPlayerState() == "Paused" })
+        XCTAssertTrue(audio.hasPushStream())
+        XCTAssertEqual(coordinator.sessionServer, "127.0.0.1:\(slim.port)")
+        XCTAssertTrue(coordinator.slimProtoShouldHeloReconnect(),
+                      "precondition: a reconnect now would say so (same server, paused stream)")
+
+        coordinator.endSessionForReset()
+        XCTAssertFalse(audio.hasPushStream(), "a paused push stream was left: an unpause would resume it")
+        XCTAssertNil(coordinator.sessionServer)
+        XCTAssertFalse(coordinator.slimProtoShouldHeloReconnect())
+
+        // Setting up the same server again.
+        try connect(coordinator, expectedConnections: 2)
+        let helo = try XCTUnwrap(slim.helo(ofConnection: 1))
+        XCTAssertEqual(String(decoding: helo.prefix(4), as: UTF8.self), "HELO")
+        XCTAssertEqual(helo[32] & 0x40, 0, "the HELO after a reset has the reconnect bit (0x4000) set")
+    }
+}
+
+// MARK: - Local servers
+
+/// Accepts SlimProto connections and keeps what each one sent.
+private final class SlimServer {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "ResetEndsSessionTests.slim")
+    private let lock = NSLock()
+    private var connections: [NWConnection] = []
+    private var received: [Data] = []
+
+    init() throws {
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self = self else { return }
+            self.lock.lock()
+            let index = self.connections.count
+            self.connections.append(connection)
+            self.received.append(Data())
+            self.lock.unlock()
+            connection.start(queue: self.queue)
+            self.read(connection, index: index)
+        }
+        try startAndWait(listener, on: queue)
+    }
+
+    var port: Int { Int(listener.port?.rawValue ?? 0) }
+
+    var connectionCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return connections.count
+    }
+
+    /// The first 34 bytes a connection sent (a HELO up to its channel list), once they are in.
+    func helo(ofConnection index: Int) -> [UInt8]? {
+        lock.lock(); defer { lock.unlock() }
+        guard index < received.count, received[index].count >= 34 else { return nil }
+        return Array(received[index].prefix(34))
+    }
+
+    /// To the newest connection.
+    func send(_ data: Data, thenClose: Bool) {
+        lock.lock()
+        let connection = connections.last
+        lock.unlock()
+        connection?.send(content: data, completion: .contentProcessed { _ in
+            if thenClose { connection?.cancel() }
+        })
+    }
+
+    func stop() {
+        lock.lock()
+        let all = connections
+        lock.unlock()
+        all.forEach { $0.cancel() }
+        listener.cancel()
+    }
+
+    private func read(_ connection: NWConnection, index: Int) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            if let data = data {
+                self.lock.lock()
+                self.received[index].append(data)
+                self.lock.unlock()
+            }
+            if !isComplete && error == nil { self.read(connection, index: index) }
+        }
+    }
+}
+
+/// Answers JSON-RPC requests with an empty result, holds the ones it is
+/// told to until released, and serves a few seconds of silence as a WAV.
+private final class WebServer {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "ResetEndsSessionTests.web")
+    private let lock = NSLock()
+    private var bodies: [String] = []
+    private var holdMarker: String?
+    private var held: [NWConnection] = []
+    private var all: [NWConnection] = []
+
+    init() throws {
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.all.append(connection)
+            self.lock.unlock()
+            connection.start(queue: self.queue)
+            self.read(connection, soFar: Data())
+        }
+        try startAndWait(listener, on: queue)
+    }
+
+    var port: Int { Int(listener.port?.rawValue ?? 0) }
+
+    var requestCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return bodies.count
+    }
+
+    func requests(since mark: Int) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(bodies.dropFirst(mark))
+    }
+
+    var heldCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return held.count
+    }
+
+    /// Requests whose body contains `marker` wait for `releaseHeld`.
+    func holdRequests(containing marker: String) {
+        lock.lock()
+        holdMarker = marker
+        lock.unlock()
+    }
+
+    func releaseHeld(with body: String) {
+        lock.lock()
+        let waiting = held
+        held = []
+        holdMarker = nil
+        lock.unlock()
+        waiting.forEach { answer($0, json: body) }
+    }
+
+    func stop() {
+        lock.lock()
+        let connections = all
+        lock.unlock()
+        connections.forEach { $0.cancel() }
+        listener.cancel()
+    }
+
+    private func read(_ connection: NWConnection, soFar: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            var buffer = soFar
+            if let data = data { buffer.append(data) }
+            if let request = Self.completeRequest(in: buffer) {
+                self.handle(connection, head: request.head, body: request.body)
+            } else if !isComplete && error == nil {
+                self.read(connection, soFar: buffer)
+            }
+        }
+    }
+
+    private static func completeRequest(in data: Data) -> (head: String, body: String)? {
+        guard let end = data.range(of: Data("\r\n\r\n".utf8)) else { return nil }
+        let head = String(decoding: data[..<end.lowerBound], as: UTF8.self)
+        var length = 0
+        for line in head.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("content-length:") {
+            length = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+        }
+        let body = data[end.upperBound...]
+        guard body.count >= length else { return nil }
+        return (head, String(decoding: body, as: UTF8.self))
+    }
+
+    private func handle(_ connection: NWConnection, head: String, body: String) {
+        if head.hasPrefix("GET") && head.contains("stream.wav") {
+            send(connection, contentType: "audio/wav", body: Self.silentWAV(seconds: 20))
+            return
+        }
+        lock.lock()
+        bodies.append(body)
+        let hold = holdMarker.map { body.contains($0) } ?? false
+        if hold { held.append(connection) }
+        lock.unlock()
+        if !hold { answer(connection, json: #"{"result":{}}"#) }
+    }
+
+    private func answer(_ connection: NWConnection, json: String) {
+        send(connection, contentType: "application/json", body: Data(json.utf8))
+    }
+
+    private func send(_ connection: NWConnection, contentType: String, body: Data) {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    private static func silentWAV(seconds: Int) -> Data {
+        let rate: UInt32 = 44_100, channels: UInt16 = 2, bits: UInt16 = 16
+        let dataSize = UInt32(seconds) * rate * UInt32(channels) * UInt32(bits / 8)
+        func le<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+        var wav = Data("RIFF".utf8) + le(36 + dataSize) + Data("WAVEfmt ".utf8)
+        wav += le(UInt32(16)) + le(UInt16(1)) + le(channels) + le(rate)
+        wav += le(rate * UInt32(channels) * UInt32(bits / 8)) + le(channels * (bits / 8)) + le(bits)
+        wav += Data("data".utf8) + le(dataSize) + Data(count: Int(dataSize))
+        return wav
+    }
+}
+
+private func startAndWait(_ listener: NWListener, on queue: DispatchQueue) throws {
+    let ready = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+    listener.start(queue: queue)
+    guard ready.wait(timeout: .now() + 5) == .success else {
+        throw NSError(domain: "ResetEndsSessionTests", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "the local listener did not start"])
+    }
+}

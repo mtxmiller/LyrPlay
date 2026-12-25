@@ -237,7 +237,7 @@ class SlimProtoCoordinator: ObservableObject {
     private var silentRecoveryJumpSentAt: Date?
     /// The server ("host:port") of the last connection in this process: a
     /// reconnect HELO is only for the server that has our session.
-    private var sessionServer: String?
+    private(set) var sessionServer: String?
     /// The streaming track's decode ended while we couldn't reach the server.
     /// A cut download ends exactly like a finished one, so its STMd (and the
     /// STMu when the buffer drains) wait until a reconnect HELO, when LMS can
@@ -248,7 +248,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// Where the audio was (track, time) when a reconnect HELO went out under
     /// an outage hold. After LMS's 300s forget time it ignores the bit and
     /// restarts at its own saved position; this is where to put it instead.
-    private var reconnectTarget: RecoveryTarget?
+    var reconnectTarget: RecoveryTarget?
     /// reconnectTarget is where downloaded copies took us: any track, not just LMS's.
     private var reconnectTargetFromLifeboat = false
     /// The song at reconnectTarget's index when the HELO went out (id, duration).
@@ -305,7 +305,7 @@ class SlimProtoCoordinator: ObservableObject {
     private var lastStreamReplayGain: Float = 0
     private var lifeboatCacheCleared = false
     /// Paused with the lock screen / CarPlay while offline (LMS doesn't know).
-    private var lifeboatPausedLocally = false
+    var lifeboatPausedLocally = false
     /// "Play Saved Music" was pressed with no server: LMS's pause (or stop)
     /// is older than that press, so the reconnect plays over it.
     private var savedMusicStartedOffline = false
@@ -409,9 +409,11 @@ class SlimProtoCoordinator: ObservableObject {
             "method": "slim.request",
             "params": [settings.playerMACAddress, ["status", "-", 1]]
         ]
+        let epoch = currentSessionEpoch
         sendJSONRPCCommandDirect(statusCommand, timeout: 2.0) { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                // No route for an ended session: "recover" would reconnect.
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 let result = response["result"] as? [String: Any]
                 let mode = result?["mode"] as? String
                 let connected = Self.statusPlayerConnected(result)
@@ -609,6 +611,15 @@ class SlimProtoCoordinator: ObservableObject {
     private var jiffiesEpoch: TimeInterval = 0  // Offset between server time and local jiffies
     private var jiffiesOffsetList: [TimeInterval] = []  // Track drift for corrections (max 8 entries)
     private var syncGroupID: String?  // 10-digit sync group ID from serv packet (PHASE 5)
+
+    /// Guards the two values below (read from URLSession threads).
+    private let sessionLock = NSRecursiveLock()
+    /// Counts the sessions ended by Reset All Settings: a JSON-RPC reply to a
+    /// request sent in an earlier one is reported as failed.
+    private var sessionEpoch = 0
+    /// From `endSessionForReset()` to the next `connect()`: no server reply
+    /// may save a playback position.
+    private var sessionEndedByReset = false
     private let syncController: SyncController  // BASS_ATTRIB_FREQ rate matching for sub-100ms drift
 
     // MARK: - Gapless Playback Tracking
@@ -754,6 +765,13 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Public Interface
     func connect() {
         os_log(.info, log: logger, "Starting connection to %{public}s server...", settings.currentActiveServer.displayName)
+        // Only a connect to a server opens the session again: after Reset All
+        // Settings there is none until setup is done (bd 92bz.11).
+        if !settings.activeServerHost.isEmpty {
+            sessionLock.lock()
+            sessionEndedByReset = false
+            sessionLock.unlock()
+        }
         
         lastKnownHost = settings.activeServerHost
         lastKnownPort = UInt16(settings.activeServerSlimProtoPort)
@@ -777,6 +795,98 @@ class SlimProtoCoordinator: ObservableObject {
         }
     }
     
+    // MARK: - Ending the session (Reset All Settings, bd 92bz.11)
+
+    /// Runs `body` unless the session was ended, atomically with the ending:
+    /// a server reply that arrives on a URLSession thread either writes
+    /// before the reset clears the stores or not at all.
+    func whileSessionOpen(_ body: () -> Void) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if !sessionEndedByReset { body() }
+    }
+
+    /// Read when delayed work is set up (a timer, a request whose failure is
+    /// acted on too) and compared before it acts: Reset All Settings ended
+    /// the session it belonged to if the two differ.
+    private var currentSessionEpoch: Int {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return sessionEpoch
+    }
+
+    /// Reset All Settings: end this session for good, before the settings
+    /// are cleared. What a stop from the server does (audio, clock, polling,
+    /// Now Playing), plus: replies still on their way are dropped, nothing
+    /// is left to resume or recover, the offline copies go, and the
+    /// connection is closed at once with no position save. Main thread.
+    func endSessionForReset() {
+        os_log(.default, log: logger, "🧹 Ending the session (Reset All Settings)")
+        sessionLock.lock()
+        sessionEndedByReset = true
+        sessionEpoch += 1
+        sessionLock.unlock()
+
+        audioManager.stop()
+        // stop() only pauses the push stream. Free it, and forget which server
+        // the session was on: the next HELO (even to the same server) must be
+        // a plain one, so LMS does its own stop and restart handling, and a
+        // later unpause finds no old buffer to resume.
+        audioManager.stopPushStreamPlayback()
+        sessionServer = nil
+        // What the disconnect report does for the stream requests (bd 92bz.30);
+        // no report follows this close.
+        streamConnectionEpoch += 1
+        streamRerequest.void()
+        audioManager.forgetSupersededStreamOpen()
+        // A playlist recovery under way stands down (as when a user play
+        // takes a silent one over): its server wait, its pause and its
+        // re-sends are for the old session. Nothing stays muted for the next.
+        recoveryGeneration += 1
+        isRecoveryInProgress = false
+        currentRecoveryIsSilent = false
+        silentRecoveryPauseGeneration = nil
+        silentRecoveryWaiting = false
+        awaitingSilentRecoveryUnmute = false
+        audioManager.disableSilentRecoveryMode()
+        lifeboatRestartMuted = false
+        // Nothing the user asked for is still wanted: a pause LMS never
+        // confirmed would hold the next server's unpause and be sent again.
+        remotePlayIntent = nil
+        resumeInPlaceCheck = nil
+        userPauseIntent = nil
+        userPausePendingSince = nil
+        commandHandler.isPausedByLockScreen = false
+        resetSlowLinkStateForNewStream()
+        sendJSONRPCPlayGeneration += 1
+        // What the disconnect report does for the server's identity (no report follows).
+        serverIdentityProbe.cancel()
+        connectionIdentity = nil
+        copyDecisionGeneration += 1
+        copyDecisionPending = false
+        decodingCopy = nil
+        playingCopy = nil
+        abandonLifeboat(stopLocal: false)   // ends the outage hold and the offline bookkeeping
+        pendingRecoveryTrigger = .none
+        wasPlayingBeforeDisconnect = false
+        wasPausedBeforeDisconnect = false
+        expectingGaplessTransition = false
+        syncGroupID = nil
+
+        updateServerTime(position: 0.0, duration: 0.0, isPlaying: false)
+        stopServerTimeFetching()
+        stopPlaybackHeartbeat()
+        stopRadioMetadataRefreshTimer()
+        stopQueueWatch()
+        audioManager.getNowPlayingManager().clearNowPlayingInfo()
+
+        lifeboat.removeAll()
+
+        connectionManager.persistForPlayback = false
+        connectionManager.sessionEnded()
+        client.abandonConnection()
+    }
+
     func disconnect() {
         os_log(.info, log: logger, "🔌 Disconnecting from server with position save")
         DispatchQueue.main.async { [weak self] in
@@ -998,7 +1108,7 @@ class SlimProtoCoordinator: ObservableObject {
     private var silentRecoveryWaiting = false
 
     /// A silent recovery owns the mute: waiting, mid jump, or waiting to pause or unmute.
-    private var silentRecoveryOwnsMute: Bool {
+    var silentRecoveryOwnsMute: Bool {   // not private: tests
         silentRecoveryWaiting
             || (isRecoveryInProgress && currentRecoveryIsSilent)
             || silentRecoveryPauseGeneration != nil
@@ -1043,12 +1153,15 @@ class SlimProtoCoordinator: ObservableObject {
                 return
             }
             
-            // Save to user preferences for recovery (using live position, not server time)
-            self.setRecoveryIndexFromServer(playlistCurIndex)
-            UserDefaults.standard.set(currentPosition, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
-            
-            os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
+            // Save to user preferences for recovery (using live position, not server time).
+            // Not after Reset All Settings ended the session this was asked in.
+            self.whileSessionOpen {
+                self.setRecoveryIndexFromServer(playlistCurIndex)
+                UserDefaults.standard.set(currentPosition, forKey: "lyrplay_recovery_position")
+                UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+
+                os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
+            }
         }
     }
     
@@ -1103,7 +1216,7 @@ class SlimProtoCoordinator: ObservableObject {
         let bumpedAt = UserDefaults.standard.double(forKey: Self.recoveryIndexBumpStampKey)
         let sinceBump = Date().timeIntervalSince1970 - bumpedAt
         if Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) {
-            UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
+            whileSessionOpen { UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index") }
         } else {
             os_log(.info, log: logger, "📍 Rejected stale server recovery index %d (current %d, %.1fs after boundary bump)", index, current, sinceBump)
         }
@@ -1282,8 +1395,9 @@ class SlimProtoCoordinator: ObservableObject {
         // The old recoveryQueue hop didn't serialize against main-thread clears, so
         // two near-simultaneous triggers could both pass the guard and interleave
         // (double playlist jump / double mute-unmute). bd LMS_StreamTest-433.3.2
+        let epoch = currentSessionEpoch   // Reset All Settings ends what was queued or waiting
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.currentSessionEpoch == epoch else { return }
 
             // Saved copies ride out a dead command channel: a recovery started
             // by a status that was already in flight would re-seed the clock to
@@ -1339,7 +1453,7 @@ class SlimProtoCoordinator: ObservableObject {
                         self.silentRecoveryWaiting = true
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + Self.serverWaitInterval) { [weak self] in
-                        guard let self = self else { return }
+                        guard let self = self, self.currentSessionEpoch == epoch else { return }
                         // Silent, but another recovery ran meanwhile (an audible one: it
                         // lifted the mute and owns playback now). Restoring paused would
                         // undo it.
@@ -1698,6 +1812,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// Handle pending recovery based on trigger type - called from slimProtoDidConnect()
     /// This is the SINGLE entry point for all recovery scenarios, preventing conflicts
     func handlePendingRecovery() {
+        let epoch = currentSessionEpoch   // the delayed starts below are dropped after Reset All Settings
         let trigger = pendingRecoveryTrigger
         pendingRecoveryTrigger = .none  // Reset immediately to prevent double-execution
 
@@ -1775,7 +1890,8 @@ class SlimProtoCoordinator: ObservableObject {
             if carPlayConnected {
                 os_log(.info, log: logger, "🚗 App open recovery: CarPlay connected - resuming (jump + play, no mute/pause)")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.performPlaylistRecovery(shouldPlay: true)
+                    guard let self = self, self.currentSessionEpoch == epoch else { return }
+                    self.performPlaylistRecovery(shouldPlay: true)
                 }
                 return
             }
@@ -1793,7 +1909,7 @@ class SlimProtoCoordinator: ObservableObject {
             os_log(.info, log: logger, "🔊 Lock screen recovery: playing")
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // A pause meanwhile ended the hold: don't start playing anyway.
                 guard self.outageHoldActive else {
                     os_log(.info, log: self.logger, "🔊 Lock screen recovery: paused meanwhile - not playing")
@@ -1824,7 +1940,7 @@ class SlimProtoCoordinator: ObservableObject {
             let shouldPlay = wasPlayingBeforeDisconnect
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // LMS restarts a known playing client itself right after HELO.
                 // Jumping on top of that collides; let the server's restart run
                 // and the outage-hold watchdog retry if it doesn't produce audio.
@@ -3799,7 +3915,9 @@ extension SlimProtoCoordinator {
 
                 // Wait briefly for connection
                 let pauseIntent = userPauseIntent
+                let epoch = currentSessionEpoch
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    guard self.currentSessionEpoch == epoch else { return }
                     guard self.delayedPauseStillWanted(command, intent: pauseIntent) else { return }
                     self.sendJSONRPCCommand(command)
                 }
@@ -3917,9 +4035,11 @@ extension SlimProtoCoordinator {
                 "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", 1]]
             ]
+            let epoch = self.currentSessionEpoch
             self.sendJSONRPCCommandDirect(statusCommand, timeout: 2.0) { [weak self] response in
                 DispatchQueue.main.async {
-                    guard let self = self, !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else { return }
+                    guard let self = self, self.currentSessionEpoch == epoch,
+                          !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else { return }
                     let mode = (response["result"] as? [String: Any])?["mode"] as? String
                     guard mode != "play", self.audioManager.getPlayerState() != "Playing" else { return }
                     os_log(.error, log: self.logger, "🔒 Lock screen PLAY: no audio 3s after resuming in place (server mode %{public}s) - recovering",
@@ -3937,7 +4057,9 @@ extension SlimProtoCoordinator {
             
             // Wait a moment for sync to complete, then continue with normal pause logic
             let pauseIntent = userPauseIntent
+            let epoch = currentSessionEpoch
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard self.currentSessionEpoch == epoch else { return }
                 guard self.delayedPauseStillWanted("pause", intent: pauseIntent) else { return }
                 // Now do the normal pause command processing
                 self.sendNormalJSONRPCCommand("pause", retryCount: retryCount)
@@ -4035,14 +4157,19 @@ extension SlimProtoCoordinator {
         let started = Date()
         let playGeneration = sendJSONRPCPlayGeneration
         let pauseIntent = userPauseIntent
+        let epoch = currentSessionEpoch
         let task = URLSession.lms.dataTask(with: request) { data, response, error in
+            // Sent in a session Reset All Settings ended: no retry, no reconnect.
+            guard self.currentSessionEpoch == epoch else { return }
             self.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
+                guard self.currentSessionEpoch == epoch else { return }
                 if let error = error {
                     os_log(.error, log: self.logger, "JSON-RPC %{public}s failed: %{public}s", command, error.localizedDescription)
                     
                     if retryCount < 2 && (command.lowercased() == "play" || command.lowercased() == "pause") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            guard self.currentSessionEpoch == epoch else { return }
                             // Saved copies took over the Play: a late plain play would restart LMS's stream over them.
                             guard command.lowercased() != "play" || playGeneration == self.sendJSONRPCPlayGeneration else { return }
                             guard self.delayedPauseStillWanted(command, intent: pauseIntent) else { return }
@@ -4136,7 +4263,15 @@ extension SlimProtoCoordinator {
         request.timeoutInterval = timeout
         
         let started = Date()
+        let epoch = currentSessionEpoch
         let task = URLSession.lms.dataTask(with: request) { data, response, error in
+            guard self.currentSessionEpoch == epoch else {
+                // Reset All Settings ended the session this was sent in: the
+                // answer is about a server we no longer have (bd 92bz.11).
+                os_log(.info, log: self.logger, "🧹 JSON-RPC reply from an ended session - dropped")
+                completion([:])
+                return
+            }
             self.noteCommandResult(started: started, response: response, error: error)
             if let error = error {
                 os_log(.error, log: self.logger, "❌ JSON-RPC request failed: %{public}s", error.localizedDescription)
@@ -4508,7 +4643,9 @@ extension SlimProtoCoordinator {
             
             // Monitor connection establishment
             var waitTime = 0
+            let epoch = currentSessionEpoch
             let connectionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { timer in
+                guard self.currentSessionEpoch == epoch else { timer.invalidate(); return }
                 waitTime += 1
                 
                 if self.connectionManager.connectionState.isConnected {
@@ -5096,7 +5233,8 @@ extension SlimProtoCoordinator {
         }
     }
 
-    private func correctForgottenRestart() {
+    /// (Not private, like `reconnectTarget` and `lifeboatPausedLocally`: tests.)
+    func correctForgottenRestart() {
         guard let saved = reconnectTarget else { liftLifeboatRestartMute(); return }
         reconnectTarget = nil
         let played = reconnectTargetTrack
@@ -5105,15 +5243,18 @@ extension SlimProtoCoordinator {
         // Muted: no need to let the restart run long (it only has to be playing).
         // Paused offline: nothing to wait for, the silent recovery lands paused.
         let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : 3.0)
+        // Paused offline this goes on without an answer from the server, so an
+        // ended session (Reset All Settings) has to stop it here.
+        let epoch = currentSessionEpoch
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.currentSessionEpoch == epoch else { return }
             let statusCommand: [String: Any] = [
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", 0, Self.queueLookupLimit, "tags:"]]
             ]
             self.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
+                    guard let self = self, self.currentSessionEpoch == epoch else { return }
                     let result = response["result"] as? [String: Any]
                     if result == nil && !pausedOffline { self.liftLifeboatRestartMute(); return }
                     let time = (result?["time"] as? Double) ?? 0
@@ -5591,9 +5732,13 @@ extension SlimProtoCoordinator {
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", LifeboatCache.maxTracks + 1, "tags:acdeltxuXYo"]]
             ]
+            let cacheGeneration = self.lifeboat.generation
             self.sendJSONRPCCommandDirect(command) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, let result = response["result"] as? [String: Any] else { return }
+                    // The copies were removed meanwhile (setting Off, reset):
+                    // this plan must not bring them, or plan.json, back.
+                    guard self.lifeboat.generation == cacheGeneration else { return }
                     self.queueTimestampSeen = true
                     self.lastQueueTimestamp = Self.queueTimestamp(from: result)
                     self.updateDownloadHold()  // the plan may start a download: hold first if the stream is behind
