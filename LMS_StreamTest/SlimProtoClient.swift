@@ -161,6 +161,15 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     // second connect() for the same server can leave a fresh socket alone.
     private var socketHost: String = ""
     private var socketPort: UInt16 = 0
+    /// The web side of that server, as Settings had it when the attempt started (bd 92bz.3).
+    private var socketWebPort = 0
+    private var socketWebUseHTTPS = false
+    /// The server the socket was opened to; nil before the first attempt.
+    var socketServer: ServerIdentityProbe.Target? {
+        guard !socketHost.isEmpty else { return nil }
+        return ServerIdentityProbe.Target(host: socketHost, webPort: socketWebPort,
+                                          slimProtoPort: Int(socketPort), webUseHTTPS: socketWebUseHTTPS)
+    }
     private var socketConnectedAt: Date?
     /// The network changed after this socket was opened; never keep it.
     private var socketStale = false
@@ -286,6 +295,8 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             // connecting), the in-flight socket keeps its own server's label.
             socketHost = host
             socketPort = port
+            socketWebPort = settings.activeServerWebPort
+            socketWebUseHTTPS = settings.activeServerWebUseHTTPS
             socketConnectedAt = nil
             socketStale = false
         } catch {
