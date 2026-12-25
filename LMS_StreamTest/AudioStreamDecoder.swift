@@ -1648,6 +1648,14 @@ class AudioStreamDecoder {
     /// can still be answered first. Guarded by stateLock. bd 92bz.30
     private var supersededOpenEndedAt: TimeInterval?
 
+    /// The connection to LMS dropped: an open after the reconnect is another
+    /// session's, not the one a superseded open could have taken a stream from.
+    func forgetSupersededOpen() {
+        stateLock.lock()
+        supersededOpenEndedAt = nil
+        stateLock.unlock()
+    }
+
     /// Cancel the network open a generation bump just superseded, so its
     /// socket closes now (squeezelite closes the stream socket on strm 'q',
     /// slimproto.c:287-294 → stream.c stream_disconnect) and the start queued

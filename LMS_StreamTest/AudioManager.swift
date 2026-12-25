@@ -438,6 +438,11 @@ class AudioManager: NSObject, ObservableObject {
         return streamDecoder.streamState()
     }
 
+    /// See AudioStreamDecoder.forgetSupersededOpen (bd 92bz.30).
+    func forgetSupersededStreamOpen() {
+        streamDecoder.forgetSupersededOpen()
+    }
+
     /// Continue the cut track from a downloaded copy (see AudioStreamDecoder).
     func continueFromLocalFile(path: String, estimatedSeconds: Double, searchSeconds: Double, minimumConfidence: Float,
                                completion: @escaping (Result<AudioStreamDecoder.ContinuationResult,

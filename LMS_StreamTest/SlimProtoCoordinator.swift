@@ -1943,6 +1943,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
     func slimProtoDidDisconnect(error: Error?) {
         os_log(.info, log: logger, "🔌 Connection lost")
         voidStreamRerequest()  // the failed open belonged to this connection
+        audioManager.forgetSupersededStreamOpen()
         serverUnreachableSince = serverUnreachableSince ?? Date()
         // Copies riding out a dead command channel: now a plain outage, and the
         // reconnect moves LMS to them as after any other.
