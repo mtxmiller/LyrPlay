@@ -1143,12 +1143,25 @@ def download_requests(since):
     return [r for r in reply["requests"] if r["request"].startswith("GET /music/")]
 
 
-def lifeboat_dir():
+def lifeboat_root():
     return os.path.join(data_container(), "Library", "Caches", "Lifeboat")
 
 
+_server_uuid = None
+
+
+def lifeboat_dir():
+    """The folder of the LMS under test in the app's cache: one per server,
+    named by the server's uuid (bd 92bz.3). Downloads in flight are staged in
+    `staging` next to it."""
+    global _server_uuid
+    if _server_uuid is None:
+        _server_uuid = str(smoke.Oracle(smoke.LMS_HOST, smoke.LMS_PORT).rpc(["serverstatus", 0, 0])["uuid"])
+    return os.path.join(lifeboat_root(), _server_uuid)
+
+
 def app_plan():
-    """{play-order index: track id} of the app's plan (Lifeboat/plan.json, saved on every re-plan)."""
+    """{play-order index: track id} of the app's plan (Lifeboat/<server uuid>/plan.json, saved on every re-plan)."""
     try:
         with open(os.path.join(lifeboat_dir(), "plan.json")) as f:
             return {int(t["index"]): str(t["id"]) for t in json.load(f).get("tracks", [])}
