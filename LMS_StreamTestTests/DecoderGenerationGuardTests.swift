@@ -309,6 +309,27 @@ final class DecoderGenerationGuardTests {
         }
     }
 
+    /// As a skip arrives from LMS: strm q cancels the open, which is back before
+    /// the strm s, and the start for the s stops once more before it opens.
+    @Test func theStopBeforeAStartDoesNotForgetTheCancelledOpen() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())      // the request is on the wire
+            decoder.stopDecoding()                     // strm q: the open is cancelled
+            decoder.waitForQueuedDecodeWork()          // and has come back
+            decoder.stopDecoding()                     // strm s: stop,
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")  // then start
+            #expect(await current.waitForRequest())
+            current.answerAndHangUp()                  // LMS gave the start of the song to the old request
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 1)
+        }
+    }
+
     /// A stop cancels the open in flight (BASS_StreamCancel): the start behind
     /// it runs without the server ever answering, well inside the 15 s open
     /// timeout, and the cancelled open reports nothing.

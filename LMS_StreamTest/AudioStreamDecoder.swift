@@ -1498,7 +1498,9 @@ class AudioStreamDecoder {
         statStreamConnected = false
         lastDecodeEndSeconds = nil
         abandonNetworkRequested = false
-        supersededOpenEndedAt = nil  // a stop ends the skip a superseded open belonged to
+        // supersededOpenEndedAt stays: a skip is strm q then strm s, the start
+        // for the s stops again first, and the open the q cancelled is back
+        // (and noted) before that second stop. Its 5 s window ends it.
         stateLock.unlock()
         cancelSupersededOpen()
 

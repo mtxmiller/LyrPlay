@@ -648,7 +648,7 @@ class SlimProtoCoordinator: ObservableObject {
     private var streamRerequestTimes: [Date] = []
     /// The stream re-request under way: where it began and its HTTP request
     /// (the status check, then `time +0`). Main thread only.
-    private var pendingStreamRerequest: (id: UUID, origin: StreamRerequestOrigin, task: URLSessionDataTask?)?
+    private var pendingStreamRerequest: (id: UUID, origin: StreamRerequestOrigin, task: URLSessionDataTask?, asked: Bool)?
     /// The STMd of a copy queued behind the playing song waits until that copy
     /// plays: at most one song queued behind the playing one.
     private var copyDecodeEndHeld = false
@@ -3101,7 +3101,10 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         guard let pending = pendingStreamRerequest else { return }
         pendingStreamRerequest = nil
         pending.task?.cancel()
-        os_log(.default, log: logger, "🔁 Stream re-request dropped - superseded")
+        // After `time +0` went out, the next strm is its answer (or a newer skip).
+        if !pending.asked {
+            os_log(.default, log: logger, "🔁 Stream re-request dropped - superseded")
+        }
     }
 
     /// The step for the re-request `id` now, on main: nil when it was voided.
@@ -3165,6 +3168,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
                 os_log(.default, log: self.logger, "🔁 A superseded request took this strm's stream - asking LMS to stream the song again (time +0)")
                 let command: [String: Any] = ["id": 1, "method": "slim.request", "params": [player, ["time", "+0"]]]
                 self.pendingStreamRerequest?.task = self.sendJSONRPCCommandDirect(command, timeout: Self.streamRerequestPatience) { _ in }
+                self.pendingStreamRerequest?.asked = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamRerequestPatience) { [weak self] in
                     guard let self = self, let step = self.liveStreamRerequestStep(id) else { return }
                     self.pendingStreamRerequest = nil
@@ -3174,7 +3178,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
                 }
             }
         }
-        pendingStreamRerequest = (id, origin, statusTask)
+        pendingStreamRerequest = (id, origin, statusTask, false)
     }
 
     /// Send STMu when the output buffer drains after a natural decode completion —
