@@ -11,11 +11,14 @@ T3  the 96 kHz stream's answer slowed (1 kbit/s cap while its first bytes pass),
     skip to track 3 meanwhile: the superseded open succeeds at 96 kHz and must not be kept.
 T4  the 96 kHz request stranded (never answered): the open times out, a current error; LMS moves on.
 T5  as T4, with a skip to track 3 and the stranded connection reset: a superseded error, not reported.
-T6  the 96 kHz request held, skip to track 3, hold ended: LMS answers the OLD
-    request with track 3 and the open for track 3 finds no start. The app
-    must ask LMS for the stream again (no STMn) and track 3 must play.
+T6  the 96 kHz request held, skip to track 3 (the app cancels the held open),
+    hold ended: the proxy still delivers the OLD request, LMS answers it with
+    track 3 and the open for track 3 may find no start. No STMn; track 3 must
+    play from its start, position following the clock, to the end of the
+    playlist. Prints whether the open lost its stream and what the app did.
 T7  rapid skips on an album (several within a second, forward and back):
-    LMS ends on the track last chosen, it plays, and no STMn was sent.
+    LMS ends on the track last chosen, it plays, and no STMn was sent. Prints
+    the re-requests sent and those dropped because a newer strm arrived.
 
 The app must be running through the fault proxy (ports 9011/3491), with its
 log streamed to a file at info level:
@@ -39,6 +42,8 @@ from smoke import CheckFailed  # noqa: E402
 
 LOG = sys.argv[1] if len(sys.argv) > 1 else ""
 REREQUEST = "asking LMS to stream the song again"
+CANCELLED = "Cancelled the superseded stream open"
+DROPPED = "Stream re-request dropped"
 TRACKS = os.environ.get("TARGET_TRACKS", "138,141,143")   # 25 s 44.1k, 20 s 96k, 20 s 44.1k
 
 
@@ -95,6 +100,29 @@ def summary(samples):
 def played_seconds(samples, index):
     ts = [t for _, mode, i, t in samples if i == index and mode == "play"]
     return max(ts) if ts else 0.0
+
+
+def advanced_from_zero(samples, index, need=14.0):
+    """The track at `index` played from its start: first seen within 3 s of
+    it, then position following the clock (no jump, no restart once past
+    3 s) to at least `need` seconds. One late sample proves nothing."""
+    run = [(w, t) for w, mode, i, t in samples if i == index and mode == "play"]
+    if not run:
+        raise CheckFailed(f"track index {index} never played")
+    if run[0][1] > 3:
+        raise CheckFailed(f"track index {index} first seen at {run[0][1]}s, not from its start")
+    steps = 0
+    for (w0, t0), (w1, t1) in zip(run, run[1:]):
+        if t1 - t0 > (w1 - w0) + 1.5:
+            raise CheckFailed(f"track index {index} jumped {t0}s -> {t1}s in {w1 - w0:.1f}s")
+        if t0 > 3 and t1 < t0 - 0.5:
+            raise CheckFailed(f"track index {index} went back {t0}s -> {t1}s")
+        if t1 > t0:
+            steps += 1
+    if run[-1][1] < need or max(t for _, t in run) < need:
+        raise CheckFailed(f"track index {index} reached only {max(t for _, t in run):.1f}s")
+    if steps < need:
+        raise CheckFailed(f"track index {index} advanced in only {steps} samples")
 
 
 def show(lines, *needles):
@@ -282,16 +310,17 @@ def t6(oracle):
     print("   " + summary(samples), flush=True)
     lines = log_lines(mark)
     print(f"   decoder opens (seconds, outcome): {open_times(lines)}", flush=True)
-    show(lines, "Decoder created", "superseded", "Decoder stream creation failed", "Stream open failed", "sending STMn",
+    show(lines, "Decoder created", "uperseded", "Decoder stream creation failed", "Stream open failed", "sending STMn",
          REREQUEST)
     if played_seconds(samples, 1) > 0:
         raise CheckFailed("LMS showed the skipped track playing")
-    end_of_playlist(oracle, mark, samples)
     if count(lines, "sending STMn"):
         raise CheckFailed("STMn was sent for a playable track")
-    if not count(lines, REREQUEST):
-        raise CheckFailed("track 3 played without a re-request: the old request did not take its stream, "
-                          "this run did not reach the case")
+    advanced_from_zero(samples, 2)
+    end_of_playlist(oracle, mark, samples)
+    failed, asked = count(lines, "Decoder stream creation failed"), count(lines, REREQUEST)
+    print(f"   track 3's open lost its stream: {'yes' if failed else 'no'}; "
+          f"cancelled opens {count(lines, CANCELLED)}, re-requests {asked}", flush=True)
 
 
 # (start index, [(playlist index argument, seconds to wait after it)]): several within a second.
@@ -349,10 +378,10 @@ def t7(oracle):
             show(log_lines(mark), "Decoder stream creation failed", "Stream open failed", "sending STMn", REREQUEST)
             raise CheckFailed(f"round {number} {[m for m, _ in moves]} from {start}: {e}")
         lines = log_lines(mark)
-        asked = count(lines, REREQUEST)
+        asked, dropped = count(lines, REREQUEST), count(lines, DROPPED)
         rerequests += asked
         print(f"   round {number}: {[m for m, _ in moves]} from {start} -> index {expected} playing"
-              f"{f', {asked} re-request(s)' if asked else ''}", flush=True)
+              f"{f', {asked} re-request(s)' if asked else ''}{f', {dropped} dropped' if dropped else ''}", flush=True)
         if count(lines, "sending STMn"):
             show(lines, "Decoder stream creation failed", "Stream open failed", "sending STMn", REREQUEST)
             raise CheckFailed(f"round {number}: STMn was sent for a playable track")

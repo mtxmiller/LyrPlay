@@ -646,6 +646,9 @@ class SlimProtoCoordinator: ObservableObject {
     private var streamCommandSerial = 0
     /// When we asked LMS for a stream again (rerequestStreamLostToSupersededOpen).
     private var streamRerequestTimes: [Date] = []
+    /// The stream re-request under way: where it began and its HTTP request
+    /// (the status check, then `time +0`). Main thread only.
+    private var pendingStreamRerequest: (id: UUID, origin: StreamRerequestOrigin, task: URLSessionDataTask?)?
     /// The STMd of a copy queued behind the playing song waits until that copy
     /// plays: at most one song queued behind the playing one.
     private var copyDecodeEndHeld = false
@@ -792,6 +795,7 @@ class SlimProtoCoordinator: ObservableObject {
         // Store current settings for change detection
         lastKnownHost = host
         lastKnownPort = port
+        voidStreamRerequest()  // asked of the server we are leaving
 
         // Update the client
         client.updateServerSettings(host: host, port: port)
@@ -1938,6 +1942,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
 
     func slimProtoDidDisconnect(error: Error?) {
         os_log(.info, log: logger, "🔌 Connection lost")
+        voidStreamRerequest()  // the failed open belonged to this connection
         serverUnreachableSince = serverUnreachableSince ?? Date()
         // Copies riding out a dead command channel: now a plain outage, and the
         // reconnect moves LMS to them as after any other.
@@ -2325,6 +2330,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {
         lastServerStreamStartAt = Date()
         streamCommandSerial += 1
+        voidStreamRerequest()
         userPlayUndeliveredSince = nil
         resetSlowLinkStateForNewStream()
         clearHeldTrackEnd()
@@ -2376,6 +2382,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         userPlayUndeliveredSince = nil
         lastServerStreamStartAt = Date()
         streamCommandSerial += 1
+        voidStreamRerequest()
         // A stream that starts while we play is the next track's (LMS sends it
         // after our STMd); a start, seek or jump flushes playback first.
         // (A copy kept playing over our own jump's stop is not a next track.)
@@ -2834,6 +2841,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     func didStopStream() {
         os_log(.info, log: logger, "⏹️ Server stop command")
         streamCommandSerial += 1
+        voidStreamRerequest()
         // The strm after this stop may be another song: its first status
         // answer can still carry this song's elapsed (CopyPlaybackDecision.askAgainDelay).
         indexAtLastStop = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
@@ -3006,38 +3014,166 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         earlier.filter { now.timeIntervalSince($0) < streamRerequestWindow }.count < streamRerequestLimit
     }
 
+    /// How long LMS gets to answer the status check before a re-request.
+    static let streamRerequestStatusTimeout: TimeInterval = 2
+    /// LMS's song time at most this for a re-request: `time +0` restarts the
+    /// stream at that time.
+    static let streamRerequestMaxSongTime: Double = 1
+
+    /// Where a failed open happened. Its re-request and the STMn sent in its
+    /// place are void once any of this changes: another strm 's'/'q'/'f',
+    /// another connection, another server.
+    struct StreamRerequestOrigin: Equatable {
+        let streamCommands: Int
+        let connectedAt: Date?
+        let server: String
+    }
+
+    enum StreamRerequestStep: Equatable {
+        /// Ask LMS (the status check, then `time +0`).
+        case ask
+        /// Today's behaviour: STMn.
+        case reportFailedOpen
+        /// The failure is no longer LMS's business: send nothing.
+        case drop
+    }
+
+    /// What to do about an open that lost its stream, at each step of the
+    /// re-request (the failure, the status reply, the wait for the new strm).
+    /// - drop: the stream, connection or server is no longer the one the open
+    ///   failed on, the connection is not live, or our own saved copy plays -
+    ///   an STMn now would reach a session it does not belong to.
+    /// - reportFailedOpen: in a sync group (`time` stops and restarts every
+    ///   player in it: StreamingController::_Stop/_Stream), or during a
+    ///   recovery (silent, app-open, forgotten player: it owns the mute and
+    ///   its own jump; a second stream start would not be muted by it).
+    static func streamRerequestStep(origin: StreamRerequestOrigin, now: StreamRerequestOrigin,
+                                    connectionLive: Bool, playingCopies: Bool,
+                                    inSyncGroup: Bool, recovering: Bool) -> StreamRerequestStep {
+        guard origin == now, connectionLive, !playingCopies else { return .drop }
+        guard !inSyncGroup, !recovering else { return .reportFailedOpen }
+        return .ask
+    }
+
+    /// Whether a `status` result shows LMS still waiting for this player to
+    /// start the song from its beginning: connected, not synced, playing but
+    /// not yet started by the player (`waitingToPlay`, Queries.pm statusQuery:
+    /// isPlaying but not 'really'), song time about 0. The time matters:
+    /// `time +0` resolves to the song's start offset plus the last elapsed
+    /// the player reported (StreamingController::playingSongElapsed), so it
+    /// is only sent when that sum is the start of the song. A lost stream
+    /// after a seek (time > 0) is not told apart from a stale elapsed, and
+    /// is reported as before.
+    static func statusAllowsStreamRerequest(_ result: [String: Any]) -> Bool {
+        func number(_ key: String) -> Double? {
+            if let n = result[key] as? NSNumber { return n.doubleValue }
+            if let text = result[key] as? String { return Double(text) }
+            return nil
+        }
+        guard number("player_connected") == 1, result["mode"] as? String == "play",
+              number("waitingToPlay") == 1,
+              result["sync_master"] == nil, result["sync_slaves"] == nil,
+              let time = number("time"), time >= 0, time <= streamRerequestMaxSongTime else { return false }
+        return true
+    }
+
+    private var streamRerequestOriginNow: StreamRerequestOrigin {
+        StreamRerequestOrigin(streamCommands: streamCommandSerial, connectedAt: lastConnectedAt,
+                              server: settings.buildURLString(path: "/jsonrpc.js"))
+    }
+
+    private func streamRerequestStep(origin: StreamRerequestOrigin) -> StreamRerequestStep {
+        Self.streamRerequestStep(
+            origin: origin, now: streamRerequestOriginNow,
+            connectionLive: connectionIsLive,
+            playingCopies: decodingCopy != nil || playingCopy != nil || lifeboatActive || copiesOverDeadCommands,
+            inSyncGroup: syncGroupID != nil,
+            recovering: isRecoveryInProgress || silentRecoveryOwnsMute || audioManager.isSilentRecoveryMuted
+                || lifeboatRestartMuted)
+    }
+
+    /// A new strm, a stop, a disconnect, a server change or our own copy
+    /// taking over: the re-request under way is void. Its HTTP request is
+    /// cancelled (one already on the wire cannot be recalled), and nothing
+    /// more is sent for it - no `time +0`, no STMn.
+    private func voidStreamRerequest() {
+        guard let pending = pendingStreamRerequest else { return }
+        pendingStreamRerequest = nil
+        pending.task?.cancel()
+        os_log(.default, log: logger, "🔁 Stream re-request dropped - superseded")
+    }
+
+    /// The step for the re-request `id` now, on main: nil when it was voided.
+    private func liveStreamRerequestStep(_ id: UUID) -> StreamRerequestStep? {
+        guard let pending = pendingStreamRerequest, pending.id == id else { return nil }
+        let step = streamRerequestStep(origin: pending.origin)
+        if step != .ask { pendingStreamRerequest = nil }
+        if step == .drop {
+            os_log(.default, log: logger, "🔁 Stream re-request dropped - not the session the open failed on")
+        }
+        return step
+    }
+
     /// The open for the current strm found no start of the song because a
     /// superseded request had taken it (AudioStreamDecoder
     /// .openLostStreamToSupersededOpen). STMn would make LMS mark the song
     /// failed and skip past the one the user chose; LMS has no STAT that asks
     /// for a stream again, so ask with `time +0`: a jump to where the song
     /// already is (StreamingController::_JumpToTime: stop, then stream the
-    /// same song from the same place). It names no song and no position, so
-    /// it cannot undo a skip or seek that LMS has taken meanwhile. Not
-    /// answered with a strm in time, or asked too often: STMn as before.
-    /// bd 92bz.30
+    /// same song from the same place). `time` acts on whatever LMS is playing
+    /// when it runs, so it is sent only after a fresh status shows LMS still
+    /// waiting for this player to start the song (statusAllowsStreamRerequest),
+    /// and only while nothing has superseded the failed open
+    /// (streamRerequestStep). What is left: a skip LMS takes between that
+    /// status reply and the `time +0` reaching it, whose strm has not reached
+    /// us yet - the new song's stream is then stopped and started once more.
+    /// Not answered with a strm in time, refused, or asked too often: STMn as
+    /// before. bd 92bz.30
     func rerequestStreamLostToSupersededOpen() {
         let now = Date()
+        let origin = streamRerequestOriginNow
+        guard streamRerequestStep(origin: origin) == .ask else {
+            os_log(.default, log: logger, "❌ Stream lost to a superseded request - not asking again here (sync group, recovery, saved copy or dead link), reporting the failed open")
+            sendTrackDecodeError()
+            return
+        }
         guard Self.mayRerequestStream(earlier: streamRerequestTimes, now: now) else {
             os_log(.error, log: logger, "❌ Stream lost to a superseded request again - reporting the failed open")
             sendTrackDecodeError()
             return
         }
         streamRerequestTimes = streamRerequestTimes.filter { now.timeIntervalSince($0) < Self.streamRerequestWindow } + [now]
-        let serial = streamCommandSerial
-        // .default: persisted, so the rig can count it.
-        os_log(.default, log: logger, "🔁 A superseded request took this strm's stream - asking LMS to stream the song again (time +0)")
-        let command: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": [settings.playerMACAddress, ["time", "+0"]]
-        ]
-        sendJSONRPCCommandDirect(command, timeout: Self.streamRerequestPatience) { _ in }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamRerequestPatience) { [weak self] in
-            guard let self = self, self.streamCommandSerial == serial else { return }
-            os_log(.error, log: self.logger, "❌ LMS did not stream the song again - reporting the failed open")
-            self.sendTrackDecodeError()
+        voidStreamRerequest()
+        let id = UUID()
+        let player = settings.playerMACAddress
+        let status: [String: Any] = ["id": 1, "method": "slim.request", "params": [player, ["status", "-", 1, "tags:"]]]
+        let statusTask = sendJSONRPCCommandDirect(status, timeout: Self.streamRerequestStatusTimeout) { [weak self] reply in
+            DispatchQueue.main.async {
+                guard let self = self, let step = self.liveStreamRerequestStep(id) else { return }
+                guard step == .ask else {
+                    if step == .reportFailedOpen { self.sendTrackDecodeError() }
+                    return
+                }
+                guard let result = reply["result"] as? [String: Any], Self.statusAllowsStreamRerequest(result) else {
+                    self.pendingStreamRerequest = nil
+                    os_log(.default, log: self.logger, "❌ LMS is not waiting for this song from its start - reporting the failed open")
+                    self.sendTrackDecodeError()
+                    return
+                }
+                // .default: persisted, so the rig can count it.
+                os_log(.default, log: self.logger, "🔁 A superseded request took this strm's stream - asking LMS to stream the song again (time +0)")
+                let command: [String: Any] = ["id": 1, "method": "slim.request", "params": [player, ["time", "+0"]]]
+                self.pendingStreamRerequest?.task = self.sendJSONRPCCommandDirect(command, timeout: Self.streamRerequestPatience) { _ in }
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamRerequestPatience) { [weak self] in
+                    guard let self = self, let step = self.liveStreamRerequestStep(id) else { return }
+                    self.pendingStreamRerequest = nil
+                    guard step != .drop else { return }
+                    os_log(.error, log: self.logger, "❌ LMS did not stream the song again - reporting the failed open")
+                    self.sendTrackDecodeError()
+                }
+            }
         }
+        pendingStreamRerequest = (id, origin, statusTask)
     }
 
     /// Send STMu when the output buffer drains after a natural decode completion —
@@ -3970,7 +4106,8 @@ extension SlimProtoCoordinator {
 
     /// Same as above with a caller-chosen timeout, for server commands that hold
     /// the request open while they work (e.g. HitsPlaylist waits on Last.fm).
-    public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) {
+    @discardableResult
+    public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) -> URLSessionDataTask? {
         // os_log builds its arguments before it checks the level, so only
         // describe the request when debug logging is on (bd 92bz.10).
         if logger.isEnabled(type: .debug) {
@@ -3980,7 +4117,7 @@ extension SlimProtoCoordinator {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
             os_log(.error, log: logger, "❌ Failed to create JSON-RPC command")
             completion([:])
-            return
+            return nil
         }
 
         // CRITICAL FIX: Use direct LMS endpoint instead of Material's /material/jsonrpc.js
@@ -3992,7 +4129,7 @@ extension SlimProtoCoordinator {
         guard let url = URL(string: urlString) else {
             os_log(.error, log: logger, "❌ Invalid JSON-RPC URL: %{public}s", urlString)
             completion([:])
-            return
+            return nil
         }
         
         var request = URLRequest(url: url)
@@ -4045,6 +4182,7 @@ extension SlimProtoCoordinator {
         }
         
         task.resume()
+        return task
     }
 
     /// Toggles shuffle mode through LMS's 3-state cycle: off→songs→albums→off
@@ -6233,6 +6371,7 @@ extension SlimProtoCoordinator {
     private func playLifeboatTrackNow(index: Int, from position: Double = 0) -> Bool {
         guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
         clearHeldTrackEnd()
+        voidStreamRerequest()  // our own copy plays now: LMS's stream is not wanted
         decodingCopy = CopySource(index: index, id: track.id)
         playingCopy = decodingCopy
         lifeboatActive = true

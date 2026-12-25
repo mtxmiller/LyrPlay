@@ -145,10 +145,19 @@ python3 scripts/smoke/targeted.py /tmp/app.log T6 T7      # a subset
 T6 is the case behind bd 92bz.30: LMS serves a player's stream to whichever
 `/stream` connection asks (the request names the player, not the song), so a
 superseded request that reaches LMS after the next `strm` takes the start of
-the new song, and the open for that `strm` gets what is left. The app then
-asks LMS for the stream again (`time +0`) instead of reporting STMn. T7
-(rapid skips) and S3 from a fresh launch reach the same case without the
-proxy's help now and then (S3: 1–2 of 10 launches before the fix).
+the new song, and the open for that `strm` gets what is left. The app cancels
+a superseded open (`BASS_StreamCancel`), which closes its socket but cannot
+recall a request already sent; when the open for the current `strm` still
+finds no start, the app checks `status` and asks LMS for the stream again
+(`time +0`) instead of reporting STMn. T6 passes on what LMS shows (track 3
+from its start, position following the clock, no STMn), whichever way the
+app got there, and prints which. T7 (rapid skips) and S3 from a fresh launch
+reach the same case without the proxy's help now and then (S3: 2 of 10
+launches before the fix).
+
+Not covered: a `time +0` POST delayed on its own while the user skips again.
+The proxy holds connections by kind or path, not one JSON-RPC request by its
+body, and what it holds it still delivers after the client has closed.
 
 ## Roadmap
 
