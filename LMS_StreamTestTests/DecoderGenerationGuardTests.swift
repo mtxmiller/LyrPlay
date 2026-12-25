@@ -14,9 +14,14 @@ final class DecoderGenerationGuardTests {
     private final class Recorder: AudioStreamDecoderDelegate {
         var completed = 0
         var errors = 0
+        var lostStreams = 0
         func audioStreamDecoderDidCompleteTrack(_ decoder: AudioStreamDecoder) { completed += 1 }
         func audioStreamDecoderDidEncounterError(_ decoder: AudioStreamDecoder, error: Int) { errors += 1 }
-        func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool) { errors += 1 }
+        func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool,
+                                                   lostStreamToSupersededOpen: Bool) {
+            errors += 1
+            if lostStreamToSupersededOpen { lostStreams += 1 }
+        }
         func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder) {}
         func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder) {}
         func audioStreamDecoderDidDrainAfterTrackComplete(_ decoder: AudioStreamDecoder) {}
@@ -99,6 +104,12 @@ final class DecoderGenerationGuardTests {
         }
 
         func answer() { answerNow.signal() }
+
+        /// Answers and closes the connection; `close()` still waits for the thread.
+        func answerAndHangUp() {
+            answerNow.signal()
+            closeNow.signal()
+        }
 
         /// Ends the exchange, whatever state it is in, and waits for its thread.
         func close() {
@@ -273,6 +284,162 @@ final class DecoderGenerationGuardTests {
             slowServer.answer()                         // the open returns
             await decodeWorkDelivered(decoder)
             #expect(!decoder.hasDeferredTrack)
+        }
+    }
+
+    // MARK: - A superseded request takes the next strm's stream (bd 92bz.30)
+    // LMS answers the old request with the start of the new song; the open
+    // for the new strm then finds no start (here: an empty answer).
+
+    @Test func anOpenThatLosesItsStreamToASupersededOneSaysSo() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())      // the request is on the wire
+            decoder.stopDecoding()                     // the user skips: strm q,
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")  // strm s
+            stale.answer()                             // LMS answers the old request
+            #expect(await current.waitForRequest())    // the superseded open is back, the next one asks
+            current.answerAndHangUp()                  // nothing left for it
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 1)
+        }
+    }
+
+    /// As a skip arrives from LMS: strm q cancels the open, which is back before
+    /// the strm s, and the start for the s stops once more before it opens.
+    @Test func theStopBeforeAStartDoesNotForgetTheCancelledOpen() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())      // the request is on the wire
+            decoder.stopDecoding()                     // strm q: the open is cancelled
+            decoder.waitForQueuedDecodeWork()          // and has come back
+            decoder.stopDecoding()                     // strm s: stop,
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")  // then start
+            #expect(await current.waitForRequest())
+            current.answerAndHangUp()                  // LMS gave the start of the song to the old request
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 1)
+        }
+    }
+
+    /// A stop cancels the open in flight (BASS_StreamCancel): the start behind
+    /// it runs without the server ever answering, well inside the 15 s open
+    /// timeout, and the cancelled open reports nothing.
+    @Test func aStopCancelsTheOpenInFlight() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let silent = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            decoder.startDecodingFromURL("http://127.0.0.1:\(silent.port)/stream.wav", format: "wav")
+            #expect(await silent.waitForRequest())     // the open is waiting for an answer that never comes
+            let stopped = Date()
+            decoder.stopDecoding()                     // strm q
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+            await decodeWorkDelivered(decoder)
+            #expect(Date().timeIntervalSince(stopped) < 5)
+            #expect(recorder.completed == 1)
+            #expect(recorder.errors == 0)
+            #expect(recorder.lostStreams == 0)
+        }
+    }
+
+    /// So does a newer start with no stop before it.
+    @Test func aNewerStartCancelsTheOpenInFlight() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let silent = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            decoder.startDecodingFromURL("http://127.0.0.1:\(silent.port)/stream.wav", format: "wav")
+            #expect(await silent.waitForRequest())
+            let superseded = Date()
+            decoder.startDecodingFromURL(try wavFileURL(rate: 44100, seconds: 0.3), format: "wav")
+            await decodeWorkDelivered(decoder)
+            #expect(Date().timeIntervalSince(superseded) < 5)
+            #expect(recorder.completed == 1)
+            #expect(recorder.errors == 0)
+        }
+    }
+
+    /// Decoding goes on across a disconnect: an open superseded before it that
+    /// comes back around it leaves no mark for the next connection's opens.
+    @Test func aSupersededOpenFromBeforeADisconnectLeavesNoMark() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())
+            decoder.stopDecoding()                     // superseded and cancelled: on its way back
+            decoder.forgetSupersededOpen()             // the connection drops, before or after it lands
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")
+            #expect(await current.waitForRequest())
+            current.answerAndHangUp()
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 0)
+        }
+    }
+
+    /// Nor does an open that began before the disconnect read the mark after it.
+    @Test func anOpenFromBeforeADisconnectIsNotCalledALostStream() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())
+            decoder.stopDecoding()
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")
+            #expect(await current.waitForRequest())    // the superseded open is back: the mark is set
+            decoder.forgetSupersededOpen()             // the connection drops while this open waits
+            current.answerAndHangUp()
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 0)
+        }
+    }
+
+    @Test func anOpenThatFailsOnItsOwnIsTheSongsFault() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let current = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(current.port)/stream.wav", format: "wav")
+            #expect(await current.waitForRequest())
+            current.answerAndHangUp()
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 0)
+        }
+    }
+
+    @Test func anOpenThatSucceedsAnswersForTheSupersededOneBeforeIt() async throws {
+        try await scenario {
+            let (decoder, recorder) = makeDecoder()
+            let stale = try server(reply: Self.wav(rate: 44100, seconds: 1))
+            let good = try server(reply: Self.wav(rate: 44100, seconds: 0.3))
+            let bad = try server(reply: Data())
+            decoder.startDecodingFromURL("http://127.0.0.1:\(stale.port)/stream.wav", format: "wav")
+            #expect(await stale.waitForRequest())
+            decoder.stopDecoding()
+            decoder.startDecodingFromURL("http://127.0.0.1:\(good.port)/stream.wav", format: "wav")
+            stale.answer()
+            #expect(await good.waitForRequest())
+            good.answerAndHangUp()                     // answered in full: this open got its song
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.completed == 1)
+            decoder.stopDecoding()
+            decoder.startDecodingFromURL("http://127.0.0.1:\(bad.port)/stream.wav", format: "wav")
+            #expect(await bad.waitForRequest())
+            bad.answerAndHangUp()
+            await decodeWorkDelivered(decoder)
+            #expect(recorder.errors == 1)
+            #expect(recorder.lostStreams == 0)
         }
     }
 }

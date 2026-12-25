@@ -438,6 +438,11 @@ class AudioManager: NSObject, ObservableObject {
         return streamDecoder.streamState()
     }
 
+    /// See AudioStreamDecoder.forgetSupersededOpen (bd 92bz.30).
+    func forgetSupersededStreamOpen() {
+        streamDecoder.forgetSupersededOpen()
+    }
+
     /// Continue the cut track from a downloaded copy (see AudioStreamDecoder).
     func continueFromLocalFile(path: String, estimatedSeconds: Double, searchSeconds: Double, minimumConfidence: Float,
                                completion: @escaping (Result<AudioStreamDecoder.ContinuationResult,
@@ -1066,7 +1071,13 @@ extension AudioManager: AudioStreamDecoderDelegate {
         slimClient?.sendTrackDecodeError()
     }
 
-    func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool) {
+    func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool,
+                                               lostStreamToSupersededOpen: Bool) {
+        if lostStreamToSupersededOpen, let slimClient = slimClient {
+            os_log(.error, log: logger, "❌ Stream open failed: %d right after a superseded open - its request took this stream, asking LMS for it again", error)
+            slimClient.rerequestStreamLostToSupersededOpen()
+            return
+        }
         os_log(.error, log: logger, "❌ Stream open failed: %d (gapless start: %{public}s) - sending STMn to server",
                error, wasGaplessStart ? "YES" : "NO")
         slimClient?.sendTrackDecodeError(keepGaplessQueue: wasGaplessStart)

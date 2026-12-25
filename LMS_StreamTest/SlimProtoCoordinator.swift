@@ -650,6 +650,14 @@ class SlimProtoCoordinator: ObservableObject {
     private var statElapsedOffset: Double = 0
     /// The last STAT since the last strm was STMn: LMS skips ahead from the failed song.
     private var decodeErrorSinceStrm = false
+    /// Counts LMS's strm 's', 'q' and 'f' (bd 92bz.30).
+    private var streamCommandSerial = 0
+    /// Counts SlimProto connects and disconnects: a failed open belongs to
+    /// the connection its strm arrived on (bd 92bz.30).
+    private var streamConnectionEpoch = 0
+    /// Asks LMS to stream a song again after a superseded request took its
+    /// stream. Main thread only.
+    private lazy var streamRerequest = makeStreamRerequest()
     /// The STMd of a copy queued behind the playing song waits until that copy
     /// plays: at most one song queued behind the playing one.
     private var copyDecodeEndHeld = false
@@ -855,6 +863,7 @@ class SlimProtoCoordinator: ObservableObject {
         // Store current settings for change detection
         lastKnownHost = host
         lastKnownPort = port
+        streamRerequest.void()  // asked of the server we are leaving
 
         // Update the client
         client.updateServerSettings(host: host, port: port)
@@ -1954,6 +1963,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
     func slimProtoDidConnect() {
         os_log(.info, log: logger, "✅ Connection established")
         lastConnectedAt = Date()
+        streamConnectionEpoch += 1
         audibleRecoveryRetries = 0  // retry budget is per connection (bd 6lvg)
         connectionManager.didConnect()
         syncControllerReset(reason: "slimProtoDidConnect")
@@ -2004,6 +2014,9 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
 
     func slimProtoDidDisconnect(error: Error?) {
         os_log(.info, log: logger, "🔌 Connection lost")
+        streamConnectionEpoch += 1
+        streamRerequest.void()  // the failed open belonged to this connection
+        audioManager.forgetSupersededStreamOpen()
         serverUnreachableSince = serverUnreachableSince ?? Date()
         // Copies riding out a dead command channel: now a plain outage, and the
         // reconnect moves LMS to them as after any other.
@@ -2390,6 +2403,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {
         lastServerStreamStartAt = Date()
+        streamCommandSerial += 1
+        streamRerequest.streamStartAccepted()
         userPlayUndeliveredSince = nil
         resetSlowLinkStateForNewStream()
         clearHeldTrackEnd()
@@ -2440,6 +2455,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) {
         userPlayUndeliveredSince = nil
         lastServerStreamStartAt = Date()
+        streamCommandSerial += 1
         // A stream that starts while we play is the next track's (LMS sends it
         // after our STMd); a start, seek or jump flushes playback first.
         // (A copy kept playing over our own jump's stop is not a next track.)
@@ -2455,6 +2471,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             lifeboat.removeAll()  // switched off: don't keep copies around
         }
         muteForgottenRestartOverCopies()
+        streamRerequest.streamStartAccepted()  // after the mute above: it counts as a recovery
         // A saved copy riding out a dead command channel: this strm may be a
         // late landing of the press's jump or play. If LMS can't answer which
         // song it is, its stream can't load either: keep the copy (below).
@@ -2897,6 +2914,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     func didStopStream() {
         os_log(.info, log: logger, "⏹️ Server stop command")
+        streamCommandSerial += 1
+        streamRerequest.void()
         // The strm after this stop may be another song: its first status
         // answer can still carry this song's elapsed (CopyPlaybackDecision.askAgainDelay).
         indexAtLastStop = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
@@ -3055,6 +3074,44 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         }
         os_log(.error, log: logger, "❌ Track decode error - sending STMn to server")
         client.sendStatus("STMn")
+    }
+
+    /// The open for the current strm found no start of the song because a
+    /// superseded request had taken it: see StreamRerequest. bd 92bz.30
+    func rerequestStreamLostToSupersededOpen() {
+        streamRerequest.openLostStream()
+    }
+
+    private func makeStreamRerequest() -> StreamRerequest {
+        func request(_ command: [Any]) -> (TimeInterval, @escaping ([String: Any]) -> Void) -> StreamRerequestCancellable? {
+            return { [weak self] timeout, completion in
+                guard let self = self else { return nil }
+                let jsonRPC: [String: Any] = ["id": 1, "method": "slim.request",
+                                              "params": [self.settings.playerMACAddress, command]]
+                return self.sendJSONRPCCommandDirect(jsonRPC, timeout: timeout) { reply in
+                    DispatchQueue.main.async { completion(reply) }
+                }
+            }
+        }
+        return StreamRerequest(environment: StreamRerequest.Environment(
+            origin: { [unowned self] in
+                StreamRerequest.Origin(connectionEpoch: self.streamConnectionEpoch,
+                                       streamCommands: self.streamCommandSerial,
+                                       server: self.settings.buildURLString(path: "/jsonrpc.js"))
+            },
+            conditions: { [unowned self] in
+                StreamRerequest.Conditions(
+                    connectionLive: self.connectionIsLive,
+                    playingCopies: self.decodingCopy != nil || self.playingCopy != nil || self.lifeboatActive
+                        || self.copiesOverDeadCommands,
+                    inSyncGroup: self.syncGroupID != nil,
+                    recovering: self.isRecoveryInProgress || self.silentRecoveryOwnsMute
+                        || self.audioManager.isSilentRecoveryMuted || self.lifeboatRestartMuted)
+            },
+            requestStatus: request(["status", "-", 1, "tags:"]),
+            requestRestart: request(["time", "+0"]),
+            reportFailedOpen: { [weak self] in self?.sendTrackDecodeError() },
+            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }))
     }
 
     /// Send STMu when the output buffer drains after a natural decode completion —
@@ -3987,7 +4044,8 @@ extension SlimProtoCoordinator {
 
     /// Same as above with a caller-chosen timeout, for server commands that hold
     /// the request open while they work (e.g. HitsPlaylist waits on Last.fm).
-    public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) {
+    @discardableResult
+    public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) -> URLSessionDataTask? {
         // os_log builds its arguments before it checks the level, so only
         // describe the request when debug logging is on (bd 92bz.10).
         if logger.isEnabled(type: .debug) {
@@ -3997,7 +4055,7 @@ extension SlimProtoCoordinator {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
             os_log(.error, log: logger, "❌ Failed to create JSON-RPC command")
             completion([:])
-            return
+            return nil
         }
 
         // CRITICAL FIX: Use direct LMS endpoint instead of Material's /material/jsonrpc.js
@@ -4009,7 +4067,7 @@ extension SlimProtoCoordinator {
         guard let url = URL(string: urlString) else {
             os_log(.error, log: logger, "❌ Invalid JSON-RPC URL: %{public}s", urlString)
             completion([:])
-            return
+            return nil
         }
         
         var request = URLRequest(url: url)
@@ -4070,6 +4128,7 @@ extension SlimProtoCoordinator {
         }
         
         task.resume()
+        return task
     }
 
     /// Toggles shuffle mode through LMS's 3-state cycle: off→songs→albums→off
@@ -6262,6 +6321,7 @@ extension SlimProtoCoordinator {
     private func playLifeboatTrackNow(index: Int, from position: Double = 0) -> Bool {
         guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
         clearHeldTrackEnd()
+        streamRerequest.void()  // our own copy plays now: LMS's stream is not wanted
         decodingCopy = CopySource(index: index, id: track.id)
         playingCopy = decodingCopy
         lifeboatActive = true
