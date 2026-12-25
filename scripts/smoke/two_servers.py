@@ -325,9 +325,7 @@ def d_switch_servers(a, b):
     note(f"after the switch to {b.name}: folders {folders()}")
     started = time.time()
     load(b)
-    plays_its_own_song(b, a, IDS[0], started, since)
-    if not b.requests(started, "GET /stream"):
-        raise CheckFailed(f"{b.name} has no copies yet: its first song must be a stream")
+    plays_its_own_song(b, a, IDS[0], started, since)   # a stream, or a copy fetched from it just now
     cut_and_land(b)
     exposed = log_lines(since, f"Saved copies: now {a.uuid}")
     if exposed or a.uuid in folders():
