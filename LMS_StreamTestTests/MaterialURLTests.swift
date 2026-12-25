@@ -19,4 +19,16 @@ struct MaterialURLTests {
         #expect(value.removingPercentEncoding == "Küche 多")
         #expect(URL(string: "http://192.168.1.8:9000/material/?player=\(value)&single") != nil)
     }
+
+    @Test func serverIsSchemeHostAndPort() throws {
+        func server(_ text: String) throws -> String { MaterialURL.server(of: try #require(URL(string: text))) }
+        let primary = try server("http://192.168.1.8:9010/material/?hide=mediaControls")
+        #expect(primary == "http://192.168.1.8:9010")
+        // Another query (rotation, player focus) or a login is the same server.
+        #expect(try server("http://me:pw@192.168.1.8:9010/material/?single&topPad=59") == primary)
+        // Another port, host or scheme is another server (bd 92bz.22).
+        #expect(try server("http://192.168.1.8:9020/material/") != primary)
+        #expect(try server("http://10.0.0.2:9010/material/") != primary)
+        #expect(try server("https://192.168.1.8:9010/material/") != primary)
+    }
 }

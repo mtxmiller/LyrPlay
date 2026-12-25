@@ -514,15 +514,11 @@ struct ContentView: View {
                 return
             }
 
-            // Server actually changed - reload WebView and reconnect
-            os_log(.info, log: logger, "🔄 Active server changed: %{public}s → %{public}s - reloading WebView",
+            // Server actually changed - reconnect. The WebView loads the new server in
+            // updateUIView: this runs before the property has changed, so
+            // materialWebURL still names the old server here.
+            os_log(.info, log: logger, "🔄 Active server changed: %{public}s → %{public}s",
                    previous.displayName, newServer.displayName)
-
-            // Force WebView reload with new server URL
-            if let webView = webView, let newURL = URL(string: materialWebURL) {
-                webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
-                os_log(.info, log: logger, "✅ WebView reloaded for server switch to: %{public}s", settings.activeServerHost)
-            }
 
             // Update SlimProto connection to new server
             slimProtoCoordinator.updateServerSettings(
@@ -1449,9 +1445,14 @@ struct WebView: UIViewRepresentable {
             recalcWebViewLayout(uiView)
         }
 
-        // Check if host changed - reload if server switched
-        if let currentURL = uiView.url, currentURL.host != url.host {
-            uiView.load(Self.materialRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
+        // The server changed (switch, failover, or its address edited): load it. The
+        // normal cache policy: the page itself is always fetched, and its files carry
+        // Material's version in their address, so an update is never missed.
+        let server = MaterialURL.server(of: url)
+        if server != context.coordinator.loadedServer {
+            context.coordinator.loadedServer = server
+            os_log(.info, log: logger, "Server changed - loading Material from %{public}s", server)
+            uiView.load(Self.materialRequest(url: url))
         }
     }
     
@@ -1469,6 +1470,9 @@ struct WebView: UIViewRepresentable {
         /// value (including 0) always injects once. Prevents redundant JS on every
         /// updateUIView call (which SwiftUI fires for many unrelated reasons).
         var lastInjectedTopInset: CGFloat = -1
+        /// The server Material was last loaded from. Not uiView.url: WebKit rewrites
+        /// that (lowercase host, no default port), so comparing it could load forever.
+        var loadedServer: String
         /// Set by dismantleUIView: this web view is off screen for good (bd f9r0).
         var isDismantled = false
         private let logger = OSLog(subsystem: "com.lmsstream", category: "WebViewCoordinator")
@@ -1485,6 +1489,7 @@ struct WebView: UIViewRepresentable {
         
         init(_ parent: WebView) {
             self.parent = parent
+            self.loadedServer = MaterialURL.server(of: parent.url)
             super.init()
             os_log(.info, log: logger, "Coordinator initialized")
         }

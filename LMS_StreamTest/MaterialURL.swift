@@ -12,4 +12,10 @@ enum MaterialURL {
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
         return text.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
     }
+
+    /// The server a Material address names (scheme, host, port), without its
+    /// login: two servers can share a host and differ only in the port.
+    static func server(of url: URL) -> String {
+        "\(url.scheme ?? "")://\(url.host ?? ""):\(url.port.map(String.init) ?? "")"
+    }
 }
