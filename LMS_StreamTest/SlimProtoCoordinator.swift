@@ -659,6 +659,13 @@ class SlimProtoCoordinator: ObservableObject {
         let verified: Bool
     }
     private var connectionIdentity: ConnectionIdentity?
+    /// The server what is saved for recovery now belongs to (RecoveryStore;
+    /// recorded with each write, nothing decides from it yet). Main thread only.
+    var recoveryOwner: RecoveryStore.Owner {
+        RecoveryStore.Owner.current(
+            verified: verifiedServerIdentity, socket: client.socketServer?.endpoint,
+            settings: ServerEndpoint(host: settings.activeServerHost, webPort: settings.activeServerWebPort))
+    }
     /// Asks the LMS behind each new connection for its uuid. Main thread only.
     private lazy var serverIdentityProbe = makeServerIdentityProbe()
     /// The STMd of a copy queued behind the playing song waits until that copy
@@ -704,6 +711,7 @@ class SlimProtoCoordinator: ObservableObject {
             forName: .replayGainModeChanged, object: nil, queue: .main) { [weak self] note in
             self?.replayGainModeChanged(note)
         }
+        RecoveryStore.shared.ownerProvider = { [weak self] in self?.recoveryOwner }
 
         #if DEBUG
         os_log(.info, log: logger, "SlimProtoCoordinator initialized with Material-style time tracking")
@@ -1045,8 +1053,8 @@ class SlimProtoCoordinator: ObservableObject {
             
             // Save to user preferences for recovery (using live position, not server time)
             self.setRecoveryIndexFromServer(playlistCurIndex)
-            UserDefaults.standard.set(currentPosition, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+            RecoveryStore.shared.setPosition(currentPosition)
+            RecoveryStore.shared.setTimestamp(Date())
             
             os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
         }
@@ -1062,7 +1070,6 @@ class SlimProtoCoordinator: ObservableObject {
     /// All writes now route through the two methods below. UserDefaults-backed
     /// (thread-safe) because the position-save write arrives on a URLSession
     /// completion thread.
-    private static let recoveryIndexBumpStampKey = "lyrplay_recovery_index_bumped_at"
 
     /// Reject a server-derived index that moves BACKWARD within a short window
     /// after a local boundary bump — it's a stale in-flight response. Backward
@@ -1076,12 +1083,12 @@ class SlimProtoCoordinator: ObservableObject {
     func bumpRecoveryIndexAtBoundary() {
         // Missing index: bumping would invent track 1, a valid jump target.
         // Leave it missing; the 3s poll or recovery's status query fills it in (bd 27ye).
-        guard let bumped = Self.indexAfterBoundary(UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int) else {
+        guard let bumped = Self.indexAfterBoundary(RecoveryStore.shared.index().value) else {
             os_log(.info, log: logger, "📍 Track boundary: no recovery index saved - not bumping")
             return
         }
-        UserDefaults.standard.set(bumped, forKey: "lyrplay_recovery_index")
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.recoveryIndexBumpStampKey)
+        RecoveryStore.shared.setIndex(bumped)
+        RecoveryStore.shared.setIndexBumpedAt(Date().timeIntervalSince1970)
         os_log(.info, log: logger, "📍 Track boundary: recovery index incremented to %d", bumped)
     }
 
@@ -1099,11 +1106,11 @@ class SlimProtoCoordinator: ObservableObject {
             os_log(.info, log: logger, "📍 Ignoring server recovery index %d - playing downloaded copies", index)
             return
         }
-        let current = UserDefaults.standard.integer(forKey: "lyrplay_recovery_index")
-        let bumpedAt = UserDefaults.standard.double(forKey: Self.recoveryIndexBumpStampKey)
+        let current = RecoveryStore.shared.indexOrZero().value
+        let bumpedAt = RecoveryStore.shared.indexBumpedAt().value
         let sinceBump = Date().timeIntervalSince1970 - bumpedAt
         if Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) {
-            UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
+            RecoveryStore.shared.setIndex(index)
         } else {
             os_log(.info, log: logger, "📍 Rejected stale server recovery index %d (current %d, %.1fs after boundary bump)", index, current, sinceBump)
         }
@@ -1497,9 +1504,9 @@ class SlimProtoCoordinator: ObservableObject {
         // which supports seeking via server-side transcoding. Playlist jump recovery works for all formats.
 
         // Check if we have recovery data (no time limit - like other music players)
-        let hasTimestamp = UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil
-        let savedIndex = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
-        let savedPosition = UserDefaults.standard.double(forKey: "lyrplay_recovery_position")
+        let hasTimestamp = RecoveryStore.shared.hasTimestamp().value
+        let savedIndex = RecoveryStore.shared.index().value
+        let savedPosition = RecoveryStore.shared.position().value
         let isAudibleRetry = shouldPlay && outageHoldActive && audibleRecoveryTarget != nil
 
         // Position saved but no index (before 1.8.1 build 4 a successful jump
@@ -1684,11 +1691,10 @@ class SlimProtoCoordinator: ObservableObject {
                 // read only the index. Deleting it left a car with copies and no
                 // way to find them when the next Play hit a weak link (2026-11-17).
                 // (A boundary bump since the jump was sent wins: it is newer.)
-                if UserDefaults.standard.double(forKey: Self.recoveryIndexBumpStampKey) < jumpSentAt {
-                    UserDefaults.standard.set(savedIndex, forKey: "lyrplay_recovery_index")
+                if RecoveryStore.shared.indexBumpedAt().value < jumpSentAt {
+                    RecoveryStore.shared.setIndex(savedIndex)
                 }
-                UserDefaults.standard.removeObject(forKey: "lyrplay_recovery_position")
-                UserDefaults.standard.removeObject(forKey: "lyrplay_recovery_timestamp")
+                RecoveryStore.shared.remove(.position, .timestamp)
             }
         }
     }
@@ -1719,7 +1725,7 @@ class SlimProtoCoordinator: ObservableObject {
                 return
             }
             // Left by builds that gated recovery on background time; nothing reads it now.
-            UserDefaults.standard.removeObject(forKey: "lyrplay_backgrounded_at")
+            RecoveryStore.shared.remove(.backgroundedAt)
 
             // Double-trigger suppression (bd 34l, captured in device log): the
             // background reconnect timer can race the foreground wake and fire a
@@ -1891,7 +1897,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         reconnectTargetFromLifeboat = lifeboatUsed
         reconnectTarget = (reconnect && (outageHoldActive || lifeboatUsed)) ? Self.savedRecoveryTarget(
             hasTimestamp: true,
-            index: UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+            index: RecoveryStore.shared.index().value,
             position: getCurrentTimeForSaving()) : nil
         reconnectTargetTrack = reconnectTarget.flatMap { lifeboat.track(at: $0.index) }.map { ($0.id, $0.duration) }
         os_log(.info, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
@@ -1999,8 +2005,8 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         // Use interpolated server time (not decoder position) for accurate recovery
         let position = getCurrentTimeForSaving()
         if position > 0 {
-            UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+            RecoveryStore.shared.setPosition(position)
+            RecoveryStore.shared.setTimestamp(Date())
             os_log(.info, log: logger, "💾 Saved recovery state on disconnect: %.2f seconds (interpolated)", position)
         }
 
@@ -2862,7 +2868,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         streamRerequest.void()
         // The strm after this stop may be another song: its first status
         // answer can still carry this song's elapsed (CopyPlaybackDecision.askAgainDelay).
-        indexAtLastStop = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
+        indexAtLastStop = RecoveryStore.shared.index().value
         resetSlowLinkStateForNewStream()
         copyDecisionGeneration += 1  // a status reply for the strm before this stop is void
         reportZeroElapsedWhileDeciding = false
@@ -2912,7 +2918,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             connectedFor: lastConnectedAt.map { Date().timeIntervalSince($0) },
             localState: audioManager.getPlayerState(),
             shownPosition: shownPosition,
-            savedPosition: UserDefaults.standard.double(forKey: "lyrplay_recovery_position"))
+            savedPosition: RecoveryStore.shared.position().value)
 
         audioManager.stop()
 
@@ -3182,7 +3188,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // moves LMS to us, as after any copy played offline). Fresh, not gapless:
         // queued onto the drained push stream its boundary never fires (rig O22).
         if !linkUsable, lifeboatEnabled, !lifeboatActive,
-           let index = decodingCopy?.index ?? UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+           let index = decodingCopy?.index ?? RecoveryStore.shared.index().value,
            startCopyAfterDrain(index: index + 1) {
             return
         }
@@ -3192,7 +3198,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // arriving, so it looked delivered): LMS then has no next track (bd v4bu).
         // A strm since the STMd is the next song on its way, however slowly.
         if linkUsable, (lastServerStreamStartAt ?? .distantPast) < (decodeEndSentAt ?? .distantPast),
-           let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int {
+           let index = RecoveryStore.shared.index().value {
             let track = lifeboat.track(at: index)
             confirmLMSMovedOn(fromIndex: index, id: track?.id, duration: track?.duration)
         }
@@ -3222,7 +3228,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         simpleTimeTracker.updateFromServer(time: 0.0, duration: 0.0, playing: true)
         os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🔄 Reset SimpleTimeTracker to 0.0 for new track start")
 
-        if lifeboatActive, let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+        if lifeboatActive, let index = RecoveryStore.shared.index().value,
            let track = lifeboat.track(at: index) {
             // Offline: LMS can't tell us what's playing.
             audioManager.updateTrackMetadata(title: track.title, artist: track.artist, album: track.album,
@@ -3739,8 +3745,8 @@ extension SlimProtoCoordinator {
             // Local save first (instant, survives network transitions like CarPlay disconnect)
             let position = getCurrentTimeForSaving()
             if position > 0 {
-                UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-                UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+                RecoveryStore.shared.setPosition(position)
+                RecoveryStore.shared.setTimestamp(Date())
             }
             // Server roundtrip overwrites with authoritative data if reachable
             saveCurrentPositionForRecovery()
@@ -3852,9 +3858,9 @@ extension SlimProtoCoordinator {
         beginOutageHold(reason: "user play took over silent recovery")
         if audibleRecoveryTarget == nil {
             audibleRecoveryTarget = Self.savedRecoveryTarget(
-                hasTimestamp: UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil,
-                index: UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
-                position: UserDefaults.standard.double(forKey: "lyrplay_recovery_position"))
+                hasTimestamp: RecoveryStore.shared.hasTimestamp().value,
+                index: RecoveryStore.shared.index().value,
+                position: RecoveryStore.shared.position().value)
         }
         sendNormalJSONRPCCommand("play")
         return true
@@ -3878,7 +3884,7 @@ extension SlimProtoCoordinator {
         // A weak link may never let the server answer: then the copies play.
         scheduleCopyFallbackForPlay()
 
-        let savedPosition = UserDefaults.standard.double(forKey: "lyrplay_recovery_position")
+        let savedPosition = RecoveryStore.shared.position().value
         if savedPosition > 0 && outageHoldActive {
             simpleTimeTracker.updateFromServer(time: savedPosition, playing: false)
             holdTimeUntilRecoveryJump = true
@@ -4870,7 +4876,7 @@ extension SlimProtoCoordinator {
         let intact = stream.connected || stream.completedNaturally
         let state = audioManager.getPlayerState()
         if stream.completedNaturally && !stream.connected && state != "Playing" && state != "Paused",
-           let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+           let index = RecoveryStore.shared.index().value,
            let duration = lifeboat.track(at: index)?.duration, duration > 0,
            max(stream.decodedEndSeconds ?? 0, getCurrentTimeForSaving()) >= duration - 3 {
             // The track really ended (the plan's duration says so) and drained
@@ -4945,7 +4951,7 @@ extension SlimProtoCoordinator {
                 let result = response["result"] as? [String: Any]
                 let mode = result?["mode"] as? String
                 let index = Self.playlistIndex(fromStatus: result)
-                let local = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
+                let local = RecoveryStore.shared.index().value
                 let check = Self.keptSessionCheck(serverMode: mode, serverIndex: index, localIndex: local)
                 os_log(.info, log: self.logger, "🔁 Reconnected, audio never stopped; LMS: %{public}s track %{public}s (ours %{public}s) → %{public}s",
                        mode ?? "?", index.map(String.init) ?? "?", local.map(String.init) ?? "?", String(describing: check))
@@ -5141,9 +5147,9 @@ extension SlimProtoCoordinator {
                         os_log(.info, log: self.logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
                                target.index, target.position)
                         self.lifeboatRestartMuted = false
-                        UserDefaults.standard.set(target.index, forKey: "lyrplay_recovery_index")
-                        UserDefaults.standard.set(target.position, forKey: "lyrplay_recovery_position")
-                        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+                        RecoveryStore.shared.setIndex(target.index)
+                        RecoveryStore.shared.setPosition(target.position)
+                        RecoveryStore.shared.setTimestamp(Date())
                         // LMS's restart says "play": still land paused (review H5).
                         self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
                         return
@@ -5267,7 +5273,7 @@ extension SlimProtoCoordinator {
             let stream = self.audioManager.pushStreamState()
             let trackTime = self.getCurrentInterpolatedTime().time
             let buffered = self.audioManager.bufferedPlaybackSeconds()
-            let localIndex = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
+            let localIndex = RecoveryStore.shared.index().value
             let statusCommand: [String: Any] = [
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", 2, "tags:d"]]
@@ -5356,7 +5362,7 @@ extension SlimProtoCoordinator {
     }
 
     private func recoverFromCutDownload(tryCopy: Bool = true) {
-        if tryCopy, let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int {
+        if tryCopy, let index = RecoveryStore.shared.index().value {
             let stream = audioManager.pushStreamState()
             if continueFromCopy(index: stream.decodingAhead ? index + 1 : index, stream: stream) { return }
         }
@@ -5662,7 +5668,7 @@ extension SlimProtoCoordinator {
             let stream = self.audioManager.pushStreamState()
             guard stream.connected, !stream.completedNaturally,
                   self.audioManager.bufferedPlaybackSeconds() < Self.lifeboatSwitchMargin,
-                  let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+                  let index = RecoveryStore.shared.index().value,
                   self.lifeboat.fileURL(forIndex: stream.decodingAhead ? index + 1 : index) != nil else { return }
             self.audioManager.abandonNetworkStream()
         }
@@ -5712,7 +5718,7 @@ extension SlimProtoCoordinator {
             if startLifeboatTrack(index: copy.index + 1) { return true }
             return holdDownloadEnd(askNow: false)
         }
-        guard let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int else {
+        guard let index = RecoveryStore.shared.index().value else {
             return live ? false : holdDownloadEnd(askNow: false)
         }
         let decodingIndex = stream.decodingAhead ? index + 1 : index
@@ -5886,9 +5892,9 @@ extension SlimProtoCoordinator {
         lifeboatActive = true
         lifeboatUsed = true
         connectionManager.persistForPlayback = true
-        UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
-        UserDefaults.standard.set(0.0, forKey: "lyrplay_recovery_position")
-        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        RecoveryStore.shared.setIndex(index)
+        RecoveryStore.shared.setPosition(0.0)
+        RecoveryStore.shared.setTimestamp(Date())
         audioManager.startPushStreamPlayback(url: file.absoluteString, format: currentStreamFormat,
                                              replayGain: lifeboatGain(index: index), isGapless: false,
                                              startTime: 0, waitForUnpause: false)
@@ -5950,7 +5956,7 @@ extension SlimProtoCoordinator {
         guard lifeboatEnabled, lifeboat.server == (sessionServer ?? currentSessionServer), !linkUsable,
               lifeboatActive || lifeboatPausedLocally
                 || ((networkUnavailable || outageHoldActive) && audioManager.getPlayerState() == "Playing"),
-              let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+              let index = RecoveryStore.shared.index().value,
               let track = lifeboat.track(at: index) else { return nil }
         var seconds = Self.offlineSecondsLeft(from: index, elapsed: getCurrentInterpolatedTime().time,
                                               duration: { self.lifeboat.track(at: $0)?.duration },
@@ -5988,7 +5994,7 @@ extension SlimProtoCoordinator {
         let playing = offlinePlaybackStatus
         let offer = playing == nil ? savedMusicOffer : nil
         guard playing != nil || offer != nil,
-              let index = playing != nil ? UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int : offer?.index,
+              let index = playing != nil ? RecoveryStore.shared.index().value : offer?.index,
               let track = lifeboat.track(at: index) else { return nil }
         func item(_ t: LifeboatCache.Track) -> OfflinePlayerState.Item {
             OfflinePlayerState.Item(index: t.index, title: t.title, artist: t.artist, duration: t.duration)
@@ -6063,7 +6069,7 @@ extension SlimProtoCoordinator {
               (outageHoldActive || lifeboatPausedLocally || audioManager.getPlayerState() == "Playing")) else { return false }
         let state = audioManager.getPlayerState()
         let hasLocalAudio = state == "Playing" || state == "Paused" || audioManager.isPushStreamStalled() || lifeboatActive
-        guard hasLocalAudio, let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int else {
+        guard hasLocalAudio, let index = RecoveryStore.shared.index().value else {
             return false
         }
         switch command {
@@ -6074,8 +6080,8 @@ extension SlimProtoCoordinator {
             connectionManager.persistForPlayback = true
             let position = getCurrentTimeForSaving()
             simpleTimeTracker.updateFromServer(time: position, playing: false)
-            UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+            RecoveryStore.shared.setPosition(position)
+            RecoveryStore.shared.setTimestamp(Date())
             endOutageHold(reason: "paused offline")
             os_log(.info, log: logger, "📴 Offline: paused on the phone at %.1fs", position)
             return true
@@ -6295,12 +6301,12 @@ extension SlimProtoCoordinator {
     private func savedMusicFromLastPosition() -> SavedMusicOffer? {
         let state = audioManager.getPlayerState()
         guard lifeboatEnabled, !lifeboatActive, !lifeboatPausedLocally,
-              var index = Self.savedMusicIndex(saved: UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+              var index = Self.savedMusicIndex(saved: RecoveryStore.shared.index().value,
                                                planCurrent: lifeboat.currentIndex),
               lifeboat.server == (sessionServer ?? currentSessionServer),  // copies from this server (review H7)
               let saved = lifeboat.track(at: index) else { return nil }
         var position = state == "Paused" ? getCurrentTimeForSaving()
-            : max(0, UserDefaults.standard.double(forKey: "lyrplay_recovery_position"))
+            : max(0, RecoveryStore.shared.position().value)
         if position > saved.duration - 2 {
             // Saved at the very end: the next track is where playback goes on.
             index += 1
@@ -6368,9 +6374,9 @@ extension SlimProtoCoordinator {
         savedMusicStartedOffline = true  // a skip or a chosen song: newer than LMS's state (review M3)
         connectionManager.persistForPlayback = true
         lifeboatPausedLocally = false
-        UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
-        UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        RecoveryStore.shared.setIndex(index)
+        RecoveryStore.shared.setPosition(position)
+        RecoveryStore.shared.setTimestamp(Date())
         beginOutageHold(reason: "playing offline")
         // Earlier attempts may have given up while nothing played (launched offline).
         connectionManager.resumeReconnecting(reason: "playing offline")
@@ -6403,7 +6409,7 @@ extension SlimProtoCoordinator {
         let shouldPlay = !lifeboatPausedLocally && audioManager.getPlayerState() != "Paused"
         let userActedOffline = savedMusicStartedOffline
         let position = getCurrentTimeForSaving()
-        let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
+        let index = RecoveryStore.shared.index().value
         let playedID = index.flatMap { lifeboat.track(at: $0)?.id }
         // The queue may have changed while we were away: find the track we
         // played by its id, near the index we think it has.
@@ -6441,7 +6447,7 @@ extension SlimProtoCoordinator {
                 }
                 if let target = target, target != index {
                     os_log(.info, log: self.logger, "🛟 The track we played moved in the queue: %d → %d", index ?? -1, target)
-                    UserDefaults.standard.set(target, forKey: "lyrplay_recovery_index")
+                    RecoveryStore.shared.setIndex(target)
                 }
                 var position = position
                 var stillOnPlayedTrack = false
@@ -6460,7 +6466,7 @@ extension SlimProtoCoordinator {
                     }
                     if settled.index != index {
                         os_log(.info, log: self.logger, "🛟 Track %d ended offline - moving LMS to the start of track %d", index, settled.index)
-                        UserDefaults.standard.set(settled.index, forKey: "lyrplay_recovery_index")
+                        RecoveryStore.shared.setIndex(settled.index)
                     }
                     stillOnPlayedTrack = settled.index == index
                     position = settled.position
@@ -6468,8 +6474,8 @@ extension SlimProtoCoordinator {
                 }
                 os_log(.info, log: self.logger, "🛟 Back online after playing downloaded copies - moving LMS to track %{public}s at %.1fs (%{public}s)",
                        target.map(String.init) ?? "?", position, shouldPlay ? "playing" : "paused")
-                UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-                UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+                RecoveryStore.shared.setPosition(position)
+                RecoveryStore.shared.setTimestamp(Date())
                 self.audibleRecoveryTarget = nil
                 // savedMusicStartedOffline is cleared when the jump's stream arrives
                 // (didStartDirectStream): a flap before that must not lose the offline Play.
@@ -6879,10 +6885,10 @@ extension SlimProtoCoordinator {
                     // Seed the tracker too, so NowPlayingManager's periodic
                     // save doesn't write the poisoned time back.
                     self.simpleTimeTracker.updateFromServer(time: position, playing: false)
-                    UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-                    UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+                    RecoveryStore.shared.setPosition(position)
+                    RecoveryStore.shared.setTimestamp(Date())
                     os_log(.info, log: self.logger, "💾 Saved recovery state on media services reset: track %{public}s at %.2f seconds",
-                           (UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int).map(String.init) ?? "unknown", position)
+                           (RecoveryStore.shared.index().value).map(String.init) ?? "unknown", position)
                 }
                 self.performPlaylistRecovery(shouldPlay: true)
             })

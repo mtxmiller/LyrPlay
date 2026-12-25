@@ -335,7 +335,7 @@ struct ContentView: View {
                     if slimProtoCoordinator.pendingRecoveryTrigger == .none,
                        localState == "No Stream" || localState == "Stopped",
                        settings.enableAppOpenRecovery,
-                       UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil {
+                       RecoveryStore.shared.hasTimestamp().value {
                         os_log(.info, log: logger, "❄️ Cold launch + recovery data → setting appOpen trigger")
                         slimProtoCoordinator.pendingRecoveryTrigger = .appOpen
                         if slimProtoCoordinator.isConnected {
@@ -571,7 +571,7 @@ struct ContentView: View {
             }
 
             // Nothing saved to restore (never played, or already restored).
-            guard UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil else {
+            guard RecoveryStore.shared.hasTimestamp().value else {
                 audioManager.cancelPreMute(reason: "no recovery data")
                 return
             }

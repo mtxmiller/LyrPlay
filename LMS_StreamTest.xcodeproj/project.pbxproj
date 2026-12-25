@@ -131,6 +131,7 @@
 				PeakTracker.swift,
 				PlaylistModels.swift,
 				PurchaseManager.swift,
+				RecoveryStore.swift,
 				ServerDiscoveryManager.swift,
 				ServerIdentity.swift,
 				ServerIdentityProbe.swift,
