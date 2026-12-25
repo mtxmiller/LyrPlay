@@ -372,7 +372,6 @@ struct LifeboatServerIdentityTests {
         rig.plan(cache, [Rig.track(0, id: "42")])
         await rig.finish(0, byte: 0xAA)
         rig.disconnect()
-        #expect(cache.verifiedEarlierThisLaunch)
 
         // The same uuid in a reply that does not list us is no reason to stop.
         cache.noteObserved(Rig.a, at: Rig.primary)
@@ -385,7 +384,6 @@ struct LifeboatServerIdentityTests {
         #expect(rig.serverChanges == changes + 1)   // told inside the call
         #expect(cache.server == nil)
         #expect(cache.fileURL(forIndex: 0) == nil)
-        #expect(!cache.verifiedEarlierThisLaunch)   // no start of a copy on the next reconnect either
         #expect(rig.serverFolders == [Rig.a.uuid])  // neither folder is deleted
 
         // The probe then times out and the connection drops: the old record does not come back.
@@ -803,6 +801,45 @@ struct LifeboatServerIdentityTests {
         #expect(idle.stale == nil)
     }
 
+    /// LMS stops a copy (strm q): its late results are not wanted, but its
+    /// audio is still in the paused push stream. That is another server's
+    /// audio after a change of server, though nothing is "in use".
+    @Test func aStoppedCopysBufferedAudioIsStillItsServersUntilItIsFreed() {
+        var ownership = CopyOwnership()
+        let claim = ownership.started(for: Rig.a)
+        ownership.ended()                       // strm q
+        #expect(!ownership.holds(claim))        // a splice still under way starts nothing
+        #expect(ownership.bufferedOwner == Rig.a)
+
+        // Same server again (a reconnect): the paused audio may be resumed.
+        ownership.serverChanged(to: Rig.a, copyInUse: false, offlineState: false)
+        #expect(ownership.stale == nil)
+
+        // Another server: the buffered audio is stale, and freeing it ends the ownership.
+        ownership.serverChanged(to: Rig.b, copyInUse: false, offlineState: false)
+        #expect(ownership.stale == CopyOwnership.Stale(audio: true))
+        #expect(ownership.settle() == CopyOwnership.Stale(audio: true))
+        #expect(ownership.bufferedOwner == nil)
+        ownership.serverChanged(to: Rig.a, copyInUse: false, offlineState: false)
+        #expect(ownership.stale == nil)         // nothing is left to stop
+
+        // Freed at the stop itself (the coordinator does, for a copy): a later change finds nothing.
+        var freed = CopyOwnership()
+        _ = freed.started(for: Rig.a)
+        freed.ended()
+        freed.bufferReleased()
+        freed.serverChanged(to: Rig.b, copyInUse: false, offlineState: false)
+        #expect(freed.stale == nil)
+
+        // LMS's stream follows a copy gaplessly: the claim ends, the copy's audio still plays out.
+        var followed = CopyOwnership()
+        let before = followed.started(for: Rig.a)
+        followed.ended()
+        #expect(!followed.holds(before))
+        followed.serverChanged(to: nil, copyInUse: true, offlineState: false)
+        #expect(followed.stale == CopyOwnership.Stale(audio: true))
+    }
+
     // MARK: - The three findings from the review of PR #186
 
     @Test func aFailedDownloadIsRememberedPerServerAndForgottenByRemoveAll() async {
@@ -953,31 +990,54 @@ struct LifeboatServerIdentityTests {
         #expect(rig.serverFolders.sorted() == [Rig.a.uuid, Rig.b.uuid].sorted())   // A's copies would not have made room
     }
 
-    @Test func theLaunchRemembersWhichServerItVerifiedAtTheAddress() async {
+    /// A reconnect whose probe is still out: the copies are exposed to play
+    /// on, but nothing says the server is verified, whatever was verified
+    /// at this address earlier in the launch (a start of a copy waits for
+    /// the probe of this connection: `CopyPlaybackDecision`).
+    @Test func aServerVerifiedOnAnEarlierConnectionIsNotVerifiedOnTheNextOne() async {
         let rig = Rig()
         let cache = rig.cache()
         rig.settings(Rig.primary)
-        #expect(!cache.verifiedEarlierThisLaunch)
         rig.verify(Rig.a)
         rig.plan(cache, [Rig.track(0, id: "42")])
         await rig.finish(0, byte: 0xAA)
-        #expect(cache.verifiedEarlierThisLaunch)
+        let first = cache.token
+        #expect(first != nil)
 
-        // A reconnect whose probe is still out: the same server at the same address.
         rig.disconnect()
         #expect(cache.server == Rig.a)
+        #expect(rig.bytes(cache, index: 0) == Rig.audio(0xAA))
         #expect(cache.token == nil)
-        #expect(cache.verifiedEarlierThisLaunch)
 
-        // Not at another address, where nothing was verified.
-        rig.settings(Rig.backup, configured: [Rig.primary, Rig.backup])
-        #expect(!cache.verifiedEarlierThisLaunch)
+        // Verified again on the new connection: another token, the old one is void.
+        rig.verify(Rig.a)
+        #expect(cache.token != nil)
+        #expect(cache.token != first)
+    }
 
-        // A new launch has verified nothing yet, though the copies are exposed to play on.
+    /// Keep Playing Offline turned off and on again on the same connection
+    /// (bd 92bz.3, review 2): the clear leaves nothing on disk, so the
+    /// address must be written again with the first plan accepted after it,
+    /// or the new copies play at no launch without the network.
+    @Test func copiesSavedAfterAClearOnTheSameConnectionPlayAtAnOfflineLaunch() async {
+        let rig = Rig()
+        let cache = rig.cache()
         rig.settings(Rig.primary)
-        let relaunched = rig.cache()
-        #expect(relaunched.server == Rig.a)
-        #expect(!relaunched.verifiedEarlierThisLaunch)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(0, byte: 0xAA)
+
+        cache.removeAll()                      // Off
+        #expect(rig.plan(cache, [Rig.track(0, id: "43")]))   // On: the first plan after it, same connection
+        await rig.finish(1, byte: 0xBB)
+        #expect(rig.bytes(cache, index: 0) == Rig.audio(0xBB))
+
+        // The app is closed and opened with no network.
+        rig.disconnect()
+        let offline = rig.cache()
+        #expect(offline.server == Rig.a)
+        #expect(offline.token == nil)
+        #expect(rig.bytes(offline, index: 0) == Rig.audio(0xBB))
     }
 
     @Test func aChangeOfServerIsToldBeforeTheAccessThatNoticedItReturns() async {

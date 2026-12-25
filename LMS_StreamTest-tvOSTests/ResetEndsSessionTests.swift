@@ -167,6 +167,33 @@ final class ResetEndsSessionTests: XCTestCase {
         client.abandonConnection()
     }
 
+    /// Settings are dismissed with only the web port edited while the first
+    /// connect is still under way: the attempt was opened for the other
+    /// address (the server's identity is asked at the web port), so it is
+    /// dropped and a new one started, not kept (bd 92bz.3, review 2).
+    func testAnAttemptStillConnectingIsReplacedWhenOnlyTheWebPortChanged() {
+        settings.serverHost = "192.0.2.1"   // documentation address: never answers
+        settings.serverSlimProtoPort = 3483
+        settings.serverWebPort = 9000
+        let client = SlimProtoClient()
+        let recorder = Recorder()
+        client.delegate = recorder
+        XCTAssertEqual(client.connect(), .started)
+        let old: GCDAsyncSocket = client.socket
+        XCTAssertEqual(client.connect(), .keptConnecting, "precondition: an attempt to the same address is kept")
+        XCTAssertTrue(client.socket === old)
+
+        settings.serverWebPort = 9001
+        XCTAssertEqual(client.connect(), .started, "the attempt to the old web port was kept")
+        XCTAssertFalse(client.socket === old)
+        XCTAssertEqual(client.socketServer?.endpoint.webPort, 9001)
+        XCTAssertTrue(waitOffMain(upTo: 5) { old.isDisconnected })
+        drainMain()
+        XCTAssertEqual(recorder.connects, 0)
+        XCTAssertEqual(recorder.disconnects, 0, "the dropped attempt reported a disconnect: it would arm a reconnect")
+        client.abandonConnection()
+    }
+
     /// A read callback of the old socket that was already dispatched when the
     /// reset replaced the socket: its command is dropped…
     func testACommandFromASocketThatIsNotTheCurrentOneIsDropped() throws {
@@ -269,7 +296,7 @@ final class ResetEndsSessionTests: XCTestCase {
         let coordinator = try openSession()
 
         func statusReply(endSessionFirst: Bool) -> [String: Any]? {
-            web.holdRequests(containing: #""status","-",1"#)
+            web.holdRequests(containing: #""status","-",1]"#)   // not the "tags:" ones the tvOS Now Playing screen polls with
             var reply: [String: Any]?
             coordinator.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": ["", ["status", "-", 1]]]) { answer in
                 DispatchQueue.main.async { reply = answer }
@@ -302,7 +329,7 @@ final class ResetEndsSessionTests: XCTestCase {
     /// "recover": reconnect, recovery trigger, outage hold.
     func testARemotePlayStillBeingDecidedStartsNothingAfterTheReset() throws {
         let coordinator = try openSession()
-        web.holdRequests(containing: #""status","-",1"#)
+        web.holdRequests(containing: #""status","-",1]"#)   // not the "tags:" ones the tvOS Now Playing screen polls with
         coordinator.sendLockScreenCommand("play")
         XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount == 1 }, "the remote Play did not ask the server")
         XCTAssertTrue(coordinator.remotePlayPending, "precondition: the Play is waiting for the answer")
@@ -548,6 +575,192 @@ final class ResetEndsSessionTests: XCTestCase {
         XCTAssertEqual(audio.getPlayerState(), "Playing")
         coordinator.endSessionForReset()
     }
+
+    // MARK: - A saved copy and the connection it may start on (bd 92bz.3, review 2)
+
+    /// LMS's answer to the `status - 2` a strm 's' is decided with: track 0
+    /// (id 42, a WAV) from the start. The same on either server.
+    private static let statusForStrm = #"{"result":{"mode":"play","time":0,"duration":20,"playlist_cur_index":0,"playlist_tracks":1,"playlist repeat":0,"playlist_loop":[{"playlist index":0,"id":42,"title":"t","duration":20,"type":"wav"}]}}"#
+    private static let strmStatus = #""tags:o""#   // only that request has these tags
+    private static var seeds: [LifeboatCache] = []
+
+    /// A session on the local listeners, verified as server `a`, with a
+    /// complete copy of track 0 (id 42) saved for it: written by a cache of
+    /// its own on the app's folder, as a download of an earlier launch.
+    /// Every `status`/`serverstatus` request waits for the test from here on
+    /// (the plan's too: it gets no answer).
+    private func sessionWithASavedCopy(of a: ServerIdentity) throws -> SlimProtoCoordinator {
+        UserDefaults.standard.set(2, forKey: "Lifeboat")
+        web.holdRequests(containing: "status")
+        let coordinator = try openSession()
+        coordinator.clearSavedMusic()
+
+        let endpoint = ServerEndpoint(host: "127.0.0.1", webPort: web.port)
+        final class Task: LifeboatDownloadTask {
+            func resume() {}
+            func suspend() {}
+            func cancel() {}
+        }
+        var downloads: [(URLRequest, (URL?, URLResponse?, Error?) -> Void)] = []
+        let transport = LifeboatCache.Transport(
+            download: { request, finish in downloads.append((request, finish)); return Task() },
+            data: { _, _ in },
+            url: { URL(string: "http://127.0.0.1:\(endpoint.webPort)\($0)") })
+        let seed = LifeboatCache(transport: transport, connection: {
+            LifeboatCache.Connection(endpoint: endpoint,
+                                     verified: LifeboatCache.Connection.Verified(identity: a, connectionEpoch: 1),
+                                     configured: [endpoint])
+        })
+        let token = try XCTUnwrap(seed.token)
+        let track = LifeboatCache.Track(index: 0, id: "42", title: "t", artist: "", album: "", duration: 20, remote: false,
+                                        coverID: nil, sourceType: "wav")
+        XCTAssertTrue(seed.update(upcoming: [track], elapsed: 0, streamFormat: "WAV", token: token))
+        let (request, finish) = try XCTUnwrap(downloads.first, "precondition: the copy's download was started")
+        let incoming = FileManager.default.temporaryDirectory.appendingPathComponent("copy-\(UUID().uuidString).wav")
+        try WebServer.silentWAV(seconds: 20).write(to: incoming)
+        finish(incoming, HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil), nil)
+        try? FileManager.default.removeItem(at: incoming)
+        XCTAssertTrue(runMain(upTo: 5) { seed.fileURL(forIndex: 0) != nil }, "precondition: the copy is saved")
+        // Kept for the rest of the run, as the app keeps its one cache:
+        // releasing it here aborts on the tvOS simulator (malloc "pointer
+        // being freed was not allocated" in the Swift runtime's deinit hop).
+        Self.seeds.append(seed)
+
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount(containing: "serverstatus") >= 1 }, "the server's identity was not asked")
+        web.release(containing: "serverstatus", with: serverStatus(uuid: a.uuid, listsUs: true))
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.verifiedServerIdentity == a }, "precondition: A is verified")
+        XCTAssertEqual(coordinator.savedCopiesServer, a)
+        return coordinator
+    }
+
+    /// Leaves nothing of the test's playback for the next one: LMS's stop
+    /// ends the polls a stream start begins (they would be requests of the
+    /// next test's session).
+    private func endPlayback(_ coordinator: SlimProtoCoordinator) {
+        coordinator.didStopStream()
+        coordinator.endSessionForReset()
+        coordinator.clearSavedMusic()
+        // A stream start asks for the song's metadata 1 s and 2 s later,
+        // whatever happened since: let those go out to this test's server.
+        runMain(upTo: 2.2) { false }
+    }
+
+    /// LMS's strm 's' for track 0, and its `status - 2` answered: the song
+    /// plays, from the stream or from the copy.
+    private func strm(_ coordinator: SlimProtoCoordinator) {
+        let asked = web.heldCount(containing: Self.strmStatus)
+        coordinator.didStartDirectStream(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "WAV", startTime: 0,
+                                         replayGain: 1, autostart: UInt8(ascii: "1"))
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount(containing: Self.strmStatus) > asked },
+                      "precondition: LMS is asked which song the strm is")
+        web.release(containing: Self.strmStatus, with: Self.statusForStrm)
+        XCTAssertTrue(runMain(upTo: 10) { AudioManager.shared.getPlayerState() == "Playing" },
+                      "precondition: the song plays (state \(AudioManager.shared.getPlayerState()))")
+    }
+
+    /// The reply order the review named: on a reconnect, `status` for the
+    /// strm arrives before the probe's `serverstatus`. Same track id, index
+    /// and codec as the saved copy; the copy is the server's that was
+    /// verified at this address on the connection before. It streams all
+    /// the same: this connection has verified nothing yet. Once the probe
+    /// has answered, the same strm plays the copy.
+    func testASongStreamsUntilTheServerIsVerifiedOnThisConnection() throws {
+        let a = try XCTUnwrap(ServerIdentity(uuid: Self.serverA))
+        let coordinator = try sessionWithASavedCopy(of: a)
+        defer { endPlayback(coordinator) }
+
+        // Control: verified on this connection, the copy plays and nothing is fetched.
+        var fetched = web.streamRequests
+        strm(coordinator)
+        XCTAssertEqual(coordinator.copyOwnership.current?.server, a, "precondition: on a verified connection the copy plays")
+        XCTAssertEqual(web.streamRequests, fetched)
+        coordinator.didStopStream()
+
+        // The connection drops and comes back; its probe is not answered yet.
+        coordinator.disconnect()
+        XCTAssertTrue(runMain(upTo: 5) { !coordinator.isConnected })
+        drainMain()
+        try connect(coordinator, expectedConnections: 2)
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount(containing: "serverstatus") >= 1 },
+                      "precondition: the probe of the new connection is out")
+        XCTAssertEqual(coordinator.savedCopiesServer, a, "precondition: A's copies are exposed (to play on in an outage)")
+        XCTAssertNil(coordinator.verifiedServerIdentity)
+
+        fetched = web.streamRequests
+        strm(coordinator)   // its status is answered first
+        XCTAssertNil(coordinator.copyOwnership.current, "a copy started on a connection that has verified nothing")
+        XCTAssertNil(coordinator.copyOwnership.bufferedOwner)
+        XCTAssertEqual(web.streamRequests, fetched + 1, "the song was not streamed")
+
+        // The probe answers: the next start of the same song is the copy.
+        web.release(containing: "serverstatus", with: serverStatus(uuid: a.uuid, listsUs: true))
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.verifiedServerIdentity == a })
+        coordinator.didStopStream()
+        fetched = web.streamRequests
+        strm(coordinator)
+        XCTAssertEqual(coordinator.copyOwnership.current?.server, a)
+        XCTAssertEqual(web.streamRequests, fetched)
+    }
+
+    /// LMS stops a copy (strm q), Settings then name another server, and a
+    /// 'u' arrives: nothing of the copy is left to play. The stop frees the
+    /// copy's push stream (a pause would keep its audio for the unpause)
+    /// and ends its claim, so a splice still under way starts nothing.
+    func testACopyStoppedByLMSIsNotResumedAfterAChangeOfServer() throws {
+        let a = try XCTUnwrap(ServerIdentity(uuid: Self.serverA))
+        let coordinator = try sessionWithASavedCopy(of: a)
+        defer { endPlayback(coordinator) }
+        let audio = AudioManager.shared
+        let webPort = web.port
+        strm(coordinator)
+        let claim = try XCTUnwrap(coordinator.copyOwnership.current, "precondition: the copy plays")
+        XCTAssertEqual(coordinator.copyOwnership.bufferedOwner, a)
+        XCTAssertTrue(audio.hasPushStream())
+
+        coordinator.didStopStream()   // strm q
+        XCTAssertFalse(coordinator.copyOwnership.holds(claim), "a splice into the stopped copy could still restart it")
+        XCTAssertFalse(audio.hasPushStream(), "the stopped copy was left paused: an unpause would play it")
+        XCTAssertNil(coordinator.copyOwnership.bufferedOwner)
+
+        settings.serverWebPort = webPort + 1   // another server in Settings
+        XCTAssertNil(coordinator.savedCopiesServer)
+        drainMain()
+        coordinator.didResumeStream()          // strm u
+        drainMain()
+        XCTAssertFalse(audio.hasPushStream())
+        XCTAssertNotEqual(audio.getPlayerState(), "Playing", "the other server's copy was resumed")
+        settings.serverWebPort = webPort
+    }
+
+    /// Paused, the connection is lost and both servers are unreachable:
+    /// automatic failover moves Settings to the backup without connecting.
+    /// The copies stay those of the server of the session (Play must still
+    /// find them); the user's own switch to the backup is taken at once.
+    func testAFailoverThatReachesNoServerKeepsTheSessionsCopies() throws {
+        let a = try XCTUnwrap(ServerIdentity(uuid: Self.serverA))
+        let before = (settings.backupServerHost, settings.backupServerSlimProtoPort, settings.backupServerWebPort,
+                      settings.isBackupServerEnabled, settings.automaticFailoverEnabled)
+        defer {
+            (settings.backupServerHost, settings.backupServerSlimProtoPort, settings.backupServerWebPort,
+             settings.isBackupServerEnabled, settings.automaticFailoverEnabled) = before
+        }
+        let coordinator = try sessionWithASavedCopy(of: a)
+        defer { endPlayback(coordinator) }
+        settings.backupServerHost = "127.0.0.1"
+        settings.backupServerSlimProtoPort = 1   // nothing listens there
+        settings.backupServerWebPort = 1
+        settings.isBackupServerEnabled = true
+        settings.automaticFailoverEnabled = true
+
+        slim.stop()   // the server is gone: the connection closes, and no attempt connects
+        XCTAssertTrue(runMain(upTo: 60) { self.settings.currentActiveServer == .backup },
+                      "precondition: automatic failover moved Settings to the backup")
+        XCTAssertFalse(coordinator.isConnected)
+        XCTAssertEqual(coordinator.savedCopiesServer, a, "an attempt that reached no server hid the session's copies")
+
+        settings.switchToBackupServer()   // the user's own choice
+        XCTAssertNil(coordinator.savedCopiesServer, "the user's switch to the other server was not followed")
+    }
 }
 
 // MARK: - Local servers
@@ -629,6 +842,8 @@ private final class WebServer {
     private var bodies: [String] = []
     private var holdMarker: String?
     private var held: [NWConnection] = []
+    private var heldBodies: [String] = []
+    private var streams = 0
     private var all: [NWConnection] = []
 
     init() throws {
@@ -672,9 +887,34 @@ private final class WebServer {
         lock.lock()
         let waiting = held
         held = []
+        heldBodies = []
         holdMarker = nil
         lock.unlock()
         waiting.forEach { answer($0, json: body) }
+    }
+
+    /// Held requests whose body contains `marker`.
+    func heldCount(containing marker: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return heldBodies.filter { $0.contains(marker) }.count
+    }
+
+    /// Answers only the held requests whose body contains `marker`; the
+    /// others, and requests still to come, stay held.
+    func release(containing marker: String, with body: String) {
+        lock.lock()
+        let waiting = zip(held, heldBodies).filter { $0.1.contains(marker) }.map { $0.0 }
+        let rest = zip(held, heldBodies).filter { !$0.1.contains(marker) }
+        held = rest.map { $0.0 }
+        heldBodies = rest.map { $0.1 }
+        lock.unlock()
+        waiting.forEach { answer($0, json: body) }
+    }
+
+    /// How often the audio stream was fetched.
+    var streamRequests: Int {
+        lock.lock(); defer { lock.unlock() }
+        return streams
     }
 
     func stop() {
@@ -712,13 +952,19 @@ private final class WebServer {
 
     private func handle(_ connection: NWConnection, head: String, body: String) {
         if head.hasPrefix("GET") && head.contains("stream.wav") {
+            lock.lock()
+            streams += 1
+            lock.unlock()
             send(connection, contentType: "audio/wav", body: Self.silentWAV(seconds: 20))
             return
         }
         lock.lock()
         bodies.append(body)
         let hold = holdMarker.map { body.contains($0) } ?? false
-        if hold { held.append(connection) }
+        if hold {
+            held.append(connection)
+            heldBodies.append(body)
+        }
         lock.unlock()
         if !hold { answer(connection, json: #"{"result":{}}"#) }
     }
@@ -732,7 +978,7 @@ private final class WebServer {
         connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
     }
 
-    private static func silentWAV(seconds: Int) -> Data {
+    static func silentWAV(seconds: Int) -> Data {
         let rate: UInt32 = 44_100, channels: UInt16 = 2, bits: UInt16 = 16
         let dataSize = UInt32(seconds) * rate * UInt32(channels) * UInt32(bits / 8)
         func le<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }

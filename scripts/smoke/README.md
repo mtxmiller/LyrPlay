@@ -209,7 +209,7 @@ songs: `LYRPLAY_MIXED_TRACKS=11,130,12,131,13,132` on the test LMS. Stream forma
 the test LMS needs `prioritizeNative 0` for an Opus stream. The full run
 takes about 2 hours. Design: wiki `Architecture/Offline Playback.md`.
 
-## Two servers (H, D, F, L)
+## Two servers (H, D, F, L, P)
 
 Saved copies belong to the LMS they were downloaded from (bd 92bz.3): the
 app keeps them in `Caches/Lifeboat/<server uuid>/` (downloads in flight in
@@ -226,7 +226,7 @@ python3 faultproxy.py --web 9021:9020 --slim 3501:3500 --ctl 9098
 # then, with the rig lock:
 export LYRPLAY_LAUNCH_ARGS="-Lifeboat 2 -AudioFormat <integer>2</integer>"
 LYRPLAY_APP_PATH=<this build's .app> LYRPLAY_BASE_APP=<a build from before the per-server folders> \
-    python3 scripts/smoke/two_servers.py H D F L
+    python3 scripts/smoke/two_servers.py H D F L P
 ```
 
 H: one LMS at two addresses (direct, then through its proxy) shares one
@@ -239,7 +239,10 @@ the second server is proven to be its own (in its folder, written after the
 switch and before it played, as long as that server's song; needs `ffprobe`).
 L: copies saved by the base build are deleted by the build under test, not
 moved into a server's folder: its first launch, with no network, plays
-nothing, and the queue is downloaded again once the server is verified. The script's docstring has the pass criteria. It switches
+nothing, and the queue is downloaded again once the server is verified.
+P: paused, both servers cut with the other LMS as backup: automatic failover
+moves Settings to the backup without connecting, the copies exposed do not
+change, and Play plays the session's saved copies. The script's docstring has the pass criteria. It switches
 servers by preferences and a relaunch, or by the app's own failover; it leaves
 the app on lms-test direct.
 

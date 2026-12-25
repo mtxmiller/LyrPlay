@@ -333,7 +333,7 @@ def h_one_lms_two_addresses(a, b):
     configure(a.proxied())
     since = time.time()
     launch(a)
-    wait_log(since, f"Server identity {a.uuid}", timeout=30)
+    wait_log(since, f"Server identity {short(a.uuid)}", timeout=30)
     load(a)
     time.sleep(6)
     after = fingerprint(copies(folder))
@@ -493,11 +493,53 @@ def l_legacy_copies_deleted(a, b):
     a.oracle.player_rpc(["stop"])
 
 
+def p_paused_failover_reaches_nothing(a, b):
+    """Paused, then both servers are gone: automatic failover moves Settings
+    to the backup, but no attempt connects. Play still finds the copies of
+    the server the session was on (review 2, finding 5)."""
+    terminate()
+    configure(a.proxied(), backup=b.proxied())
+    wipe_cache()
+    launch(a)
+    load(a)
+    wait_copies(os.path.join(cache_root(), a.uuid))
+    time.sleep(8)
+    a.oracle.player_rpc(["pause", "1"])
+    time.sleep(3)
+    paused = a.oracle.status()
+    since = time.time()
+    for server in (a, b):
+        server.fault("/kill")
+        server.fault("/outage?secs=600&after=drop")
+    note(f"paused at track {paused['index']} {paused['time']:.1f}s; both servers cut")
+    wait_log(since, "switching to backup", timeout=90)   # .info: still in the log's memory this soon
+    time.sleep(8)   # the attempt on the backup fails too
+    changed = log_lines(since, "Saved copies: now ")
+    if changed:
+        raise CheckFailed(f"a failover that reached no server changed whose copies are exposed: {changed[0][-120:]}")
+    pressed = time.time()
+    run(["xcrun", "simctl", "spawn", SIM, "notifyutil", "-p", "com.lmsstream.debug.remote.play"], check=True)
+    note("pressed Play with both servers unreachable")
+    deadline = time.time() + 45
+    played = []
+    while time.time() < deadline and not played:
+        time.sleep(3)
+        played = log_lines(pressed - 1, "Offline: playing saved music") + log_lines(pressed - 1, "playing the saved copies")
+    if not played:
+        raise CheckFailed("Play with both servers unreachable did not play the session's saved copies")
+    note(f"offline: {played[-1][-110:]}")
+    changed = log_lines(since, "Saved copies: now ")
+    if changed:
+        raise CheckFailed(f"the copies exposed changed during the outage: {changed[0][-120:]}")
+    terminate()
+
+
 SCENARIOS = [
     ("H", "one LMS at two addresses shares the copies", h_one_lms_two_addresses),
     ("D", "another server never plays the first one's copies", d_switch_servers),
     ("F", "failover to a backup that is another LMS", f_failover_to_another_lms),
     ("L", "copies of the build before are deleted, not adopted", l_legacy_copies_deleted),
+    ("P", "a failover that reaches no server keeps the session's copies", p_paused_failover_reaches_nothing),
 ]
 
 

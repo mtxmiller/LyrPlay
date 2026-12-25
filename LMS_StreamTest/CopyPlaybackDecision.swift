@@ -165,11 +165,17 @@ enum CopyPlaybackDecision: Equatable {
 }
 
 /// Whose saved copy the player holds (bd 92bz.3). A copy belongs to the LMS
-/// whose folder it was started from; when the cache exposes another server
-/// (or none), what is in use is that server's no longer: it is marked stale
-/// at once, and stopped before anything else starts. Results that come back
-/// later for a copy (a splice into it, a lookup made for it) are for the
-/// claim they were started under and are dropped when it is not held any more.
+/// whose folder it was started from. Two things are kept apart:
+/// - `current`, the copy whose results are still wanted: a splice into it or
+///   a lookup made for it is for the claim it started under, and is dropped
+///   once that claim is not held (a stop, another stream or copy, another
+///   server);
+/// - `bufferedOwner`, the server whose copy audio the push stream holds,
+///   from the start of a copy until the stream is flushed or freed: a
+///   stopped (paused) stream still holds it, and an unpause would play it.
+/// When the cache exposes another server (or none), what is in use is that
+/// server's no longer: it is marked stale at once, and stopped before
+/// anything else starts.
 struct CopyOwnership {
     /// One start of a copy.
     struct Claim: Equatable {
@@ -178,11 +184,12 @@ struct CopyOwnership {
     }
     /// What a change of server left to stop.
     struct Stale: Equatable {
-        /// A copy was decoding or playing: its stream is freed, not paused.
+        /// Copy audio is decoding, playing or buffered: its stream is freed, not paused.
         var audio: Bool
     }
 
     private(set) var current: Claim?
+    private(set) var bufferedOwner: ServerIdentity?
     private(set) var stale: Stale?
     private var serial = 0
 
@@ -191,32 +198,41 @@ struct CopyOwnership {
         serial += 1
         let claim = Claim(server: server, serial: serial)
         current = claim
+        bufferedOwner = server
         return claim
     }
 
     /// The cache exposes `server` now (nil: none). `copyInUse`: a copy is
     /// decoding or playing; `offlineState`: copies were played or the
     /// buttons used offline, and the reconnect was to move LMS there. What
-    /// is in use and not known to be `server`'s is stale from this moment.
+    /// is in use or buffered and not known to be `server`'s is stale from
+    /// this moment.
     mutating func serverChanged(to server: ServerIdentity?, copyInUse: Bool, offlineState: Bool) {
-        guard copyInUse || offlineState else {
-            current = nil
-            return
-        }
-        if let current = current, current.server == server { return }
-        stale = Stale(audio: copyInUse || (stale?.audio ?? false))
-        current = nil
+        let known = current != nil && current?.server == server
+        let foreignBuffer = bufferedOwner != nil && bufferedOwner != server
+        if !known { current = nil }
+        let audio = foreignBuffer || (copyInUse && !known)
+        guard audio || (offlineState && !known) else { return }
+        stale = Stale(audio: audio || (stale?.audio ?? false))
     }
 
-    /// What is to be stopped now, once.
+    /// What is to be stopped now, once. With `audio` the caller frees the
+    /// push stream: no copy audio is buffered afterwards.
     mutating func settle() -> Stale? {
         defer { stale = nil }
+        if stale?.audio == true { bufferedOwner = nil }
         return stale
     }
 
-    /// Nothing of a copy is left (a flush for LMS's stream, the end of the session).
+    /// The copy's results are not wanted any more (LMS stopped it, another
+    /// stream starts, the session ends). Its audio may still be buffered.
     mutating func ended() {
         current = nil
+    }
+
+    /// The push stream was flushed or freed: it holds no copy audio.
+    mutating func bufferReleased() {
+        bufferedOwner = nil
     }
 
     /// The copy `claim` was made for is still the one in use.

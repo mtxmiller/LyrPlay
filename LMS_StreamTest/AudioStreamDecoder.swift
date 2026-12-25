@@ -27,8 +27,10 @@ private func bassTrackBoundaryCallback(handle: HSYNC, channel: DWORD, data: DWOR
     guard let user = user else { return }
     let decoder = Unmanaged<AudioStreamDecoder>.fromOpaque(user).takeUnretainedValue()
 
+    // The stream and the sync this fired for go along: by the time main
+    // runs, the push stream may have been freed or replaced.
     DispatchQueue.main.async {
-        decoder.handleTrackBoundary()
+        decoder.handleTrackBoundary(channel: channel, sync: handle)
     }
 }
 
@@ -42,7 +44,7 @@ private func bassBufferEndCallback(handle: HSYNC, channel: DWORD, data: DWORD, u
     if data == 0 {
         os_log(.error, "⚠️ BUFFER STALLED - playback interrupted!")
         DispatchQueue.main.async {
-            decoder.handleBufferEnd()
+            decoder.handleBufferEnd(channel: channel, sync: handle)
         }
     } else {
         os_log(.info, "✅ Buffer resumed after stall")
@@ -2371,6 +2373,13 @@ class AudioStreamDecoder {
         // Clear our local sync arrays (syncs already removed by BASS_StreamFree)
         trackBoundarySyncs.removeAll()
         stallSync = 0  // Reset STALL sync handle (already freed by BASS_StreamFree)
+        // No boundary is pending in a stream that is gone: left set, the
+        // next stream counts as "decoding ahead" until a boundary that
+        // never comes, and its decode end is held.
+        stateLock.lock()
+        trackBoundaryPosition = nil
+        pendingTrackBoundary = false
+        stateLock.unlock()
 
         os_log(.info, log: logger, "✅ Cleanup complete")
     }
@@ -2481,9 +2490,23 @@ class AudioStreamDecoder {
     // MARK: - Track Boundary Handling
 
     /// Handle track boundary reached event (called from global callback)
-    func handleTrackBoundary() {
+    /// `channel` and `sync`: the stream and the boundary sync the callback
+    /// fired for. Queued on main, it can run after that stream was freed
+    /// (pushStream 0) or replaced: then it is not this stream's boundary,
+    /// and acting on it would read a dead handle, remove the new stream's
+    /// syncs and report a track start that did not happen.
+    func handleTrackBoundary(channel: DWORD, sync: HSYNC) {
+        guard pushStream != 0, channel == pushStream, trackBoundarySyncs.contains(sync) else {
+            os_log(.info, log: logger, "[BOUNDARY] Boundary callback for a push stream that was freed or replaced - ignored")
+            return
+        }
         // Get current playback position to verify timing
-        let playbackPos = BASS_ChannelGetPosition(pushStream, DWORD(BASS_POS_BYTE))
+        var playbackPos = BASS_ChannelGetPosition(pushStream, DWORD(BASS_POS_BYTE))
+        if playbackPos == QWORD.max {
+            // -1: no position (only used for the log lines below).
+            os_log(.error, log: logger, "[BOUNDARY] ❌ BASS_ChannelGetPosition failed: %d", BASS_ErrorGetCode())
+            playbackPos = 0
+        }
         let playbackSeconds = Double(playbackPos) / Double(sampleRate * channels * 4)
 
         os_log(.error, log: logger, "[BOUNDARY-DRIFT] 🎯🎯🎯 TRACK BOUNDARY REACHED - playback entered new track audio")
@@ -2552,7 +2575,13 @@ class AudioStreamDecoder {
 
     /// Handle buffer end event (all audio has been played)
     /// This is where we start deferred tracks when format mismatch occurred
-    func handleBufferEnd() {
+    /// `channel` and `sync`: the stream and the stall sync the callback fired
+    /// for; a stall of a stream that was freed or replaced since is not this one's.
+    func handleBufferEnd(channel: DWORD, sync: HSYNC) {
+        guard pushStream != 0, channel == pushStream, sync == stallSync else {
+            os_log(.info, log: logger, "📊 Stall callback for a push stream that was freed or replaced - ignored")
+            return
+        }
         os_log(.info, log: logger, "🎵 Buffer end reached - checking for pending track")
 
         guard let pending = pendingTrack else {

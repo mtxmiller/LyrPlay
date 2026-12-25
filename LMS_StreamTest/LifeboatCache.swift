@@ -279,8 +279,10 @@ final class LifeboatCache {
     /// The book in memory is not on disk yet (a write failed): tried again
     /// at the next use.
     private var bookUnsaved = false
-    /// "uuid|host:webport" verified on a connection of this launch.
-    private var verifiedThisLaunch: Set<String> = []
+    /// `removeAll()` left the current connection's address in memory only
+    /// (nothing is on disk after it): written with the next plan that saves
+    /// something, so those copies play at a launch with no network.
+    private var bookWaitsForPlan = false
     /// Counts `removeAll()` (bd 92bz.11). Main thread.
     private var generation = 0
 
@@ -463,17 +465,6 @@ final class LifeboatCache {
         return currentToken
     }
 
-    /// This launch has already verified the exposed server at the address
-    /// Settings name, on this or an earlier connection. With the probe of a
-    /// new connection still out, the coordinator lets a song start from its
-    /// copy on that (a reconnect on a weak link); a launch that has not
-    /// verified the server yet waits for the probe.
-    var verifiedEarlierThisLaunch: Bool {
-        refresh()
-        guard let server = exposed, let endpoint = attached?.endpoint else { return false }
-        return verifiedThisLaunch.contains("\(server.uuid)|\(endpoint.key)")
-    }
-
     private var currentToken: Token? {
         guard let verified = attached?.verified, verified.identity == exposed else { return nil }
         return Token(server: verified.identity, connectionEpoch: verified.connectionEpoch, generation: generation)
@@ -494,7 +485,6 @@ final class LifeboatCache {
     /// Neither server's folder is deleted.
     func noteObserved(_ identity: ServerIdentity, at endpoint: ServerEndpoint) {
         guard let record = book[endpoint.key], record.server != identity else { return }
-        verifiedThisLaunch = verifiedThisLaunch.filter { !$0.hasSuffix("|\(endpoint.key)") }
         if !record.conflict {
             os_log(.default, log: logger, "🛟 %{public}s answers as server %{public}s, not %{public}s whose copies were saved for it - they are not used there until a server is verified",
                    endpoint.logDescription, identity.logDescription, record.server.logDescription)
@@ -566,9 +556,6 @@ final class LifeboatCache {
             book[endpoint.key] = record
             saveBook()
         }
-        // No other LMS counts as verified at this address this launch.
-        verifiedThisLaunch = verifiedThisLaunch.filter { !$0.hasSuffix("|\(endpoint.key)") }
-        verifiedThisLaunch.insert("\(identity.uuid)|\(endpoint.key)")
 
         var keep: Set<ServerIdentity> = [identity]
         for configured in connection.configured {
@@ -713,6 +700,10 @@ final class LifeboatCache {
         planReplayGainMode = replayGainMode
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         savePlan()
+        if bookWaitsForPlan {
+            bookWaitsForPlan = false
+            saveBook()
+        }
         let keep = Set(wanted.map { fileName(for: $0) } + wanted.compactMap { $0.coverID.map(artFileName) })
             .union([Self.planFileName])
         for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
@@ -893,7 +884,7 @@ final class LifeboatCache {
     /// learned about failed downloads. A plan reply, download or cover that
     /// was under way publishes nothing afterwards (bd 92bz.11): its token is
     /// void. A server verified on the current connection stays known at its
-    /// address (in memory; written with the next change).
+    /// address in memory, and is written again with the next plan applied.
     func removeAll() {
         refresh()
         generation += 1
@@ -908,10 +899,10 @@ final class LifeboatCache {
         try? FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
         book = [:]
         bookUnsaved = false
-        verifiedThisLaunch = []
+        bookWaitsForPlan = false
         if let verified = attached?.verified, let endpoint = attached?.endpoint {
             book[endpoint.key] = AddressRecord(server: verified.identity)
-            verifiedThisLaunch.insert("\(verified.identity.uuid)|\(endpoint.key)")
+            bookWaitsForPlan = true
         }
     }
 
