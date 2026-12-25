@@ -138,6 +138,7 @@
 				SlimProtoCommandHandler.swift,
 				SlimProtoConnectionManager.swift,
 				SlimProtoCoordinator.swift,
+				StreamRerequest.swift,
 				SyncController.swift,
 				VisualizerEngine.swift,
 				VisualizerPreset.swift,
