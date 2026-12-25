@@ -189,11 +189,18 @@ struct ContentView: View {
             // Loading screen overlay that covers the entire view when loading.
             // Never over the can't-connect screen: there is no web view loading then,
             // and the loading screen would hide that screen's buttons (bd f9r0).
-            if loadingScreenVisible {
-                lyrPlayLoadingScreen
-                    .ignoresSafeArea(.all)
-                    .zIndex(1) // Ensure it appears above WebView
+            // It appears at once and fades out over the page, which is fully there
+            // below it (bd 92bz.35). Before, it went in one step and the WebView
+            // faded in, with the gray background in view between the two.
+            ZStack {
+                if loadingScreenVisible {
+                    lyrPlayLoadingScreen
+                        .ignoresSafeArea(.all)
+                        .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                }
             }
+            .animation(.easeInOut(duration: 0.5), value: loadingScreenVisible)
+            .zIndex(1) // Ensure it appears above WebView
             
             // WebView - on iOS respects top safe area for status bar, on Mac ignores all safe areas
             if let url = URL(string: materialWebURL), !hasConnectionError {
@@ -251,8 +258,7 @@ struct ContentView: View {
                 // NOT from here — a GeometryReader under .ignoresSafeArea reads 0. WebView reacts
                 // to topInset changes in updateUIView (rotation, cold launch / CarPlay foreground).
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
-                .opacity(isLoading ? 0 : 1) // Hide WebView while loading for smooth transition
-                .animation(.easeInOut(duration: 0.5), value: isLoading)
+                .opacity(isLoading ? 0 : 1) // Hidden while loading; the loading screen fades out over it
                 .onChange(of: webView) { newWebView in
                     // Pass webView reference to coordinator for Material UI refresh
                     if let webView = newWebView {
@@ -1477,6 +1483,39 @@ struct WebView: UIViewRepresentable {
             os_log(.info, log: logger, "Coordinator initialized")
         }
 
+        // MARK: - Material's first render (bd 92bz.35)
+        /// Names the page load being watched. Every new load raises it, which ends
+        /// the watch on the page before.
+        private var firstRenderWatch = 0
+
+        /// Ask the page whether Material has drawn, every pollInterval from the
+        /// commit until it has (or the page is not Material, or maxWait is up),
+        /// then take the loading screen down. Ends by itself when a new load
+        /// starts, the web view is dismantled, or the loading screen is already
+        /// down (didFinish, a failure, or a reload made with the page in view).
+        private func probeFirstRender(_ webView: WKWebView, watch: Int, committedAt: Date) {
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self, let webView, watch == self.firstRenderWatch, !self.isDismantled,
+                      self.parent.isLoading else { return }
+                webView.evaluateJavaScript(MaterialFirstRender.probeScript) { [weak self, weak webView] result, _ in
+                    guard let self, let webView, watch == self.firstRenderWatch, !self.isDismantled,
+                          self.parent.isLoading else { return }
+                    let state = (result as? String).flatMap(MaterialFirstRender.PageState.init(rawValue:))
+                    let elapsed = Date().timeIntervalSince(committedAt)
+                    guard MaterialFirstRender.decide(state: state, elapsed: elapsed) == .showPage else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + MaterialFirstRender.pollInterval) { [weak self, weak webView] in
+                            guard let webView else { return }
+                            self?.probeFirstRender(webView, watch: watch, committedAt: committedAt)
+                        }
+                        return
+                    }
+                    os_log(.info, log: self.logger, "WebView: showing the page %.2fs after commit (%{public}s)",
+                           elapsed, state?.rawValue ?? "no answer")
+                    self.parent.isLoading = false
+                }
+            }
+        }
+
 
 
         // MARK: - Messages from Material (mskNative)
@@ -1506,6 +1545,7 @@ struct WebView: UIViewRepresentable {
         
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             os_log(.info, log: logger, "📡 WebView: Started loading Material interface")
+            firstRenderWatch += 1  // the page being watched is on its way out
             DispatchQueue.main.async {
                 guard !self.isDismantled else { return }  // bd f9r0
                 self.parent.loadError = nil
@@ -1516,13 +1556,14 @@ struct WebView: UIViewRepresentable {
         
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             // didCommit fires when the first byte of content arrives (HTML received).
-            // Show the WebView now for progressive loading instead of waiting for
-            // didFinish (all sub-resources). Users see the page building like a browser.
-            os_log(.info, log: logger, "WebView committed - showing interface (progressive load)")
-            DispatchQueue.main.async {
-                guard !self.isDismantled else { return }  // bd f9r0
-                self.parent.isLoading = false
-            }
+            // The loading screen used to go here, so a slow connection would not wait
+            // for didFinish (all sub-resources). But Material draws nothing until Vue
+            // has mounted, so the user got the web view's plain gray background
+            // instead, for seconds on a cold web view (bd 92bz.35). It now goes at
+            // Material's first render, or after MaterialFirstRender.maxWait.
+            os_log(.info, log: logger, "WebView committed - waiting for Material's first render")
+            firstRenderWatch += 1
+            probeFirstRender(webView, watch: firstRenderWatch, committedAt: Date())
 
             // Inject topPad early — on slow connections, didFinish may be minutes away.
             // The DOM exists at didCommit, so the CSS variable is set while the page is
