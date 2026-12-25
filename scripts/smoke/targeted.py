@@ -307,6 +307,18 @@ SKIP_ROUNDS = [
 ]
 
 
+def press(oracle, move):
+    """One `playlist index` command, sent once: the oracle's rpc() asks again
+    after a garbled reply, and LMS has then taken a relative skip twice."""
+    try:
+        oracle._rpc_once(["playlist", "index", move], oracle.player_id)
+    except ValueError:
+        pass   # a reply that is not JSON: the command itself was taken
+    except OSError as e:
+        if "unexpected JSON-RPC reply" not in str(e):
+            raise
+
+
 def t7(oracle):
     album_id = smoke.pick_album(oracle)
     smoke.load_album(oracle, album_id)
@@ -322,7 +334,7 @@ def t7(oracle):
         oracle.wait_until_advancing(timeout=15)
         mark, expected = log_mark(), start
         for move, pause in moves:
-            oracle.player_rpc(["playlist", "index", move])
+            press(oracle, move)
             expected = expected + int(move) if isinstance(move, str) else move
             if pause:
                 time.sleep(pause)
