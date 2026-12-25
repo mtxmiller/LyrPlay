@@ -17,12 +17,12 @@ persisted log says which server's copies it exposed and what it played.
 | ID | Scenario | Pass |
 |---|---|---|
 | H | lms-test direct, copies saved; then the same LMS through its proxy (another address) | one folder, the same files (not fetched again), a song plays from its copy at the new address |
-| D | copies saved on lms-test; Settings changed to lms-test2; the same track ids played there; 40 s cut | lms-test's folder deleted at the switch; lms-test2 streams ITS song (title "S2…", its duration) and no copy plays at the start; after the cut lms-test2 is where its own queue would be |
-| F | primary lms-test, backup lms-test2 (another LMS); copies saved on the primary; primary cut while stopped → failover; same ids on the backup; cut; fail back | on the backup its own song streams, no copy at the start, the primary's folder is kept and never exposed; back on the primary its copies play |
-| A | LYRPLAY_BASE_APP (a build before per-server folders) saves copies; this build installed over it | the copies are adopted once (same files, flat layout gone), play on lms-test, and are not used on lms-test2 |
+| D | copies saved on lms-test; Settings changed to lms-test2; the same track ids played there; 40 s cut | lms-test's folder deleted at the switch; lms-test2 plays ITS song (title "S2…", its duration) from a stream or from a copy that is proven its own (see `prove_copy_is_servers`); after the cut lms-test2 is where its own queue would be |
+| F | primary lms-test, backup lms-test2 (another LMS); copies saved on the primary; primary cut while stopped → failover; same ids on the backup; cut; fail back | on the backup its own song plays (stream, or a copy proven its own), the primary's folder is kept and never exposed; back on the primary its copies play |
+| L | LYRPLAY_BASE_APP (a build before per-server folders) saves copies; this build installed over it and first launched with no network | the old files are deleted (none moved into a server's folder), nothing of them plays, and the queue is downloaded again from the verified server |
 
     LYRPLAY_BASE_APP=<base .app> LYRPLAY_APP_PATH=<this build's .app> \\
-        python3 scripts/smoke/two_servers.py [H D F A]
+        python3 scripts/smoke/two_servers.py [H D F L]
 
 Leaves the app on lms-test direct (9010 / 3490), backup off.
 """
@@ -196,7 +196,53 @@ def wait_log(since, pattern, timeout=30):
 def folders():
     root = cache_root()
     names = sorted(os.listdir(root)) if os.path.isdir(root) else []
-    return [n for n in names if n != "staging"]
+    return [n for n in names if n not in ("staging", "addresses.json")]
+
+
+def short(uuid):
+    """A server as the app's log names it: the first group of its uuid."""
+    return uuid[:8]
+
+
+def audio_seconds(path):
+    r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], timeout=60)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        raise CheckFailed(f"ffprobe could not read {path}: {r.stderr.strip()[:120]}")
+
+
+def log_time(line):
+    """Local epoch of an app log line ("2026-12-25 03:17:02.123456-0500 …")."""
+    return time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S")) + float("0" + line[19:26])
+
+
+def prove_copy_is_servers(server, other, track_id, switched, played_line):
+    """The copy that played is `server`'s own: the only file for the id is in
+    ITS folder, it was written after the app switched to this server and
+    before the copy started playing, the app asked `server`'s proxy for it
+    in that time, and its audio has the length of `server`'s song, not of
+    the other server's song with the same id."""
+    root = cache_root()
+    mine = copies(os.path.join(root, server.uuid), [track_id])
+    if track_id not in mine:
+        raise CheckFailed(f"a copy of id {track_id} played on {server.name}, but its folder has none: {folders()}")
+    path = mine[track_id]
+    played_at = log_time(played_line)
+    written = os.stat(path).st_mtime
+    requested = server.requests(switched, f"GET /music/{track_id}/download")
+    _, duration = server.song(track_id)
+    _, other_duration = other.song(track_id)
+    seconds = audio_seconds(path)
+    note(f"the copy that played: {os.path.basename(path)} in {short(server.uuid)}/, {os.path.getsize(path)} bytes, "
+         f"{seconds:.1f}s of audio ({server.name}'s song {duration:.1f}s, {other.name}'s {other_duration:.1f}s), "
+         f"written {written - switched:.1f}s after the switch, {played_at - written:.1f}s before it played")
+    if not requested:
+        raise CheckFailed(f"{server.name}'s proxy saw no download of id {track_id} since the switch")
+    if not (switched - 1 <= written <= played_at + 1):
+        raise CheckFailed(f"the copy was not written between the switch and its playback")
+    if abs(seconds - duration) > 2 or abs(seconds - other_duration) < 2:
+        raise CheckFailed(f"the copy's audio is {seconds:.1f}s long: not {server.name}'s song ({duration:.1f}s)")
 
 
 def note(text):
@@ -225,8 +271,8 @@ def plays_its_own_song(server, other, track_id, since, switched):
     own = server.requests(switched, f"GET /music/{track_id}/download")
     note(f"stream requests through {server.name}'s proxy: {len(streams)}; 'Playing the saved copy' lines: {len(played)}; "
          f"its own download of id {track_id} since the switch: {len(own)}")
-    if played and not own:
-        raise CheckFailed(f"a saved copy played on {server.name} that was not downloaded from it: {played[0][-120:]}")
+    if played:
+        prove_copy_is_servers(server, other, track_id, switched, played[0])
     if not streams and not played:
         raise CheckFailed(f"neither a stream through {server.name}'s proxy nor a copy: where did the song come from?")
     o.assert_time_advancing()
@@ -319,7 +365,7 @@ def d_switch_servers(a, b):
     configure(b.proxied())
     since = time.time()
     launch(b)
-    wait_log(since, f"Deleting the saved copies of server {a.uuid}", timeout=30)
+    wait_log(since, f"Deleting the saved copies of server {short(a.uuid)}", timeout=30)
     if a.uuid in folders():
         raise CheckFailed(f"{a.name}'s folder is still there after the switch: {folders()}")
     note(f"after the switch to {b.name}: folders {folders()}")
@@ -327,7 +373,7 @@ def d_switch_servers(a, b):
     load(b)
     plays_its_own_song(b, a, IDS[0], started, since)   # a stream, or a copy fetched from it just now
     cut_and_land(b)
-    exposed = log_lines(since, f"Saved copies: now {a.uuid}")
+    exposed = log_lines(since, f"Saved copies: now {short(a.uuid)}")
     if exposed or a.uuid in folders():
         raise CheckFailed(f"{a.name}'s copies were exposed or are back on {b.name}: {exposed[:1]} {folders()}")
     b.oracle.player_rpc(["stop"])
@@ -353,7 +399,7 @@ def f_failover_to_another_lms(a, b):
     note(f"{a.name} (primary) cut while stopped; waiting for the failover to {b.name}")
     b.oracle.player_id = smoke.PLAYER_ID
     wait_connected(b, timeout=90)
-    wait_log(since, f"Saved copies: now {b.uuid}", timeout=30)
+    wait_log(since, f"Saved copies: now {short(b.uuid)}", timeout=30)
     time.sleep(3)
     if fingerprint(copies(folder)) != before:
         raise CheckFailed(f"the primary's copies were touched by the failover: {folders()}")
@@ -362,7 +408,7 @@ def f_failover_to_another_lms(a, b):
     load(b)
     plays_its_own_song(b, a, IDS[0], started, since)
     cut_and_land(b)
-    exposed = log_lines(since, f"Saved copies: now {a.uuid}")
+    exposed = log_lines(since, f"Saved copies: now {short(a.uuid)}")
     if exposed:
         raise CheckFailed(f"the primary's copies were exposed while on the backup: {exposed[0][-120:]}")
     if fingerprint(copies(folder)) != before:
@@ -375,7 +421,7 @@ def f_failover_to_another_lms(a, b):
     b.fault("/kill")
     b.fault("/outage?secs=120&after=drop")
     wait_connected(a, timeout=90)
-    wait_log(back, f"Saved copies: now {a.uuid}", timeout=30)
+    wait_log(back, f"Saved copies: now {short(a.uuid)}", timeout=30)
     b.fault("/end")
     if fingerprint(copies(folder)) != before:
         raise CheckFailed("the primary's copies did not survive the failover and back")
@@ -384,10 +430,10 @@ def f_failover_to_another_lms(a, b):
     a.oracle.player_rpc(["stop"])
 
 
-def a_adoption(a, b):
+def l_legacy_copies_deleted(a, b):
     base, mine = os.environ.get("LYRPLAY_BASE_APP"), os.environ.get("LYRPLAY_APP_PATH")
     if not base or not mine:
-        raise CheckFailed("A needs LYRPLAY_BASE_APP (the build before) and LYRPLAY_APP_PATH (this build)")
+        raise CheckFailed("L needs LYRPLAY_BASE_APP (the build before) and LYRPLAY_APP_PATH (this build)")
     terminate()
     install(base)
     configure(a.proxied())
@@ -409,51 +455,49 @@ def a_adoption(a, b):
     note(f"the base build saved {sorted(v[2] for v in before.values())} flat in Lifeboat/")
     a.oracle.player_rpc(["stop"])
     terminate()
-    install(mine)
-    since = time.time()
-    launch(a)
-    adopted = wait_log(since, "Adopted", timeout=30)
-    note(adopted[-1][-110:])
-    root = cache_root()   # installing over the app may move its data container
-    folder = os.path.join(root, a.uuid)
-    after = fingerprint(copies(folder))
-    flat = [n for n in folders() if n != a.uuid]
-    if after != before or flat:
-        raise CheckFailed(f"not adopted as they were: {before} -> {after}, left in the root: {flat}")
+    # This build's first launch has no network: the old files must neither
+    # play nor stay.
+    a.fault("/kill")
+    a.fault("/outage?secs=600&after=drop")
+    try:
+        install(mine)
+        since = time.time()
+        smoke.launch_app()
+        deleted = wait_log(since, "saved by an earlier version deleted", timeout=40)
+        note(deleted[-1][-100:])
+        root = cache_root()   # installing over the app may move its data container
+        left = [n for n in (os.listdir(root) if os.path.isdir(root) else []) if n != "staging"]
+        audio = glob.glob(os.path.join(root, "**", "*.audio"), recursive=True)
+        if audio or [n for n in left if n != "addresses.json"]:
+            raise CheckFailed(f"files of the build before are still in the cache: {left} {audio}")
+        time.sleep(12)
+        played = log_lines(since, "Playing the saved copy") + log_lines(since, "downloaded copy of track")
+        if played:
+            raise CheckFailed(f"a copy played with nothing saved: {played[0][-120:]}")
+        note(f"first launch offline: cache holds {left or 'nothing'}, no copy played")
+    finally:
+        a.fault("/end")
+    back = time.time()
+    wait_connected(a, timeout=120)
     load(a)
-    time.sleep(6)
-    downloads = [d for d in a.requests(since, "GET /music/") if any(f"/music/{i}/download" in d for i in IDS)]
-    if downloads:
-        raise CheckFailed(f"adopted songs were downloaded again: {downloads}")
-    play_from_copy(a, " after the update")
+    folder = os.path.join(cache_root(), a.uuid)
+    after = fingerprint(wait_copies(folder))
+    downloads = a.requests(back, "GET /music/")
+    missing = [i for i in IDS if not any(f"/music/{i}/download" in d for d in downloads)]
+    if missing:
+        raise CheckFailed(f"ids {missing} are in {short(a.uuid)}/ without a download since the update: {downloads}")
+    if any(after[t][0] == before[t][0] for t in IDS):
+        raise CheckFailed(f"a file of the build before is in the server's folder: {before} -> {after}")
+    note(f"downloaded again from {a.name}: {sorted(v[2] for v in after.values())} in {short(a.uuid)}/")
+    play_from_copy(a, " (downloaded after the update)")
     a.oracle.player_rpc(["stop"])
-    # A second launch adopts nothing more.
-    terminate()
-    again = time.time()
-    launch(a)
-    time.sleep(5)
-    if log_lines(again, "Adopted"):
-        raise CheckFailed("adopted a second time")
-    if fingerprint(copies(folder)) != before:
-        raise CheckFailed("the adopted copies changed at the next launch")
-    # And they are not lms-test2's.
-    terminate()
-    configure(b.proxied())
-    since = time.time()
-    launch(b)
-    started = time.time()
-    load(b)
-    plays_its_own_song(b, a, IDS[0], started, since)
-    if a.uuid in folders():
-        raise CheckFailed(f"{a.name}'s adopted copies are still there on {b.name}: {folders()}")
-    b.oracle.player_rpc(["stop"])
 
 
 SCENARIOS = [
     ("H", "one LMS at two addresses shares the copies", h_one_lms_two_addresses),
     ("D", "another server never plays the first one's copies", d_switch_servers),
     ("F", "failover to a backup that is another LMS", f_failover_to_another_lms),
-    ("A", "copies of the build before are adopted once", a_adoption),
+    ("L", "copies of the build before are deleted, not adopted", l_legacy_copies_deleted),
 ]
 
 

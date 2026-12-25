@@ -209,12 +209,13 @@ songs: `LYRPLAY_MIXED_TRACKS=11,130,12,131,13,132` on the test LMS. Stream forma
 the test LMS needs `prioritizeNative 0` for an Opus stream. The full run
 takes about 2 hours. Design: wiki `Architecture/Offline Playback.md`.
 
-## Two servers (H, D, F, A)
+## Two servers (H, D, F, L)
 
 Saved copies belong to the LMS they were downloaded from (bd 92bz.3): the
 app keeps them in `Caches/Lifeboat/<server uuid>/` (downloads in flight in
-`Lifeboat/staging/`), and `outage.py` looks in the folder of the LMS under
-test. `two_servers.py` checks that with a second LMS whose track ids overlap
+`Lifeboat/staging/`; which LMS was verified at which address in
+`Lifeboat/addresses.json`), and `outage.py` looks in the folder of the LMS
+under test. The app's log names a server by the first 8 characters of its uuid. `two_servers.py` checks that with a second LMS whose track ids overlap
 the first one's with other songs: `lms-test2` on the same host (web 9020,
 SlimProto 3500; 40 generated tracks, titles "S2 …"), behind its own fault
 proxy:
@@ -225,17 +226,20 @@ python3 faultproxy.py --web 9021:9020 --slim 3501:3500 --ctl 9098
 # then, with the rig lock:
 export LYRPLAY_LAUNCH_ARGS="-Lifeboat 2 -AudioFormat <integer>2</integer>"
 LYRPLAY_APP_PATH=<this build's .app> LYRPLAY_BASE_APP=<a build from before the per-server folders> \
-    python3 scripts/smoke/two_servers.py H D F A
+    python3 scripts/smoke/two_servers.py H D F L
 ```
 
 H: one LMS at two addresses (direct, then through its proxy) shares one
 folder and fetches nothing again. D: Settings changed to the other LMS: the
-first one's folder is deleted, the same track ids stream the other server's
+first one's folder is deleted, the same track ids play the other server's
 songs, a cut plays nothing of the first. F: the other LMS as backup: after a
-failover it streams its own songs, the primary's folder is kept, never
-exposed, and plays again after failing back. A: copies saved by the base
-build are adopted once by the build under test (same files), and are not the
-other server's. The script's docstring has the pass criteria. It switches
+failover it plays its own songs, the primary's folder is kept, never
+exposed, and plays again after failing back. In D and F a copy that plays on
+the second server is proven to be its own (in its folder, written after the
+switch and before it played, as long as that server's song; needs `ffprobe`).
+L: copies saved by the base build are deleted by the build under test, not
+moved into a server's folder: its first launch, with no network, plays
+nothing, and the queue is downloaded again once the server is verified. The script's docstring has the pass criteria. It switches
 servers by preferences and a relaunch, or by the app's own failover; it leaves
 the app on lms-test direct.
 
