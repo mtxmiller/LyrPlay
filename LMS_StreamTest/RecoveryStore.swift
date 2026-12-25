@@ -20,28 +20,36 @@
 //     connect (PR #186) belongs in `write`;
 //   - `allDefaultsKeys` is what Reset All Settings has to remove.
 //
+// The owner is the playback session's server: the one the last connection
+// that was ESTABLISHED went to, not the one a later failed attempt tried
+// (SessionOwner, fed by the coordinator). It is known on the main thread
+// only. Work that writes later or from another thread (the position-save
+// reply) takes it when it starts, on main (`ownerNow()`), and passes it to
+// its writes; a write from another thread without one records no owner.
+// Unknown is always safe: a wrong owner is not.
+//
 // Any thread: the position-save reply writes from a URLSession thread.
 import Foundation
 import os.log
 
 final class RecoveryStore {
 
-    /// The app's store. The coordinator supplies `ownerProvider`.
+    /// The app's store. The coordinator supplies `connection`.
     static let shared = RecoveryStore(defaults: .standard)
 
     // MARK: - Keys
 
-    static let indexKey = "lyrplay_recovery_index"
-    static let positionKey = "lyrplay_recovery_position"
-    static let timestampKey = "lyrplay_recovery_timestamp"
-    static let indexBumpedAtKey = "lyrplay_recovery_index_bumped_at"
+    private static let indexKey = "lyrplay_recovery_index"
+    private static let positionKey = "lyrplay_recovery_position"
+    private static let timestampKey = "lyrplay_recovery_timestamp"
+    private static let indexBumpedAtKey = "lyrplay_recovery_index_bumped_at"
     /// Left by builds that gated recovery on background time; only ever removed.
-    static let backgroundedAtKey = "lyrplay_backgrounded_at"
+    private static let backgroundedAtKey = "lyrplay_backgrounded_at"
 
-    static let indexOwnerKey = "lyrplay_recovery_index_owner"
-    static let positionOwnerKey = "lyrplay_recovery_position_owner"
-    static let timestampOwnerKey = "lyrplay_recovery_timestamp_owner"
-    static let indexBumpedAtOwnerKey = "lyrplay_recovery_index_bumped_at_owner"
+    private static let indexOwnerKey = "lyrplay_recovery_index_owner"
+    private static let positionOwnerKey = "lyrplay_recovery_position_owner"
+    private static let timestampOwnerKey = "lyrplay_recovery_timestamp_owner"
+    private static let indexBumpedAtOwnerKey = "lyrplay_recovery_index_bumped_at_owner"
 
     enum Field: CaseIterable {
         /// Playlist index of the track to resume (Int).
@@ -54,7 +62,7 @@ final class RecoveryStore {
         case indexBumpedAt
         case backgroundedAt
 
-        var key: String {
+        fileprivate var key: String {
             switch self {
             case .index: return RecoveryStore.indexKey
             case .position: return RecoveryStore.positionKey
@@ -65,7 +73,7 @@ final class RecoveryStore {
         }
 
         /// Where the value's owner is kept; nil for the key that is never written.
-        var ownerKey: String? {
+        fileprivate var ownerKey: String? {
             switch self {
             case .index: return RecoveryStore.indexOwnerKey
             case .position: return RecoveryStore.positionOwnerKey
@@ -85,25 +93,15 @@ final class RecoveryStore {
     enum Owner: Equatable {
         /// The LMS, verified on the connection the value was saved on.
         case server(ServerIdentity)
-        /// The address the connection was opened to; its LMS was not verified
-        /// (not yet, or it could not be asked). ServerIdentityStore may know it.
+        /// The address the session's connection went to; its LMS was not
+        /// verified (not yet, or it could not be asked). ServerIdentityStore may know it.
         case endpoint(ServerEndpoint)
-        /// No connection had been opened: the address Settings named.
-        case configured(ServerEndpoint)
 
-        /// The owner of what is saved now.
-        static func current(verified: ServerIdentity?, socket: ServerEndpoint?, settings: ServerEndpoint) -> Owner {
-            if let verified = verified { return .server(verified) }
-            if let socket = socket { return .endpoint(socket) }
-            return .configured(settings)
-        }
-
-        /// The stored form: "uuid:<uuid>", "endpoint:<host:port>" or "settings:<host:port>".
+        /// The stored form: "uuid:<uuid>" or "endpoint:<host:port>".
         var stored: String {
             switch self {
             case .server(let identity): return "uuid:\(identity.uuid)"
             case .endpoint(let endpoint): return "endpoint:\(endpoint.key)"
-            case .configured(let endpoint): return "settings:\(endpoint.key)"
             }
         }
 
@@ -117,29 +115,70 @@ final class RecoveryStore {
             case "endpoint":
                 guard let endpoint = ServerEndpoint(key: rest) else { return nil }
                 self = .endpoint(endpoint)
-            case "settings":
-                guard let endpoint = ServerEndpoint(key: rest) else { return nil }
-                self = .configured(endpoint)
             default:
                 return nil
             }
         }
 
-        /// `stored` for a log: an address may carry a pasted login.
+        /// `stored` for a log: the address field takes any text.
         var logDescription: String {
             switch self {
             case .server: return stored
             case .endpoint(let endpoint): return "endpoint:\(endpoint.logDescription)"
-            case .configured(let endpoint): return "settings:\(endpoint.logDescription)"
             }
         }
 
         fileprivate var endpoint: ServerEndpoint? {
             switch self {
             case .server: return nil
-            case .endpoint(let endpoint), .configured(let endpoint): return endpoint
+            case .endpoint(let endpoint): return endpoint
             }
         }
+    }
+
+    /// The server of the playback session. A connection attempt changes
+    /// nothing: only a connection that is established replaces the owner,
+    /// and a failed attempt to another server (failover) leaves it. nil
+    /// before the first connection of a launch and after Reset All Settings.
+    /// Main thread only (the coordinator's).
+    struct SessionOwner: Equatable {
+        private(set) var owner: Owner?
+        private var endpoint: ServerEndpoint?
+
+        /// A SlimProto connection to `endpoint` is up (nil: not known where to).
+        mutating func connectionEstablished(to endpoint: ServerEndpoint?) {
+            self.endpoint = endpoint
+            owner = endpoint.map(Owner.endpoint)
+        }
+
+        /// The LMS at `endpoint` was verified on its connection. Not the
+        /// session's server (a reply for another address): nothing changes.
+        mutating func verified(_ identity: ServerIdentity, at endpoint: ServerEndpoint) {
+            guard self.endpoint == endpoint else { return }
+            owner = .server(identity)
+        }
+
+        /// Reset All Settings: what is saved after it has no owner until the next connection.
+        mutating func ended() {
+            endpoint = nil
+            owner = nil
+        }
+    }
+
+    /// What the coordinator knows now.
+    struct Connection {
+        /// The session's server: what a write records.
+        var owner: Owner?
+        /// With no session yet, the address Settings name: what a read is
+        /// compared with (for the log only; never recorded).
+        var settings: ServerEndpoint?
+
+        fileprivate var reader: Owner? { owner ?? settings.map(Owner.endpoint) }
+    }
+
+    /// The owner taken when an operation started, for its later writes.
+    struct OwnerAtStart {
+        let owner: Owner?
     }
 
     /// A saved value and the server it was saved for. `owner` is nil when it
@@ -180,33 +219,24 @@ final class RecoveryStore {
     private let aliases: ServerIdentityStore
     private let logger = OSLog(subsystem: "com.lmsstream", category: "RecoveryStore")
     private let lock = NSLock()
-    /// The owner of what is saved now. Called on the main thread only; set once, on main.
-    var ownerProvider: (() -> Owner?)?
-    /// What `ownerProvider` last said, for a caller on another thread.
-    private var lastOwner: Owner?
+    /// The session's server now. Called on the main thread only; set once, on main.
+    var connection: (() -> Connection)?
     /// What was last logged for a read site, so a repeated read logs once.
     private var loggedMismatches: [String: String] = [:]
     /// Reads logged because their owner was not the current connection's server.
     private(set) var ownerMismatchesLogged = 0
 
-    init(defaults: UserDefaults, ownerProvider: (() -> Owner?)? = nil) {
+    init(defaults: UserDefaults, connection: (() -> Connection)? = nil) {
         self.defaults = defaults
         self.aliases = ServerIdentityStore(defaults: defaults)
-        self.ownerProvider = ownerProvider
+        self.connection = connection
     }
 
-    /// The owner a write records and a read is compared with. Off the main
-    /// thread it is the one last seen on main (the connection's state is
-    /// main-thread only).
-    func currentOwner() -> Owner? {
-        guard Thread.isMainThread else {
-            lock.lock(); defer { lock.unlock() }
-            return lastOwner
-        }
-        let owner = ownerProvider?()
-        lock.lock(); defer { lock.unlock() }
-        lastOwner = owner
-        return owner
+    /// The session's owner now, for the writes of an operation that
+    /// finishes later or on another thread. Take it on the main thread, when
+    /// the operation starts; taken anywhere else it is unknown.
+    func ownerNow() -> OwnerAtStart {
+        OwnerAtStart(owner: Thread.isMainThread ? connection?().owner : nil)
     }
 
     // MARK: - Reads (what a missing value reads as is what the direct reads gave)
@@ -238,10 +268,14 @@ final class RecoveryStore {
 
     // MARK: - Writes
 
-    func setIndex(_ index: Int) { write(.index, index) }
-    func setPosition(_ seconds: Double) { write(.position, seconds) }
-    func setTimestamp(_ date: Date) { write(.timestamp, date) }
-    func setIndexBumpedAt(_ secondsSince1970: Double) { write(.indexBumpedAt, secondsSince1970) }
+    // `owner`: the one taken when the operation started (`ownerNow()`).
+    // Without it the owner is the session's at this moment, which only the
+    // main thread knows: from any other thread the value has no owner.
+
+    func setIndex(_ index: Int, owner: OwnerAtStart? = nil) { write(.index, index, owner) }
+    func setPosition(_ seconds: Double, owner: OwnerAtStart? = nil) { write(.position, seconds, owner) }
+    func setTimestamp(_ date: Date, owner: OwnerAtStart? = nil) { write(.timestamp, date, owner) }
+    func setIndexBumpedAt(_ secondsSince1970: Double, owner: OwnerAtStart? = nil) { write(.indexBumpedAt, secondsSince1970, owner) }
 
     /// Removes the values and their owners.
     func remove(_ fields: Field...) {
@@ -256,20 +290,20 @@ final class RecoveryStore {
 
     private func read<Value>(_ field: Field, _ file: StaticString, _ function: StaticString, _ line: UInt,
                              _ value: (UserDefaults) -> Value) -> Owned<Value> {
-        let current = currentOwner()
         lock.lock()
         let found = value(defaults)
         let saved = defaults.object(forKey: field.key) != nil
         let owner = recordedOwner(of: field)
         lock.unlock()
-        if saved, owner != current {
-            noteOwner(of: field, recorded: owner, current: current, site: "\(file):\(line) \(function)")
+        // Compared on the main thread only: nowhere else is the session known.
+        if saved, Thread.isMainThread {
+            noteOwner(of: field, recorded: owner, current: connection?().reader, site: "\(file):\(line) \(function)")
         }
         return Owned(value: found, owner: owner)
     }
 
-    private func write(_ field: Field, _ value: Any) {
-        let owner = currentOwner()
+    private func write(_ field: Field, _ value: Any, _ atStart: OwnerAtStart?) {
+        let owner = (atStart ?? ownerNow()).owner
         lock.lock(); defer { lock.unlock() }
         defaults.set(value, forKey: field.key)
         guard let ownerKey = field.ownerKey else { return }
@@ -293,15 +327,23 @@ final class RecoveryStore {
         return Owner(stored: text)
     }
 
-    /// Logs a read whose owner is not the current connection's server: once
-    /// per read site until the owner, the connection or the verdict changes.
+    /// Logs a read whose owner is not the session's server: once per read
+    /// site until the owner, the session or the verdict changes, or a read
+    /// there matches.
     private func noteOwner(of field: Field, recorded: Owner?, current: Owner?, site: String) {
-        let verdict = Self.match(recorded: recorded, current: current, identity: aliases.identity(for:))
-        guard verdict != .same else { return }
+        let key = "\(field.key)@\(site)"
+        let verdict = recorded != nil && recorded == current
+            ? OwnerMatch.same : Self.match(recorded: recorded, current: current, identity: aliases.identity(for:))
+        guard verdict != .same else {
+            // A match ends the run: the same mismatch later is logged again.
+            lock.lock()
+            if !loggedMismatches.isEmpty { loggedMismatches[key] = nil }
+            lock.unlock()
+            return
+        }
         let was = recorded?.logDescription ?? "nobody (saved by an older build)"
         let now = current?.logDescription ?? "none"
         let logged = "\(was)|\(now)|\(verdict.rawValue)"
-        let key = "\(field.key)@\(site)"
         lock.lock()
         let repeated = loggedMismatches[key] == logged
         if !repeated {

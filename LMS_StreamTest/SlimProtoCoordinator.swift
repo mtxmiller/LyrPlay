@@ -670,12 +670,16 @@ class SlimProtoCoordinator: ObservableObject {
         let verified: Bool
     }
     private var connectionIdentity: ConnectionIdentity?
-    /// The server what is saved for recovery now belongs to (RecoveryStore;
-    /// recorded with each write, nothing decides from it yet). Main thread only.
-    var recoveryOwner: RecoveryStore.Owner {
-        RecoveryStore.Owner.current(
-            verified: verifiedServerIdentity, socket: client.socketServer?.endpoint,
-            settings: ServerEndpoint(host: settings.activeServerHost, webPort: settings.activeServerWebPort))
+    /// The server what is saved for recovery belongs to: the one the last
+    /// ESTABLISHED connection went to, kept through failed attempts to
+    /// another (RecoveryStore records it with each write; nothing decides
+    /// from it yet). Main thread only.
+    private(set) var recoverySession = RecoveryStore.SessionOwner()
+    private var recoveryConnection: RecoveryStore.Connection {
+        let host = settings.activeServerHost
+        return RecoveryStore.Connection(
+            owner: recoverySession.owner,
+            settings: host.isEmpty ? nil : ServerEndpoint(host: host, webPort: settings.activeServerWebPort))
     }
     /// Asks the LMS behind each new connection for its uuid. Main thread only.
     private lazy var serverIdentityProbe = makeServerIdentityProbe()
@@ -722,7 +726,7 @@ class SlimProtoCoordinator: ObservableObject {
             forName: .replayGainModeChanged, object: nil, queue: .main) { [weak self] note in
             self?.replayGainModeChanged(note)
         }
-        RecoveryStore.shared.ownerProvider = { [weak self] in self?.recoveryOwner }
+        RecoveryStore.shared.connection = { [weak self] in self?.recoveryConnection ?? RecoveryStore.Connection() }
 
         #if DEBUG
         os_log(.info, log: logger, "SlimProtoCoordinator initialized with Material-style time tracking")
@@ -870,6 +874,7 @@ class SlimProtoCoordinator: ObservableObject {
         // What the disconnect report does for the server's identity (no report follows).
         serverIdentityProbe.cancel()
         connectionIdentity = nil
+        recoverySession.ended()
         copyDecisionGeneration += 1
         copyDecisionPending = false
         decodingCopy = nil
@@ -1133,6 +1138,8 @@ class SlimProtoCoordinator: ObservableObject {
             os_log(.info, log: logger, "💾 No current position to save for recovery")
             return
         }
+        // The reply writes later, from a URLSession thread: for the server this was asked on.
+        let owner = RecoveryStore.shared.ownerNow()
         
         // Query server for current playlist state (but use local time for position)
         let statusCommand: [String: Any] = [
@@ -1164,9 +1171,9 @@ class SlimProtoCoordinator: ObservableObject {
             // Save to user preferences for recovery (using live position, not server time).
             // Not after Reset All Settings ended the session this was asked in.
             self.whileSessionOpen {
-                self.setRecoveryIndexFromServer(playlistCurIndex)
-                RecoveryStore.shared.setPosition(currentPosition)
-                RecoveryStore.shared.setTimestamp(Date())
+                self.setRecoveryIndexFromServer(playlistCurIndex, owner: owner)
+                RecoveryStore.shared.setPosition(currentPosition, owner: owner)
+                RecoveryStore.shared.setTimestamp(Date(), owner: owner)
 
                 os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
             }
@@ -1211,7 +1218,7 @@ class SlimProtoCoordinator: ObservableObject {
     }
 
     /// Server-derived index (status poll / position-save roundtrip), stale-guarded.
-    func setRecoveryIndexFromServer(_ index: Int) {
+    func setRecoveryIndexFromServer(_ index: Int, owner: RecoveryStore.OwnerAtStart? = nil) {
         // Playing downloaded copies: LMS's index is where it was left, not where
         // we are (device log 2026-10-19: a save on a reconnect timeout put back
         // track A after an offline skip to B, and the jump went to A).
@@ -1223,7 +1230,7 @@ class SlimProtoCoordinator: ObservableObject {
         let bumpedAt = RecoveryStore.shared.indexBumpedAt().value
         let sinceBump = Date().timeIntervalSince1970 - bumpedAt
         if Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) {
-            whileSessionOpen { RecoveryStore.shared.setIndex(index) }
+            whileSessionOpen { RecoveryStore.shared.setIndex(index, owner: owner) }
         } else {
             os_log(.info, log: logger, "📍 Rejected stale server recovery index %d (current %d, %.1fs after boundary bump)", index, current, sinceBump)
         }
@@ -2027,6 +2034,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         os_log(.info, log: logger, "✅ Connection established")
         lastConnectedAt = Date()
         streamConnectionEpoch += 1
+        recoverySession.connectionEstablished(to: client.socketServer?.endpoint)
         audibleRecoveryRetries = 0  // retry budget is per connection (bd 6lvg)
         connectionManager.didConnect()
         syncControllerReset(reason: "slimProtoDidConnect")
@@ -3270,6 +3278,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
                        reply.player == .notListed ? "not listed" : "listed, not connected", token.connectionEpoch)
                 return
             }
+            recoverySession.verified(reply.identity, at: token.endpoint)
             let alias: String
             switch serverIdentityStore.record(reply.identity, for: token.endpoint) {
             case .new: alias = "new address"

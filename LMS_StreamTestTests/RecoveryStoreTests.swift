@@ -13,10 +13,16 @@ struct RecoveryStoreTests {
     private static let address = ServerEndpoint(host: "192.168.1.8", webPort: 9010)
     private static let address2 = ServerEndpoint(host: "192.168.1.8", webPort: 9020)
 
-    /// The owner the store is given, changeable during a test.
+    /// What the store is told about the connection, changeable during a test.
     private final class Connection {
+        /// The session's server.
         var owner: RecoveryStore.Owner?
-        init(_ owner: RecoveryStore.Owner?) { self.owner = owner }
+        /// The address Settings name (compared with only while there is no session).
+        var settings: ServerEndpoint?
+        init(_ owner: RecoveryStore.Owner?, settings: ServerEndpoint? = nil) {
+            self.owner = owner
+            self.settings = settings
+        }
     }
 
     private let suiteName = "RecoveryStoreTests-\(UUID().uuidString)"
@@ -27,7 +33,7 @@ struct RecoveryStoreTests {
     }
 
     private func makeStore(_ connection: Connection) -> RecoveryStore {
-        RecoveryStore(defaults: defaults, ownerProvider: { connection.owner })
+        RecoveryStore(defaults: defaults, connection: { RecoveryStore.Connection(owner: connection.owner, settings: connection.settings) })
     }
 
     private func cleanUp() {
@@ -125,13 +131,50 @@ struct RecoveryStoreTests {
 
     // MARK: - Owner
 
-    @Test func theOwnerIsTheVerifiedServerElseTheAddress() {
-        #expect(RecoveryStore.Owner.current(verified: Self.lmsTest, socket: Self.address, settings: Self.address2)
-                == .server(Self.lmsTest))
-        #expect(RecoveryStore.Owner.current(verified: nil, socket: Self.address, settings: Self.address2)
-                == .endpoint(Self.address))
-        #expect(RecoveryStore.Owner.current(verified: nil, socket: nil, settings: Self.address2)
-                == .configured(Self.address2))
+    @Test func theSessionOwnerIsTheServerOfTheLastEstablishedConnection() {
+        var session = RecoveryStore.SessionOwner()
+        #expect(session.owner == nil)                      // nothing connected in this launch: unknown
+
+        session.connectionEstablished(to: Self.address)
+        #expect(session.owner == .endpoint(Self.address))  // connected, not verified yet
+        session.verified(Self.lmsTest, at: Self.address)
+        #expect(session.owner == .server(Self.lmsTest))
+
+        // The connection drops, reconnects fail, failover tries lms-test2 and
+        // that fails too: nothing is established, nothing changes.
+        #expect(session.owner == .server(Self.lmsTest))
+        // A late identity reply for another address is not this session's.
+        session.verified(Self.lmsTest2, at: Self.address2)
+        #expect(session.owner == .server(Self.lmsTest))
+
+        session.connectionEstablished(to: Self.address2)   // the failover connects
+        #expect(session.owner == .endpoint(Self.address2))
+        session.verified(Self.lmsTest2, at: Self.address2)
+        #expect(session.owner == .server(Self.lmsTest2))
+
+        session.connectionEstablished(to: nil)             // connected, nobody knows where to
+        #expect(session.owner == nil)
+        session.connectionEstablished(to: Self.address)
+        session.ended()                                    // Reset All Settings
+        #expect(session.owner == nil)
+        session.verified(Self.lmsTest, at: Self.address)   // a reply after the reset
+        #expect(session.owner == nil)
+    }
+
+    @Test func aSaveAfterAFailedFailoverAttemptBelongsToTheEstablishedServer() {
+        defer { cleanUp() }
+        var session = RecoveryStore.SessionOwner()
+        let store = RecoveryStore(defaults: defaults, connection: {
+            RecoveryStore.Connection(owner: session.owner, settings: Self.address2)  // Settings already name the backup
+        })
+        session.connectionEstablished(to: Self.address)
+        session.verified(Self.lmsTest, at: Self.address)
+        // Paused on lms-test; it goes away, the attempt to the backup fails;
+        // the disconnect saves the position.
+        store.setPosition(61.5)
+        store.setTimestamp(Date())
+        #expect(store.position().owner == .server(Self.lmsTest))
+        #expect(store.hasTimestamp().owner == .server(Self.lmsTest))
     }
 
     @Test func eachWriteRecordsTheOwnerOfItsMoment() {
@@ -145,14 +188,12 @@ struct RecoveryStoreTests {
         #expect(store.index().owner == .endpoint(Self.address))
         #expect(store.position().owner == .server(Self.lmsTest))
 
-        connection.owner = .configured(Self.address2)      // no connection
-        store.setIndex(5)
-        #expect(store.index().owner == .configured(Self.address2))
-
-        connection.owner = nil                             // nobody to ask
+        connection.owner = nil                             // no session: never the address in Settings
+        connection.settings = Self.address2
         store.setIndex(6)
         #expect(store.index().value == 6)
         #expect(store.index().owner == nil)
+        #expect(defaults.object(forKey: "lyrplay_recovery_index_owner") == nil)
     }
 
     @Test func theStoredOwnerSaysWhichKindItIs() {
@@ -172,19 +213,35 @@ struct RecoveryStoreTests {
 
     @Test func ownersSurviveTheirStoredForm() {
         let ipv6 = ServerEndpoint(host: "fe80::1", webPort: 9000)
-        for owner in [RecoveryStore.Owner.server(Self.lmsTest), .endpoint(Self.address), .configured(Self.address2),
-                      .endpoint(ipv6)] {
+        for owner in [RecoveryStore.Owner.server(Self.lmsTest), .endpoint(Self.address), .endpoint(ipv6)] {
             #expect(RecoveryStore.Owner(stored: owner.stored) == owner)
         }
-        #expect(RecoveryStore.Owner.configured(Self.address2).stored == "settings:192.168.1.8:9020")
-        for bad in ["", "uuid:", "uuid:not-a-uuid", "endpoint:", "endpoint:nohost", "server:192.168.1.8:9010", "192.168.1.8:9010"] {
+        for bad in ["", "uuid:", "uuid:not-a-uuid", "endpoint:", "endpoint:nohost", "server:192.168.1.8:9010",
+                    "settings:192.168.1.8:9010", "192.168.1.8:9010"] {
             #expect(RecoveryStore.Owner(stored: bad) == nil)
         }
     }
 
-    @Test func aLoginInAnAddressStaysOutOfTheLog() {
-        let pasted = RecoveryStore.Owner.endpoint(ServerEndpoint(host: "user:secret@host", webPort: 9000))
-        #expect(pasted.logDescription == "endpoint:host:9000")
+    @Test func onlyAHostNameOrAddressReachesTheLog() {
+        func logged(_ host: String) -> String { ServerEndpoint(host: host, webPort: 9000).logDescription }
+        // What a server address is.
+        #expect(logged("192.168.1.8") == "192.168.1.8:9000")
+        #expect(logged("Music-Box.local") == "music-box.local:9000")
+        #expect(logged("fd00::8") == "fd00::8:9000")
+        #expect(logged("[fe80::1%en0]") == "[fe80::1%en0]:9000")
+        #expect(logged("::ffff:192.168.1.8") == "::ffff:192.168.1.8:9000")
+        // A login: left out, the host stays.
+        #expect(logged("alice:secret@server.example") == "server.example:9000")
+        // Anything else the field was given: not shown at all.
+        for pasted in ["host/path?token=secret", "http://host", "host?token=secret", "host name", "host#secret",
+                       "alice:secret@", "alice:secret@host/path", "", "a%b", "[fe80::1", "fe80::1%en0/secret",
+                       "hôst.example"] {
+            #expect(logged(pasted) == "<invalid address>:9000", "\(pasted)")
+        }
+        let owner = RecoveryStore.Owner.endpoint(ServerEndpoint(host: "host/path?token=secret", webPort: 9000))
+        #expect(owner.logDescription == "endpoint:<invalid address>:9000")
+        #expect(RecoveryStore.Owner.endpoint(ServerEndpoint(host: "user:secret@host", webPort: 9000)).logDescription
+                == "endpoint:host:9000")
         #expect(RecoveryStore.Owner.server(Self.lmsTest).logDescription == "uuid:d71510ba-4436-4eaa-b612-c536c0fe77e9")
     }
 
@@ -224,31 +281,71 @@ struct RecoveryStoreTests {
         #expect(SettingsManager.keysResetByResetAll.isSuperset(of: RecoveryStore.allDefaultsKeys))
     }
 
-    @Test func aWriteOffTheMainThreadTakesTheOwnerLastSeenOnMain() {
-        defer { cleanUp() }
-        let connection = Connection(.server(Self.lmsTest))
-        let store = makeStore(connection)
-        #expect(store.currentOwner() == .server(Self.lmsTest))   // seen on main
-        connection.owner = .server(Self.lmsTest2)                // main has not looked since
-
-        // As the position-save reply does: a closure made on main, called on another thread.
+    /// Runs `work` on another thread and waits for it.
+    private func offMain(_ work: @escaping () -> Void) -> Bool {
         final class Result { var wasOnMain = true }
         let result = Result()
-        let reply = {
-            result.wasOnMain = Thread.isMainThread
-            store.setIndex(9)
-        }
         let done = DispatchSemaphore(value: 0)
         Thread.detachNewThread {
-            reply()
+            result.wasOnMain = Thread.isMainThread
+            work()
             done.signal()
         }
         done.wait()
+        return !result.wasOnMain
+    }
 
-        #expect(!result.wasOnMain)
-        let record = defaults.dictionary(forKey: "lyrplay_recovery_index_owner")
-        #expect(record?["owner"] as? String == "uuid:d71510ba-4436-4eaa-b612-c536c0fe77e9")
+    @Test func aReplyThatLandsAfterASwitchSavesForTheServerItWasAskedOn() {
+        defer { cleanUp() }
+        let connection = Connection(.server(Self.lmsTest))
+        let store = makeStore(connection)
+        // The position save is sent on lms-test: the owner is taken then, on main.
+        let owner = store.ownerNow()
+        // The user switches to lms-test2; it connects, is verified, and main reads and writes there.
+        connection.owner = .server(Self.lmsTest2)
+        store.setIndexBumpedAt(1_800_000_000)
+        _ = store.index()
+
+        // lms-test's reply lands, on a URLSession thread, as the save's reply does.
+        let reply = {
+            store.setIndex(4, owner: owner)
+            store.setPosition(88.25, owner: owner)
+            store.setTimestamp(Date(), owner: owner)
+        }
+        #expect(offMain(reply))
+
+        for key in ["lyrplay_recovery_index_owner", "lyrplay_recovery_position_owner", "lyrplay_recovery_timestamp_owner"] {
+            #expect(defaults.dictionary(forKey: key)?["owner"] as? String == "uuid:d71510ba-4436-4eaa-b612-c536c0fe77e9", "\(key)")
+        }
+        #expect(store.index().owner == .server(Self.lmsTest))
+        #expect(store.position().owner == .server(Self.lmsTest))
+        #expect(store.hasTimestamp().owner == .server(Self.lmsTest))
+        #expect(store.indexBumpedAt().owner == .server(Self.lmsTest2))   // main's own write
+    }
+
+    @Test func aWriteFromAnotherThreadWithoutAnOwnerHasNone() {
+        defer { cleanUp() }
+        let connection = Connection(.server(Self.lmsTest))
+        let store = makeStore(connection)
+        store.setIndex(3)
+        store.setPosition(42.5)
+        #expect(store.index().owner == .server(Self.lmsTest))
+
+        final class Taken { var owner: RecoveryStore.OwnerAtStart? }
+        let taken = Taken()
+        let work = {
+            store.setIndex(9)                  // nobody said for which server
+            taken.owner = store.ownerNow()     // and it cannot be asked here
+            store.setPosition(50, owner: taken.owner)
+        }
+        #expect(offMain(work))
+
         #expect(store.index().value == 9)
+        #expect(store.index().owner == nil)
+        #expect(defaults.object(forKey: "lyrplay_recovery_index_owner") == nil)
+        #expect(taken.owner?.owner == nil)
+        #expect(store.position().value == 50)
+        #expect(store.position().owner == nil)
     }
 
     // MARK: - Recorded owner against the current connection (logged, not enforced)
@@ -264,10 +361,10 @@ struct RecoveryStoreTests {
         #expect(match(.server(Self.lmsTest), nil) == .undecided)
         // An address known to be an LMS counts as that LMS, connected or not.
         #expect(match(.endpoint(Self.address), .server(Self.lmsTest)) == .same)
-        #expect(match(.server(Self.lmsTest), .configured(Self.address)) == .same)
+        #expect(match(.server(Self.lmsTest), .endpoint(Self.address)) == .same)
         #expect(match(.endpoint(Self.address), .server(Self.lmsTest2)) == .otherServer)
         // An address nobody has verified: only itself.
-        #expect(match(.endpoint(Self.address2), .configured(Self.address2)) == .same)
+        #expect(match(.endpoint(Self.address2), .endpoint(Self.address2)) == .same)
         #expect(match(.endpoint(Self.address2), .server(Self.lmsTest2)) == .undecided)
         #expect(match(.server(Self.lmsTest), .endpoint(Self.address2)) == .undecided)
     }
@@ -295,6 +392,31 @@ struct RecoveryStoreTests {
         #expect(store.ownerMismatchesLogged == 2)
     }
 
+    @Test func theSameMismatchAfterAMatchIsLoggedAgain() {
+        defer { cleanUp() }
+        let connection = Connection(.server(Self.lmsTest))
+        let store = makeStore(connection)
+        store.setIndex(7)
+        var logged: [Int] = []
+        for owner in [Self.lmsTest2, Self.lmsTest2, Self.lmsTest, Self.lmsTest2, Self.lmsTest2] {
+            connection.owner = .server(owner)
+            _ = store.index()                              // one site
+            logged.append(store.ownerMismatchesLogged)
+        }
+        #expect(logged == [1, 1, 1, 2, 2])
+    }
+
+    @Test func aReadFromAnotherThreadIsNotCompared() {
+        defer { cleanUp() }
+        let connection = Connection(.server(Self.lmsTest))
+        let store = makeStore(connection)
+        store.setIndex(7)
+        connection.owner = .server(Self.lmsTest2)
+        let read = { _ = store.index() }
+        #expect(offMain(read))
+        #expect(store.ownerMismatchesLogged == 0)          // the session is main's to know
+    }
+
     @Test func aKnownAddressOfTheSameServerIsNotAMismatch() {
         defer { cleanUp() }
         ServerIdentityStore(defaults: defaults).record(Self.lmsTest, for: Self.address)
@@ -304,13 +426,20 @@ struct RecoveryStoreTests {
 
         connection.owner = .endpoint(Self.address)         // reconnected, not verified yet
         #expect(store.index().value == 7)
-        connection.owner = .configured(Self.address)       // launched offline
+        connection.owner = nil                             // launched, not connected yet: the address in Settings
+        connection.settings = Self.address
         #expect(store.index().value == 7)
         #expect(store.ownerMismatchesLogged == 0)
 
-        connection.owner = .endpoint(Self.address2)        // an address nobody knows
+        connection.settings = nil                          // and no server set at all: cannot tell
         #expect(store.index().value == 7)
         #expect(store.ownerMismatchesLogged == 1)
+        connection.owner = .server(Self.lmsTest)
+        _ = store.index()
+
+        connection.owner = .endpoint(Self.address2)        // an address nobody knows
+        #expect(store.index().value == 7)
+        #expect(store.ownerMismatchesLogged == 2)
     }
 
     @Test func aValueOfAnOlderBuildIsLoggedAsUnknownOwner() {
@@ -332,6 +461,7 @@ struct RecoveryStoreTests {
             #""lyrplay_recovery"#,                 // a key written out (any of them, owners too)
             #""lyrplay_backgrounded"#,
             #"RecoveryStore\.\w+Key\b"#,           // a key through the store's constants
+            #"\.(ownerKey|key)\b.*RecoveryStore|RecoveryStore.*\.(ownerKey|key)\b"#,   // or through its fields
         ].map { try NSRegularExpression(pattern: $0) }
 
         var filesRead = 0

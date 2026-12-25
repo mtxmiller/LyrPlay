@@ -47,12 +47,26 @@ struct ServerEndpoint: Hashable {
     /// "host:port"; also the key in ServerIdentityStore.
     var key: String { "\(host):\(webPort)" }
 
-    /// `key` for a log: the address field takes any text, so a pasted
-    /// "user:password@host" must not reach the log. Everything up to the last
-    /// "@" is left out.
+    /// `key` for a log. The address field takes any text, so a pasted
+    /// "user:password@host" or "host/path?token=…" must not reach the log:
+    /// everything up to the last "@" is left out, and what remains is shown
+    /// only if it is a host name or an IP address.
     var logDescription: String {
-        guard let at = key.lastIndex(of: "@") else { return key }
-        return String(key[key.index(after: at)...])
+        let name = host.lastIndex(of: "@").map { String(host[host.index(after: $0)...]) } ?? host
+        return "\(Self.isHostNameOrAddress(name) ? name : "<invalid address>"):\(webPort)"
+    }
+
+    /// Letters, digits, "." and "-" (a host name or an IPv4 address), or an
+    /// IPv6 address, bracketed or not, with an optional zone ("%en0").
+    static func isHostNameOrAddress(_ text: String) -> Bool {
+        func all(_ part: Substring, _ allowed: (UInt8) -> Bool) -> Bool { !part.isEmpty && part.utf8.allSatisfy(allowed) }
+        func alphanumeric(_ c: UInt8) -> Bool { (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c) }
+        if all(text[...], { alphanumeric($0) || $0 == 46 || $0 == 45 }) { return true }
+        var address = text[...]
+        if address.hasPrefix("[") && address.hasSuffix("]") { address = address.dropFirst().dropLast() }
+        let parts = address.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts[0].contains(":"), parts.count == 1 || all(parts[1], alphanumeric) else { return false }
+        return all(parts[0], { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) || $0 == 58 || $0 == 46 })
     }
 
     /// The inverse of `key` (the port follows the last colon, so IPv6 hosts work).
