@@ -69,9 +69,10 @@ enum CopyPlaybackDecision: Equatable {
     ///   - enabled: the setting is on and we are not in a sync group.
     ///   - sameServer: the copies came from the server we are connected to.
     ///   - serverVerified: that server was verified on this connection (its
-    ///     uuid, bd 92bz.3). Starting a song from its copy needs it; a copy
-    ///     that already plays is kept (handback) on the server last verified
-    ///     at this address.
+    ///     uuid, bd 92bz.3), or earlier in this launch at this address while
+    ///     this connection's probe is still out. Starting a song from its
+    ///     copy needs it; a copy that already plays is kept (handback) on the
+    ///     server last verified at this address.
     ///   - afterDecodeEnd: this strm answers our STMd (the next song, gaplessly).
     ///   - afterDecodeError: an STMn went out since the last strm (LMS skips ahead
     ///     from the failed song, not from the playing one).

@@ -238,6 +238,9 @@ class SlimProtoCoordinator: ObservableObject {
     /// The server ("host:port") of the last connection in this process: a
     /// reconnect HELO is only for the server that has our session.
     private(set) var sessionServer: String?
+    /// The same server as `sessionServer`, by host and web port: whose saved
+    /// copies may play while no connection is verified (bd 92bz.3).
+    private var sessionEndpoint: ServerEndpoint?
     /// The streaming track's decode ended while we couldn't reach the server.
     /// A cut download ends exactly like a finished one, so its STMd (and the
     /// STMu when the buffer drains) wait until a reconnect HELO, when LMS can
@@ -860,6 +863,7 @@ class SlimProtoCoordinator: ObservableObject {
         // later unpause finds no old buffer to resume.
         audioManager.stopPushStreamPlayback()
         sessionServer = nil
+        sessionEndpoint = nil
         // What the disconnect report does for the stream requests (bd 92bz.30);
         // no report follows this close.
         streamConnectionEpoch += 1
@@ -2067,12 +2071,16 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
 
         let reconnectHelo = client.lastHeloWasReconnect
         sessionServer = currentSessionServer
+        sessionEndpoint = settingsEndpoint
+        _ = lifeboat.server  // the saved copies exposed are this server's from here on
         queueTimestampSeen = false  // this connection's first status reply plans the copies
         serverPrioritizeNative = nil  // another server, or the setting changed meanwhile
         prioritizeNativeOneShot = nil
         serverReplayGainMode = nil
         startQueueWatch()
-        identityProbeEndedAt = nil
+        // No token (Settings name another server than this socket's): the
+        // probe asks nothing, so it counts as ended and may be asked again.
+        identityProbeEndedAt = serverConnectionToken == nil ? Date() : nil
         serverIdentityProbe.start()
 
         // UNIFIED RECOVERY: Handle based on trigger type (LMS_StreamTest-6lb)
@@ -2233,6 +2241,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
 
             os_log(.info, log: logger, "🔄 Primary server failed after %d attempts - switching to backup (session-only)", reconnectionAttempts)
             settings.failoverToBackupServer()
+            _ = lifeboat.server  // another address: the saved copies exposed follow now, not at the next use
 
             // Update client with backup server settings
             client.updateServerSettings(
@@ -2255,6 +2264,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
 
             os_log(.info, log: logger, "🔄 Backup server failed after %d attempts - falling back to primary (session-only)", reconnectionAttempts)
             settings.failoverToPrimaryServer()
+            _ = lifeboat.server
 
             // Update client with primary server settings
             client.updateServerSettings(
@@ -2782,7 +2792,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         let handback = CopyPlaybackDecision.expectedJump(handbacks, nearest: server.time)
         let decision = CopyPlaybackDecision.decide(
             strmFormat: strmFormat, enabled: lifeboatEnabled, sameServer: lifeboat.server != nil,
-            serverVerified: lifeboat.token != nil,
+            serverVerified: lifeboat.token != nil || (identityProbePending && lifeboat.verifiedEarlierThisLaunch),
             afterDecodeEnd: afterDecodeEnd, afterDecodeError: afterDecodeError,
             server: server, copies: copies, playing: playing, handback: handback)
         if case .handback = decision, let handback = handback {
@@ -3318,17 +3328,26 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     // MARK: - Saved copies and the server's identity (bd 92bz.3, part 3 of 4)
 
+    /// The active server in Settings, by host and web port; nil with none set.
+    private var settingsEndpoint: ServerEndpoint? {
+        let host = settings.activeServerHost
+        return host.isEmpty ? nil : ServerEndpoint(host: host, webPort: settings.activeServerWebPort)
+    }
+
     /// What the saved copies need to know about the server now. The cache
     /// (LifeboatCache) asks before every use and exposes one LMS's copies:
-    /// the one verified on this connection, else the one last verified at
-    /// the address Settings name (to play only), else none.
+    /// the one verified on this connection, else (to play only) the one last
+    /// verified at the address of this launch's session — the server of the
+    /// last established connection, kept through failed attempts to another,
+    /// as the saved position is (`recoverySession`) — or, with no session
+    /// yet, at the address Settings name; else none.
     private var lifeboatConnection: LifeboatCache.Connection {
         var connection = LifeboatCache.Connection()
-        let host = settings.activeServerHost
-        guard !host.isEmpty else { return connection }
-        connection.endpoint = ServerEndpoint(host: host, webPort: settings.activeServerWebPort)
+        guard let inSettings = settingsEndpoint else { return connection }
+        connection.endpoint = sessionEndpoint ?? inSettings
         connection.legacyName = currentSessionServer
         if let found = currentConnectionIdentity {
+            connection.endpoint = inSettings  // the token: this socket was opened to the server in Settings
             if found.verified {
                 connection.verified = LifeboatCache.Connection.Verified(identity: found.identity,
                                                                         connectionEpoch: found.token.connectionEpoch)
@@ -3373,12 +3392,24 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         serverIdentityProbe.start()
     }
 
+    /// The probe of this connection is still out: no answer yet, not given up.
+    private var identityProbePending: Bool {
+        serverConnectionToken != nil && connectionIdentity == nil && identityProbeEndedAt == nil
+    }
+
     /// The cache exposes another server's copies than a moment ago, or none:
     /// Settings name another server, or the LMS at this address is not the
     /// one the copies came from. A copy of the server before must not go on
-    /// playing or be taken for this server's song: stop it and follow the
-    /// server. (Called after the fact, on main; nothing in use: nothing to do.)
+    /// playing or be taken for this server's song. The cache calls this
+    /// while it answers a call of ours, so only look here: a copy in use NOW
+    /// is the server before's (whatever the caller starts next is not), and
+    /// it is stopped once the caller has returned.
     private func savedCopiesServerChanged() {
+        guard lifeboatActive || lifeboatUsed || lifeboatPausedLocally || decodingCopy != nil || playingCopy != nil else { return }
+        DispatchQueue.main.async { [weak self] in self?.stopCopiesOfAnotherServer() }
+    }
+
+    private func stopCopiesOfAnotherServer() {
         guard lifeboatActive || lifeboatUsed || lifeboatPausedLocally || decodingCopy != nil || playingCopy != nil else { return }
         os_log(.default, log: logger, "🛟 The saved copies in use are another server's than the one in Settings or on this connection - stopping them, following the server")
         if lifeboatActive || decodingCopy != nil || playingCopy != nil {
@@ -6567,7 +6598,7 @@ extension SlimProtoCoordinator {
         guard lifeboatEnabled, !lifeboatActive, !lifeboatPausedLocally,
               var index = Self.savedMusicIndex(saved: RecoveryStore.shared.index().value,
                                                planCurrent: lifeboat.currentIndex),
-              lifeboat.server != nil,  // copies from this server (review H7; the cache exposes no other's)
+              lifeboat.server != nil,  // copies from the session's server (review H7; the cache exposes no other's)
               let saved = lifeboat.track(at: index) else { return nil }
         var position = state == "Paused" ? getCurrentTimeForSaving()
             : max(0, RecoveryStore.shared.position().value)
@@ -6619,7 +6650,10 @@ extension SlimProtoCoordinator {
         // The copies continue the last session on this server: reconnect to it
         // (with the HELO reconnect bit) so LMS doesn't restart its own stream
         // over ours, and the reconnect moves LMS here.
-        if sessionServer == nil { sessionServer = currentSessionServer }
+        if sessionServer == nil {
+            sessionServer = currentSessionServer
+            sessionEndpoint = settingsEndpoint
+        }
         savedMusicStartedOffline = true
         if lastStreamReplayGain == 0 && lifeboat.replayGainApplied {
             lastStreamReplayGain = 1  // only "LMS applies gain" matters to lifeboatGain

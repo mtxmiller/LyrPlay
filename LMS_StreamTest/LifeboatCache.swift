@@ -155,9 +155,10 @@ final class LifeboatCache {
     //     a token are plans applied, copies and covers downloaded, legacy
     //     copies adopted and other servers' folders deleted.
     //  2. Not verified (no connection, an outage, a probe still out, a 401):
-    //     the LMS that was last verified at the address Settings name, as
-    //     recorded with its copies. They may be played; nothing is fetched,
-    //     planned or deleted.
+    //     the LMS that was last verified at the address of this launch's
+    //     session (with none yet: the address Settings name), as recorded
+    //     with its copies. They may be played; nothing is fetched, planned
+    //     or deleted.
     //  3. No such record, or the address's web port answered with another
     //     uuid (even without listing our player): nothing is exposed.
     //
@@ -172,8 +173,11 @@ final class LifeboatCache {
             /// Counts SlimProto connects and disconnects (the coordinator's).
             let connectionEpoch: Int
         }
-        /// Host and web port of the active server in Settings: where
-        /// downloads are asked. nil with no server set.
+        /// Host and web port of the server the copies are for: the active
+        /// server in Settings while a connection to it is verified or has
+        /// answered the probe (downloads are asked there); otherwise the
+        /// server of this launch's session, or with no session yet the one
+        /// in Settings. nil with no server set.
         var endpoint: ServerEndpoint?
         /// "host:slimport" of that server: how builds before the per-server
         /// layout named a plan's server (for adopting their copies).
@@ -221,7 +225,9 @@ final class LifeboatCache {
     private let transport: Transport
     private let connection: () -> Connection
     /// The exposed server changed: a copy of the server before must not go
-    /// on playing. Called on main, after the call that noticed returns.
+    /// on playing. Called on main from inside the call that noticed, before
+    /// it answers: the handler may look at its own state, and must not use
+    /// the cache or change anything until that call has returned.
     var onServerChange: (() -> Void)?
 
     /// What `connection()` said when the exposed server was last decided.
@@ -231,6 +237,8 @@ final class LifeboatCache {
     /// Address keys ("host:webport") each LMS was verified at. In memory for
     /// every LMS verified this launch; on disk in its plan.json.
     private var records: [ServerIdentity: Set<String>] = [:]
+    /// "uuid|host:webport" verified on a connection of this launch.
+    private var verifiedThisLaunch: Set<String> = []
     /// Counts `removeAll()` (bd 92bz.11). Main thread.
     private var generation = 0
 
@@ -357,6 +365,17 @@ final class LifeboatCache {
         return currentToken
     }
 
+    /// This launch has already verified the exposed server at the address
+    /// Settings name, on this or an earlier connection. With the probe of a
+    /// new connection still out, the coordinator lets a song start from its
+    /// copy on that (a reconnect on a weak link); a launch that has not
+    /// verified the server yet waits for the probe.
+    var verifiedEarlierThisLaunch: Bool {
+        refresh()
+        guard let server = exposed, let endpoint = attached?.endpoint else { return false }
+        return verifiedThisLaunch.contains("\(server.uuid)|\(endpoint.key)")
+    }
+
     private var currentToken: Token? {
         guard let verified = attached?.verified, verified.identity == exposed else { return nil }
         return Token(server: verified.identity, connectionEpoch: verified.connectionEpoch, generation: generation)
@@ -393,9 +412,7 @@ final class LifeboatCache {
         os_log(.default, log: logger, "🛟 Saved copies: now %{public}s (was %{public}s)%{public}s",
                exposed?.uuid ?? "none", before?.uuid ?? "none",
                exposed == nil ? "" : currentToken == nil ? " - not verified on this connection: play only" : " - verified")
-        if let changed = onServerChange {
-            DispatchQueue.main.async(execute: changed)
-        }
+        onServerChange?()
     }
 
     private func expose(_ identity: ServerIdentity?, reload: Bool = false) {
@@ -423,6 +440,9 @@ final class LifeboatCache {
             os_log(.default, log: logger, "🛟 %{public}s is not server %{public}s any more", endpoint.logDescription, other.uuid)
             persistRecord(of: other)
         }
+        // No other LMS counts as verified at this address this launch.
+        verifiedThisLaunch = verifiedThisLaunch.filter { !$0.hasSuffix("|\(endpoint.key)") }
+        verifiedThisLaunch.insert("\(identity.uuid)|\(endpoint.key)")
         let isNew = records[identity, default: []].insert(endpoint.key).inserted
         let adopted = adoptLegacyCopies(into: identity, connection: connection)
         if isNew || adopted { persistRecord(of: identity) }
@@ -930,10 +950,17 @@ final class LifeboatCache {
         }
         if !storageHasRoom() {
             // The server in use comes first: another server's copies (a
-            // backup that is a different LMS) make room for its own.
-            for other in serverFolders() where other != token.server {
-                os_log(.default, log: logger, "🛟 No room - deleting the saved copies of server %{public}s", other.uuid)
-                removeServer(other)
+            // backup in Settings that is a different LMS) make room for its
+            // own, but only if that does make room.
+            let others = serverFolders().filter { $0 != token.server }
+            let theirs = others.reduce(Int64(0)) { $0 + Self.storageUsed(in: folder(of: $1)) }
+            let free = freeSpace()
+            if theirs > 0, Self.storageUsed(in: root) - theirs < maxBytes,
+               free > Self.minFreeBytes || free + theirs > Self.minFreeBytes {
+                for other in others {
+                    os_log(.default, log: logger, "🛟 No room - deleting the saved copies of server %{public}s for this server's", other.uuid)
+                    removeServer(other)
+                }
             }
         }
         guard storageHasRoom() else {

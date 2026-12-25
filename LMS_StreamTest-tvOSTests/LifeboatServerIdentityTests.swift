@@ -700,6 +700,66 @@ struct LifeboatServerIdentityTests {
         #expect(!cache.downloadSummary.storageFull)
     }
 
+    @Test func anotherServersCopiesAreKeptWhenDeletingThemWouldNotMakeRoom() async {
+        let rig = Rig()
+        let both: Set = [Rig.primary, Rig.backup]
+        rig.settings(Rig.primary, configured: both)
+        let cache = rig.cache(maxBytes: 30_000)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(0, byte: 0xAA)              // 20 kB of A's
+
+        rig.settings(Rig.backup, configured: both)
+        rig.verify(Rig.b)
+        rig.plan(cache, [Rig.track(0, id: "42"), Rig.track(1, id: "43")])
+        await rig.finish(1, byte: 0xBB, count: 35_000)   // B's own copy alone is over the cap
+        #expect(rig.started.count == 2)                  // 43 is not fetched
+        #expect(cache.downloadSummary.storageFull)
+        #expect(rig.serverFolders.sorted() == [Rig.a.uuid, Rig.b.uuid].sorted())   // A's copies would not have made room
+    }
+
+    @Test func theLaunchRemembersWhichServerItVerifiedAtTheAddress() async {
+        let rig = Rig()
+        let cache = rig.cache()
+        rig.settings(Rig.primary)
+        #expect(!cache.verifiedEarlierThisLaunch)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42")])
+        await rig.finish(0, byte: 0xAA)
+        #expect(cache.verifiedEarlierThisLaunch)
+
+        // A reconnect whose probe is still out: the same server at the same address.
+        rig.disconnect()
+        #expect(cache.server == Rig.a)
+        #expect(cache.token == nil)
+        #expect(cache.verifiedEarlierThisLaunch)
+
+        // Not at another address, where nothing was verified.
+        rig.settings(Rig.backup, configured: [Rig.primary, Rig.backup])
+        #expect(!cache.verifiedEarlierThisLaunch)
+
+        // A new launch has verified nothing yet, though the copies are exposed to play on.
+        rig.settings(Rig.primary)
+        let relaunched = rig.cache()
+        #expect(relaunched.server == Rig.a)
+        #expect(!relaunched.verifiedEarlierThisLaunch)
+    }
+
+    @Test func aChangeOfServerIsToldBeforeTheAccessThatNoticedItReturns() async {
+        let rig = Rig()
+        let both: Set = [Rig.primary, Rig.backup]
+        let cache = rig.cache()
+        rig.settings(Rig.primary, configured: both)
+        rig.verify(Rig.a)
+        #expect(cache.server == Rig.a)
+        #expect(rig.serverChanges == 1)   // no turn of the main queue in between
+        rig.settings(Rig.backup, configured: both)
+        #expect(cache.server == nil)
+        #expect(rig.serverChanges == 2)
+        #expect(cache.server == nil)
+        #expect(rig.serverChanges == 2)   // told once
+    }
+
     @Test func aSongWhoseCopyBecomesAnotherVariantWhileItDownloadsIsFetchedAgain() async {
         let rig = Rig()
         let cache = rig.cache()

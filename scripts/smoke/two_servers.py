@@ -311,6 +311,10 @@ def d_switch_servers(a, b):
     wait_copies(os.path.join(cache_root(), a.uuid))
     note(f"copies of ids {IDS} saved on {a.name} ({a.uuid})")
     a.oracle.player_rpc(["stop"])
+    try:   # nothing queued on the other server: its first song there has no copy yet
+        b.oracle.rpc(["playlist", "clear"], a.oracle.player_id)
+    except OSError:
+        pass
     terminate()
     configure(b.proxied())
     since = time.time()
@@ -412,6 +416,7 @@ def a_adoption(a, b):
     launch(a)
     adopted = wait_log(since, "Adopted", timeout=30)
     note(adopted[-1][-110:])
+    root = cache_root()   # installing over the app may move its data container
     folder = os.path.join(root, a.uuid)
     after = fingerprint(copies(folder))
     flat = [n for n in folders() if n != a.uuid]
