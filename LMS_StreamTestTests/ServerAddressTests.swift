@@ -42,6 +42,25 @@ final class ServerAddressTests: XCTestCase {
         }
     }
 
+    /// Refused is not "answered, but it is not LMS".
+    func testAConnectionTestTellsNoAnswerFromAWrongAnswer() async throws {
+        let web = try WebServer()
+        defer { web.stop() }
+        func test(webPort: Int) async -> SettingsManager.ConnectionTestResult {
+            await settings.testConnection(host: "127.0.0.1", webPort: webPort, slimProtoPort: 1,
+                                          webUseHTTPS: false, allowSelfSignedCert: false, authHeader: nil)
+        }
+        let refused = await test(webPort: 1)   // nothing listens
+        guard case .unreachable = refused else { return XCTFail("\(refused)") }
+        for status in [401, 403, 502] {
+            web.respond { _ in (status, "{}") }
+            let answered = await test(webPort: web.port)
+            guard case .webPortFailure(.status(status)) = answered else { return XCTFail("\(answered)") }
+        }
+        XCTAssertEqual(SettingsManager.WebFailure(.secureConnectionFailed), .tls)
+        XCTAssertEqual(SettingsManager.WebFailure(.serverCertificateUntrusted), .certificate)
+    }
+
     /// The metadata request after a song change, with an address stored by an
     /// older version: without the check the app crashes.
     @MainActor
