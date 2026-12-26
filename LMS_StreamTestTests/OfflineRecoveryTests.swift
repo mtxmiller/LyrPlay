@@ -289,15 +289,8 @@ final class OfflineRecoveryTests: XCTestCase {
         assertOneJump(to: 2600, at: heard)
     }
 
-    /// Paused on the phone: LMS's restart must stay silent however long the
-    /// search through its queue takes.
-    func testAForgottenPlayerPausedOfflineStaysSilentDuringALongSearch() throws {
-        queueHolds(queueOf3000(song1600At: 2600))
-        let whole = queueReply
-        queueReply = { body in
-            if body.contains(#""status","#), body.contains(#",500,"tags:"]"#) { Thread.sleep(forTimeInterval: 2) }
-            return whole?(body)
-        }
+    /// Paused at about 3 s while offline, then LMS starts its queue again; answers whether that was heard.
+    private func pausedOfflineThenForgotten(listenFor seconds: TimeInterval) throws -> Bool {
         try playSong600OfflineAndReconnect(offline: {
             self.pass(3)
             self.coordinator.offlinePlayerCommand("pause")
@@ -306,8 +299,33 @@ final class OfflineRecoveryTests: XCTestCase {
         let first = try lmsStartsTheQueueAgain()
         defer { first.stop() }
         XCTAssertTrue(audio.isSilentRecoveryMuted, "precondition: taken for a forgotten player's restart")
-        let heard = runMain(upTo: 14) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
-        XCTAssertFalse(heard, "a paused listener heard music")
+        return runMain(upTo: seconds) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
+    }
+
+    /// However long the search through LMS's queue takes, its restart stays
+    /// silent and it is moved to the song paused on the phone.
+    func testAForgottenPlayerPausedOfflineStaysSilentDuringALongSearch() throws {
+        queueHolds(queueOf3000(song1600At: 2600))
+        let whole = queueReply
+        queueReply = { body in
+            if body.contains(#",500,"tags:"]"#) { Thread.sleep(forTimeInterval: 1.25) }   // seven pages
+            return whole?(body)
+        }
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 11), "a paused listener heard music")
+        assertOneJump(to: 2600, at: 3)
+    }
+
+    /// The song is not at its old place, and a later page got no answer.
+    func testAForgottenPlayerPausedOfflineIsNotMovedAfterAFailedSearch() throws {
+        queueHolds(queueOf3000(song1600At: 2600))
+        let whole = queueReply
+        queueReply = { $0.contains(#""status",1500,"#) ? "no answer" : whole?($0) }
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 6), "a paused listener heard music")
+        XCTAssertEqual(jumps(), [], "moved to whatever is at the old place now")
+        XCTAssertNotEqual(audio.getPlayerState(), "Playing")
+        XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause",1]"#) }, "LMS was not paused")
+        XCTAssertEqual(store.index().value, 600)
+        XCTAssertEqual(store.position().value, 3, accuracy: 1.5)
     }
 
     // MARK: - A cut download
@@ -322,7 +340,8 @@ final class OfflineRecoveryTests: XCTestCase {
         }
     }
 
-    func testADownloadCutOnALiveConnectionIsResumed() throws {
+    /// 20 of the song's 60 seconds arrive; LMS is asked to go on 3 s into it.
+    private func cutADownloadAt20() throws {
         try connect(songs: [Song(title: "Cut", duration: 60)])
         store.setIndex(0)
         web.holdRequests(containing: #"["status","-",1]"#)
@@ -334,6 +353,10 @@ final class OfflineRecoveryTests: XCTestCase {
         web.releaseHeld(with: #"{"result":{"mode":"play","time":3,"playlist_cur_index":0,"playlist_tracks":1}}"#)
         XCTAssertTrue(runMain(upTo: 5) { !self.jumps().isEmpty }, "nothing resumes the song when its buffer ends")
         assertOneJump(to: 0, at: playhead)
+    }
+
+    func testADownloadCutOnALiveConnectionIsResumed() throws {
+        try cutADownloadAt20()
 
         // LMS sends the rest, and it ends at the same place: the file is
         // shorter than LMS says. That is the end of the song.
@@ -346,6 +369,20 @@ final class OfflineRecoveryTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 10) { self.staysLive(); return self.slim.statCount("STMd") > decodeEnds },
                       "LMS never hears that the song ended")
         XCTAssertEqual(jumps().count, 1, "the end of the song was fetched again and again")
+    }
+
+    /// A bad link cuts the new stream too, near the same place but before it
+    /// brought even what had been buffered: the song goes on.
+    func testASecondCutCloseToTheFirstIsResumedToo() throws {
+        try cutADownloadAt20()
+        let rest = try StallingStream(audioSeconds: 14, ofSeconds: 57)
+        defer { rest.stop() }
+        let decodeEnds = slim.statCount("STMd")
+        coordinator.didStartDirectStream(url: rest.url, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
+        pass(1)
+        rest.cut()
+        XCTAssertTrue(runMain(upTo: 10) { self.staysLive(); return self.jumps().count == 2 }, "the rest of the song is skipped")
+        XCTAssertEqual(slim.statCount("STMd"), decodeEnds)
     }
 
     /// The same with the audio already out when the connection to the stream breaks.
@@ -417,7 +454,7 @@ final class OfflineRecoveryTests: XCTestCase {
     /// Another song was put in front of it while it waited.
     func testAQueueEditDoesNotPutAnotherSongInItsPlace() throws {
         func row(_ index: Int, _ id: Int, _ duration: Int) -> String {
-            #"{"playlist index":\#(index),"id":\#(id),"title":"t","duration":\#(duration)}"#
+            #"{"playlist index":\#(index),"id":\#(id),"title":"Song \#(id)","duration":\#(duration)}"#
         }
         try cutTheNextSongWhileThisOnePlays()
         planReply = #"{"result":{"mode":"play","time":8,"playlist_cur_index":0,"playlist_tracks":3,"playlist_loop":["#
@@ -427,6 +464,8 @@ final class OfflineRecoveryTests: XCTestCase {
         let decodeEnds = slim.statCount("STMd")
         XCTAssertTrue(runMain(upTo: 50) { self.staysLive(); return self.slim.statCount("STMd") > decodeEnds })
         XCTAssertEqual(audio.pushStreamState().decodedEndSeconds ?? 0, 40, accuracy: 1, "another song's copy was played")
+        XCTAssertEqual(store.index().value, 2)
+        XCTAssertEqual(audio.getNowPlayingManager().getCurrentTrackTitle(), "Song 1001")
     }
 
     /// The ids of the plan the app has saved, in queue order.

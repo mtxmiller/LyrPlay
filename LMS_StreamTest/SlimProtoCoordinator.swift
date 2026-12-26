@@ -244,8 +244,8 @@ class SlimProtoCoordinator: ObservableObject {
     private var lastServerStreamStartAt: Date?
     /// `lastServerStreamStartAt` of the stream whose download was cut.
     private var cutStreamStartedAt: Date?
-    /// Where the last cut on a live connection ended a song.
-    private var lastLiveCut: (id: String?, end: Double)?
+    /// The last jump over a cut download, and how much audio was still buffered then.
+    private var lastCutJump: (at: Date, buffered: Double)?
     /// When the last STMd went out. A strm after it is LMS's answer: the next song.
     private var decodeEndSentAt: Date?
     /// When our own silent recovery sent its jump (main thread). The stream LMS
@@ -3615,6 +3615,12 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             if let index = index, self.restartCopy(index: index, at: 0) {
                 os_log(.default, log: self.logger, "🛟 Starting the copy of track %d (its stream was cut while it was queued)", index)
                 if self.linkUsable { self.lifeboatUsed = false }  // LMS is at the start of this song too
+                RecoveryStore.shared.setIndex(index)
+                if let track = self.lifeboat.track(at: index) {
+                    self.audioManager.updateTrackMetadata(title: track.title, artist: track.artist, album: track.album,
+                                                          artworkURL: self.lifeboat.artworkURL(forIndex: index)?.absoluteString,
+                                                          duration: track.duration)
+                }
                 return
             }
             self.sendTrackDecodeComplete(mayHold: restart == nil)
@@ -6312,6 +6318,7 @@ extension SlimProtoCoordinator {
                 let place = Self.queueIndex(ofTrack: id, near: index, inStatus: result)
                 let next = page == nil && start > 0 ? 0 : start + Self.queueLookupPage
                 guard place == nil, next < tracks else { completion(result, place); return }
+                guard Date() < deadline else { completion(nil, index); return }
                 self.lookUpQueue(track: id, near: index, page: next, until: deadline, completion: completion)
             }
         }
@@ -6448,6 +6455,7 @@ extension SlimProtoCoordinator {
         let played = reconnectTargetTrack
         let anyTrack = reconnectTargetFromLifeboat
         let pausedOffline = lifeboatPausedLocally
+        if pausedOffline { lifeboatJumpConnection = lastConnectedAt }  // the one move on this connection
         // Muted: no need to let the restart run long (it only has to be playing).
         // Paused offline: nothing to wait for, the silent recovery lands paused.
         let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : 3.0)
@@ -6464,9 +6472,11 @@ extension SlimProtoCoordinator {
                 let time = (result?["time"] as? Double) ?? 0
                 let mode = result?["mode"] as? String
                 let index = Self.playlistIndex(fromStatus: result)
-                // The queue was loaded again: our song by its id, not by its old index.
-                guard let targetIndex = place else {
-                    os_log(.default, log: self.logger, "🔁 LMS forgot us and the track we played is no longer in its queue - following the server")
+                // The queue was loaded again: our song by its id, not by its old index
+                // (without an answer that is all `place` is).
+                guard result != nil, let targetIndex = place else {
+                    os_log(.default, log: self.logger, "🔁 LMS forgot us and the track we played %{public}s - following the server",
+                           result == nil ? "could not be looked up" : "is no longer in its queue")
                     if pausedOffline {
                         self.audioManager.pause()
                         self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
@@ -6713,6 +6723,7 @@ extension SlimProtoCoordinator {
                 // without one the recovery has nowhere to jump.
                 let position = self.getCurrentTimeForSaving()
                 if position > 0 { RecoveryStore.shared.save(position: position, at: Date()) }
+                self.lastCutJump = (Date(), self.audioManager.bufferedPlaybackSeconds())
                 self.performPlaylistRecovery(shouldPlay: true)
             }
         } else {
@@ -7124,12 +7135,10 @@ extension SlimProtoCoordinator {
                 if continueFromCopy(index: decodingIndex, stream: stream) { return true }
                 if live {
                     // Cut while still connected (Wi-Fi → cellular) and no copy: jump to where we are.
-                    // The new stream ended at the same place: there is no more of this song.
-                    let end = stream.decodingAhead ? (stream.decodedEndSeconds ?? 0)
-                        : getCurrentInterpolatedTime().time + audioManager.bufferedPlaybackSeconds()
-                    let id = lifeboat.track(at: decodingIndex)?.id
-                    if let last = lastLiveCut, last.id == id, abs(last.end - end) < 3 { return false }
-                    lastLiveCut = (id, end)
+                    // The stream that jump brought held only what was still buffered: there is no more of this song.
+                    if let last = lastCutJump, let started = lastServerStreamStartAt,
+                       (0..<10).contains(started.timeIntervalSince(last.at)),
+                       abs((stream.decodedEndSeconds ?? 0) - last.buffered) < 1.5 { return false }
                     os_log(.info, log: logger, "📬 Download cut while connected - recovering at our position")
                     if meantToBePlaying { beginOutageHold(reason: "download cut") }
                     decodeEndHeld = true
