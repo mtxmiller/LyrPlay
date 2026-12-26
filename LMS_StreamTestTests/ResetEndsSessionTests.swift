@@ -815,6 +815,20 @@ final class SlimServer {
         return connections.count
     }
 
+    /// How often the newest connection sent the STAT event `code`.
+    func statCount(_ code: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = received.last else { return 0 }
+        var count = 0
+        var rest = data[...]
+        while let found = rest.range(of: Data("STAT".utf8)) {
+            let event = rest[found.upperBound...].dropFirst(4).prefix(4)
+            if event.elementsEqual(code.utf8) { count += 1 }
+            rest = rest[found.upperBound...]
+        }
+        return count
+    }
+
     /// The first 34 bytes a connection sent (a HELO up to its channel list), once they are in.
     func helo(ofConnection index: Int) -> [UInt8]? {
         lock.lock(); defer { lock.unlock() }
@@ -1023,8 +1037,8 @@ final class WebServer {
         connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
     }
 
-    static func silentWAV(seconds: Int) -> Data {
-        let rate: UInt32 = 44_100, channels: UInt16 = 2, bits: UInt16 = 16
+    static func silentWAV(seconds: Int, rate: UInt32 = 44_100) -> Data {
+        let channels: UInt16 = 2, bits: UInt16 = 16
         let dataSize = UInt32(seconds) * rate * UInt32(channels) * UInt32(bits / 8)
         func le<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
         var wav = Data("RIFF".utf8) + le(36 + dataSize) + Data("WAVEfmt ".utf8)
