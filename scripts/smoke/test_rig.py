@@ -18,10 +18,12 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import appinfo  # noqa: E402
 import lane  # noqa: E402
+import outage  # noqa: E402
 import smoke  # noqa: E402
 
 GOOD = {"id": 1, "result": {"players_loop": [{"name": "p", "playerid": "aa", "connected": 1}], "title": "Ünïcödé"}}
@@ -162,6 +164,59 @@ class Runner(unittest.TestCase):
         for bad in (["O99"], ["--fresh=O99", "O1"], ["--what"], ["--app-log"]):
             with self.assertRaises(SystemExit):
                 smoke.parse_args(bad, self.known, set())
+
+
+class PlaylistEndedOffline(unittest.TestCase):
+    """O13, O14 and O21 against a made-up LMS on a made-up clock: three tracks
+    of 200s, the last one heard to its end during the outage."""
+
+    def play(self, scenario, after):
+        """Runs `scenario`; `after(t)`: LMS's (mode, index, time) t seconds after the outage."""
+        clock = [0.0]
+        back = [None]
+
+        class LMS:
+            def player_rpc(self, _):
+                return {}
+
+            def wait_until_advancing(self, timeout=0):
+                clock[0] += 1
+
+            def status(self):
+                mode, index, t = after(clock[0] - back[0])
+                return {"mode": mode, "index": index, "time": t}
+
+        def outage_over(*_):
+            back[0] = clock[0]
+
+        with mock.patch.multiple(outage, fault=lambda _: None, outage=outage_over, connected=lambda _: True,
+                                 start_last_track=lambda *_: ({}, [200.0] * 3)), \
+                mock.patch.object(outage.time, "time", lambda: clock[0]), \
+                mock.patch.object(outage.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+            scenario(LMS(), 1)
+
+    def replay(self, then):
+        # from LMS's frozen time, 31s before the end
+        return lambda t: ("play", 2, 169 + t) if t < 31 else then(t - 31)
+
+    def test_replay_of_the_heard_end_fails(self):
+        for scenario in (outage.o13_end_of_playlist_offline, outage.o21_copies_ran_out_forgotten):
+            with self.assertRaisesRegex(smoke.CheckFailed, "already heard"):
+                self.play(scenario, self.replay(lambda t: ("stop", 2, 0)))
+        with self.assertRaisesRegex(smoke.CheckFailed, "already heard"):
+            self.play(outage.o14_repeat_all_offline, self.replay(lambda t: ("play", 0, t)))
+
+    def test_short_replay_that_starts_late_fails(self):
+        for scenario in (outage.o13_end_of_playlist_offline, outage.o21_copies_ran_out_forgotten):
+            with self.assertRaisesRegex(smoke.CheckFailed, "already heard"):
+                self.play(scenario, lambda t: ("play", 2, 170 + t) if 18 < t < 30 else ("stop", 2, 0))
+
+    def test_frozen_time_then_the_end_passes(self):
+        def lms(then):   # LMS shows its frozen time, jumps to the end, then moves on
+            return lambda t: ("play", 2, 169) if t < 3 else ("play", 2, 195 + t) if t < 5 else then(t - 5)
+        self.play(outage.o13_end_of_playlist_offline, lms(lambda t: ("stop", 2, 0)))
+        self.play(outage.o21_copies_ran_out_forgotten, lms(lambda t: ("stop", 2, 0)))
+        self.play(outage.o14_repeat_all_offline, lms(lambda t: ("play", 0, t)))
 
 
 class Build(unittest.TestCase):
