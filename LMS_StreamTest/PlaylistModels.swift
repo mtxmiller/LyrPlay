@@ -70,7 +70,7 @@ struct Playlist: Identifiable, Codable {
     }
 }
 
-struct PlaylistTrack: Identifiable, Codable {
+struct PlaylistTrack: Identifiable, Codable, Equatable {
     let id: String
     let title: String
     let artist: String?

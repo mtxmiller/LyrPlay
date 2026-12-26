@@ -111,6 +111,28 @@ struct ControlledPlayerTests {
         #expect(player.status?.time == 13.5)
     }
 
+    /// Up Next hears of the queue with every successful poll, also an
+    /// unchanged one: it may have been busy when the queue changed.
+    @MainActor @Test func pollResult_everySuccessfulPollReportsTheQueue() {
+        let id = "11:11:11:11:11:11"
+        let player = ControlledPlayer(testingSelectedID: id)
+        let reply: [String: Any] = ["mode": "play", "playlist_timestamp": 1798209129.5, "playlist_tracks": "4",
+                                    "playlist_cur_index": "2"]
+        var seen: [QueueStamp] = []
+        let observer = player.queuePolled.sink { seen.append($0) }
+        defer { observer.cancel() }
+
+        player.handlePollResult(reply, for: id, generation: 0)
+        player.handlePollResult(reply, for: id, generation: 0)
+        #expect(seen.count == 2)
+        #expect(seen.last?.playerID == id && seen.last?.trackCount == 4 && seen.last?.currentIndex == 2)
+
+        player.handlePollResult(nil, for: id, generation: 0)             // failed
+        player.handlePollResult(reply, for: "22:22:22:22:22:22", generation: 0)   // another player's
+        player.handlePollResult(reply, for: id, generation: 7)           // from before a command
+        #expect(seen.count == 2)
+    }
+
     /// A failing poll publishes once, not on every failed poll.
     @MainActor @Test func pollResult_repeatedFailurePublishesOnce() {
         let id = "11:11:11:11:11:11"

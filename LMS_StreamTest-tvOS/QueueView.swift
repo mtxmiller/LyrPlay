@@ -1,5 +1,4 @@
 import SwiftUI
-import os.log
 
 struct QueueView: View {
     @ObservedObject var nowPlaying: NowPlayingManager
@@ -9,42 +8,41 @@ struct QueueView: View {
     /// Queue of the chosen player (bd 9dtq): this Apple TV or another one.
     @ObservedObject var controlled: ControlledPlayer = .shared
 
-    @State private var tracks: [PlaylistTrack] = []
-    @State private var currentIndex: Int = 0
-    @State private var isLoading: Bool = false
+    @StateObject private var model: QueueModel
+    /// The model's current index as view state. The rows read it through a
+    /// binding and the list is not evaluated again for it (`QueueList`): only a
+    /// binding to @State reaches the rows then, one into the model does not.
+    @State private var highlightedIndex: Int = 0
     @State private var scrollWorkItem: DispatchWorkItem?
 
-    private let logger = OSLog(subsystem: "com.lmsstream", category: "QueueView")
+    init(nowPlaying: NowPlayingManager, coordinator: SlimProtoCoordinator, settings: SettingsManager, accentColor: Color) {
+        self.nowPlaying = nowPlaying
+        self.coordinator = coordinator
+        self.settings = settings
+        self.accentColor = accentColor
+        // Read when a request is sent and again when its reply arrives.
+        _model = StateObject(wrappedValue: QueueModel(runner: coordinator) {
+            QueueScope(server: settings.buildURLString(path: ""),
+                       identity: coordinator.verifiedServerIdentity,
+                       playerID: ControlledPlayer.shared.targetID)
+        })
+    }
 
     var body: some View {
         TVScreen(artwork: controlled.isRemote ? controlled.artwork : nowPlaying.currentArtwork) {
             ScrollViewReader { proxy in
-                TVList {
-                    if tracks.isEmpty && !isLoading {
-                        emptyState
-                            .tvListRow()
-                    } else {
-                        // Identity by array offset (not track.id): LMS playlists may contain
-                        // the same track at multiple positions, which would collide on .id.
-                        // Highlight by playlistIndex (server's absolute position): if parseLoop
-                        // skips a malformed entry, array offsets diverge from server indices.
-                        ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
-                            Button {
-                                jumpToTrack(track)
-                            } label: {
-                                QueueRow(
-                                    track: track,
-                                    isCurrent: track.playlistIndex == currentIndex,
-                                    accentColor: accentColor,
-                                    artworkURL: artworkURL(for: track)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .id(index)
-                            .tvListRow()
-                        }
-                    }
-                }
+                QueueList(
+                    tracks: model.tracks,
+                    currentIndex: $highlightedIndex,
+                    showsEmptyState: model.tracks.isEmpty && !model.isLoading,
+                    accentColor: accentColor,
+                    serverURL: settings.buildURLString(path: ""),
+                    artworkURL: artworkURL(for:),
+                    onSelect: model.select
+                )
+                .equatable()
+                // Dimmed while the rows are being loaded again: selecting one does nothing then.
+                .opacity(model.rowsAreCurrent || model.tracks.isEmpty ? 1 : 0.5)
                 // No navigationTitle — on a tvOS List root it renders as a large
                 // title floating over the scrolled content (same pattern that
                 // dropped the "Settings" title in 5cecb18). The user opened
@@ -63,37 +61,36 @@ struct QueueView: View {
                     }
                 }
                 .onAppear {
-                    fetchPlaylist {
+                    model.start {
                         scrollToCurrent(proxy: proxy, animated: false)
                     }
                 }
+                .onDisappear { model.stop() }
+                .onReceive(model.$currentIndex) { index in
+                    if highlightedIndex != index { highlightedIndex = index }
+                }
                 .onChange(of: nowPlaying.currentTrackTitle) { _, _ in
-                    // Refresh contents + indicator on track change, but don't yank scroll
-                    // away from a user who is browsing past rows. Indicator moves on its own.
+                    // Move the indicator on a track change, but don't yank scroll
+                    // away from a user who is browsing past rows.
                     guard !controlled.isRemote else { return }
-                    fetchPlaylist(completion: nil)
+                    model.trackMayHaveChanged()
                 }
                 // Another player: its polled status says when the track moves.
                 .onChange(of: controlled.status?.title) { _, _ in
                     guard controlled.isRemote else { return }
-                    fetchPlaylist(completion: nil)
+                    model.trackMayHaveChanged()
                 }
+                // The queue itself, from the status polls that already run: an
+                // edit from another controller changes no title.
+                .onReceive(controlled.queuePolled) { model.queueSeen($0) }
+                .onReceive(NotificationCenter.default.publisher(for: .lmsPlayerStatusPolled)) { note in
+                    guard !controlled.isRemote, let result = note.userInfo?["result"] as? [String: Any] else { return }
+                    model.queueSeen(QueueStamp(playerID: settings.playerMACAddress, result: result))
+                }
+                .onChange(of: settings.buildURLString(path: "")) { _, _ in model.checkScope() }
+                .onChange(of: controlled.targetID) { _, _ in model.checkScope() }
             }
         }
-    }
-
-    // MARK: - Empty state
-
-    private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "music.note.list")
-                .font(.system(size: 64))
-                .foregroundStyle(.secondary)
-            Text("Queue is empty")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 400)
     }
 
     // MARK: - Artwork URL
@@ -116,7 +113,7 @@ struct QueueView: View {
     private func scrollToCurrent(proxy: ScrollViewProxy, animated: Bool) {
         // Find the array offset whose track matches the server's current playlist index.
         // Direct use of currentIndex would be wrong if parseLoop skipped any entries.
-        guard let target = tracks.firstIndex(where: { $0.playlistIndex == currentIndex }) else { return }
+        guard let target = model.tracks.firstIndex(where: { $0.playlistIndex == model.currentIndex }) else { return }
         // Cancel any in-flight scroll so rapid re-appears don't stack scroll closures.
         scrollWorkItem?.cancel()
         let work = DispatchWorkItem {
@@ -130,67 +127,72 @@ struct QueueView: View {
         // Defer a tick to give List rows time to mount before scrolling.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
+}
 
-    // MARK: - Fetch
+// MARK: - List
 
-    private func fetchPlaylist(completion: (() -> Void)? = nil) {
-        isLoading = true
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            // start=0 returns the full playlist from index 0 so array index aligns with playlist_cur_index.
-            // Using "-" as start returns tracks from the current track forward, which would offset all indices.
-            // tags: d=duration, a=artist, l=album, c=coverid (lowercase — uppercase C silently
-            // returns nothing), K=artwork_url (the real cover for remote/plugin tracks).
-            "params": [ControlledPlayer.shared.targetID, ["status", 0, 9999, "tags:dalcK"]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { response in
-            DispatchQueue.main.async {
-                isLoading = false
-                guard let result = response["result"] as? [String: Any] else {
-                    os_log(.error, log: logger, "❌ Queue fetch: invalid response (keep prior list)")
-                    completion?()
-                    return
+/// The rows, apart from QueueView and Equatable: the status of another player
+/// publishes every second, and evaluating thousands of rows blocks the main thread.
+/// Only the row bodies read `currentIndex`, so a song change updates the rows on
+/// screen and not the whole list; that is also why `==` leaves it out.
+private struct QueueList: View, Equatable {
+    let tracks: [PlaylistTrack]
+    @Binding var currentIndex: Int
+    let showsEmptyState: Bool
+    let accentColor: Color
+    /// The server the artwork URLs point at. Only compared, `artworkURL` uses it.
+    let serverURL: String
+    let artworkURL: (PlaylistTrack) -> URL?
+    let onSelect: (PlaylistTrack) -> Void
+
+    static func == (lhs: QueueList, rhs: QueueList) -> Bool {
+        lhs.showsEmptyState == rhs.showsEmptyState
+            && lhs.accentColor == rhs.accentColor
+            && lhs.serverURL == rhs.serverURL
+            && lhs.tracks == rhs.tracks
+    }
+
+    var body: some View {
+        TVList {
+            if showsEmptyState {
+                emptyState
+                    .tvListRow()
+            } else {
+                // Identity by array offset (not track.id): LMS playlists may contain
+                // the same track at multiple positions, which would collide on .id.
+                // Highlight by playlistIndex (server's absolute position): if parseLoop
+                // skips a malformed entry, array offsets diverge from server indices.
+                ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
+                    Button {
+                        onSelect(track)
+                    } label: {
+                        QueueRow(
+                            track: track,
+                            currentIndex: $currentIndex,
+                            accentColor: accentColor,
+                            artworkURL: artworkURL(track)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .id(index)
+                    .tvListRow()
                 }
-
-                if let loop = result["playlist_loop"] as? [[String: Any]] {
-                    tracks = PlaylistTrack.parseLoop(loop)
-                } else {
-                    tracks = []
-                }
-
-                if let idx = result["playlist_cur_index"] as? Int {
-                    currentIndex = idx
-                } else if let idxStr = result["playlist_cur_index"] as? String, let parsed = Int(idxStr) {
-                    currentIndex = parsed
-                } else {
-                    currentIndex = 0
-                }
-
-                os_log(.info, log: logger, "✅ Queue: %d tracks, current=%d", tracks.count, currentIndex)
-                completion?()
             }
         }
     }
 
-    // MARK: - Tap-to-jump
+    // MARK: - Empty state
 
-    private func jumpToTrack(_ track: PlaylistTrack) {
-        guard let index = track.playlistIndex else {
-            os_log(.error, log: logger, "❌ Queue: track has no playlist index, cannot jump")
-            return
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "music.note.list")
+                .font(.system(size: 64))
+                .foregroundStyle(.secondary)
+            Text("Queue is empty")
+                .font(.title2)
+                .foregroundStyle(.secondary)
         }
-        guard index != currentIndex else { return }
-
-        os_log(.info, log: logger, "⏭️ Queue: jumping to track %d (%{public}s)", index, track.title)
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": [ControlledPlayer.shared.targetID, ["playlist", "index", index]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { _ in
-            // Server broadcasts track-change; .onChange(currentTrackTitle) refetches and re-scrolls.
-        }
+        .frame(maxWidth: .infinity, minHeight: 400)
     }
 }
 
@@ -198,9 +200,11 @@ struct QueueView: View {
 
 private struct QueueRow: View {
     let track: PlaylistTrack
-    let isCurrent: Bool
+    @Binding var currentIndex: Int
     let accentColor: Color
     let artworkURL: URL?
+
+    private var isCurrent: Bool { track.playlistIndex == currentIndex }
 
     var body: some View {
         MediaRow(

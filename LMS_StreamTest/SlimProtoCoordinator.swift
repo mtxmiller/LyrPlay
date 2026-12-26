@@ -12,6 +12,11 @@ import AVFoundation
 
 extension Notification.Name {
     static let slimProtoDidConnect = Notification.Name("SlimProtoDidConnect")
+    #if os(tvOS)
+    /// A reply of the 3 s status poll for this player, as userInfo["result"]
+    /// (Up Next follows the queue from it instead of polling itself).
+    static let lmsPlayerStatusPolled = Notification.Name("LMSPlayerStatusPolled")
+    #endif
     /// The server sent its first frame on the current connection (main
     /// thread). The socket is alive and LMS has read our HELO; it does not
     /// say JSON-RPC is ready.
@@ -4708,6 +4713,9 @@ extension SlimProtoCoordinator {
             }
             
             noteQueueTimestamp(result)
+            #if os(tvOS)
+            NotificationCenter.default.post(name: .lmsPlayerStatusPolled, object: self, userInfo: ["result": result])
+            #endif
 
             // Extract REAL server time from server response
             let serverTime = result["time"] as? Double ?? 0.0
