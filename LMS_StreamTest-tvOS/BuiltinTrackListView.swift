@@ -4,8 +4,8 @@ import os.log
 /// Drill destination for built-in albums and playlists (round-4 `ejc` fix).
 ///
 /// Renders the tracks of a library album (`["titles", 0, N, "album_id:X",
-/// "tags:daltC"]` — CarPlay `:2235` pattern) or a saved playlist
-/// (`["playlists", "tracks", 0, N, "playlist_id:X", "tags:dalC"]` — CarPlay
+/// "tags:daltcj"]` — CarPlay `:2235` pattern) or a saved playlist
+/// (`["playlists", "tracks", 0, N, "playlist_id:X", "tags:dalcj"]` — CarPlay
 /// `:755` pattern). Select on a track plays from that index using the
 /// **atomic** `playlistcontrol cmd:load <kind>_id:X play_index:N` form —
 /// CarPlay `:2404` (album) and `:452` (playlist) both use it successfully.
@@ -187,6 +187,9 @@ struct BuiltinTrackListView: View {
 
     // MARK: - Fetch
 
+    static let albumTags = "tags:daltcj"
+    static let playlistTags = "tags:dalcj"
+
     @MainActor
     private func fetch() async {
         isLoading = true
@@ -194,9 +197,10 @@ struct BuiltinTrackListView: View {
         let request: [String: Any]
         switch source {
         case .album(let id, _):
-            // `titles album_id:X tags:daltCj sort:tracknum` — CarPlay :2235
+            // `titles album_id:X tags:daltcj sort:tracknum` — CarPlay :2235
             // shape plus the explicit sort. Tags d=duration, a=artist,
-            // l=album, t=trackNumber, C=compilation, j=coverart.
+            // l=album, t=trackNumber, c=coverid (one id for all tracks that
+            // share a cover; uppercase C is compilation), j=coverart.
             //
             // `sort:tracknum` is critical: our row index drives the
             // `play_index:` we send on tap (play-from-here), and the server's
@@ -208,14 +212,14 @@ struct BuiltinTrackListView: View {
             request = [
                 "id": 1,
                 "method": "slim.request",
-                "params": ["", ["titles", 0, 500, "album_id:\(id)", "tags:daltCj", "sort:tracknum"]]
+                "params": ["", ["titles", 0, 500, "album_id:\(id)", Self.albumTags, "sort:tracknum"]]
             ]
         case .playlist(let id, _):
-            // `playlists tracks playlist_id:X tags:dalCj` — CarPlay :755.
+            // `playlists tracks playlist_id:X tags:dalcj` — CarPlay :755.
             request = [
                 "id": 1,
                 "method": "slim.request",
-                "params": ["", ["playlists", "tracks", 0, 500, "playlist_id:\(id)", "tags:dalCj"]]
+                "params": ["", ["playlists", "tracks", 0, 500, "playlist_id:\(id)", Self.playlistTags]]
             ]
         }
         let response = await coordinator.sendJSONRPCCommand(request)
@@ -231,14 +235,14 @@ struct BuiltinTrackListView: View {
         let loop = (result["titles_loop"] as? [[String: Any]])
             ?? (result["playlisttracks_loop"] as? [[String: Any]])
             ?? []
-        tracks = loop.compactMap(parseTrack)
+        tracks = loop.compactMap(Self.parseTrack)
         isLoading = false
         os_log(.info, log: logger, "✅ Loaded %d tracks for %{public}s", tracks.count, source.title)
     }
 
     /// Manual dict → `Track` parse. Handles LMS's mixed Int/String id form.
     /// Drops items missing `id` or `title`.
-    private func parseTrack(_ raw: [String: Any]) -> Track? {
+    static func parseTrack(_ raw: [String: Any]) -> Track? {
         let id: String
         if let s = raw["id"] as? String { id = s }
         else if let n = raw["id"] as? Int { id = String(n) }

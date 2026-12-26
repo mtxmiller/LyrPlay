@@ -972,6 +972,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
+    static let playlistTrackTags = "tags:dalc"
+    static let upNextTags = "tags:IRadc"
+    static let albumTrackTags = "tags:daltc"
+
     /// One page of a playlist's tracks, plus the playlist's track count.
     private func fetchPlaylistTracks(playlist: Playlist, offset: Int, limit: Int,
                                      completion: @escaping ([PlaylistTrack], Int) -> Void) {
@@ -992,13 +996,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // This is a server query, not a player command - use "" for player ID
         // IMPORTANT: Use the format from LMS App - "playlist_id:ID" as a string parameter
-        // Tags: d=duration, a=artist, l=album, C=coverid (for artwork)
+        // Tags: d=duration, a=artist, l=album, c=coverid (for artwork; uppercase C is compilation)
         // One page per request: a 634-track playlist takes ~2s to fetch whole.
         // (Start -1 and 0 both return the first track; 0 is what paging needs.)
         let jsonRPCCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": ["", ["playlists", "tracks", offset, limit, "playlist_id:\(numericId)", "tags:dalC"]]
+            "params": ["", ["playlists", "tracks", offset, limit, "playlist_id:\(numericId)", Self.playlistTrackTags]]
         ]
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
@@ -1032,11 +1036,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         let playerID = SettingsManager.shared.playerMACAddress
         // Request current track + next 14 tracks (15 total) for Up Next display
-        // Tags: I=track_id, R=rating, a=artist, d=duration, C=coverid
+        // Tags: I=track_id, R=rating, a=artist, d=duration, c=coverid (uppercase C is compilation)
         let jsonRPCCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": [playerID, ["status", "-", 15, "tags:IRadC"]]
+            "params": [playerID, ["status", "-", 15, Self.upNextTags]]
         ]
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
@@ -3303,14 +3307,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         os_log(.info, log: logger, "🔍 Fetching tracks for album: %{public}s (ID: %{public}s)", album.name, album.id)
 
         // Use "titles" query with album_id filter
-        // Tags: d=duration, a=artist, l=album, C=coverid, t=tracknum
+        // Tags: d=duration, a=artist, l=album, c=coverid (uppercase C is compilation), t=tracknum
         // sort:tracknum is disc then track number: the order "playlistcontrol cmd:load
         // album_id" queues the album in, so a row's position is its play_index.
         // (Without it LMS sorts by title, and a 15-track page skipped tracks.)
         let jsonRPCCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": ["", ["titles", 0, 500, "album_id:\(album.id)", "sort:tracknum", "tags:daltC"]]
+            "params": ["", ["titles", 0, 500, "album_id:\(album.id)", "sort:tracknum", Self.albumTrackTags]]
         ]
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in

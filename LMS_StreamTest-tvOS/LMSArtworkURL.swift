@@ -7,6 +7,11 @@ import Foundation
 /// the server login as an Authorization header (bd 7e4, 8ch).
 enum LMSArtworkURL {
 
+    /// The active server's scheme (http or https, as set), host and port.
+    private static func server(_ settings: SettingsManager) -> URLComponents? {
+        URLComponents(string: settings.buildURLString(path: "/"))
+    }
+
     /// LMS `/music/<id>/cover_200x200_o.jpg` — the canonical track/album cover endpoint.
     /// Pass the coverid first; falls back to a content id (e.g. track.id, album id) if coverid is missing.
     /// Returns nil only when both ids are absent or empty.
@@ -20,10 +25,7 @@ enum LMSArtworkURL {
             return nil
         }
 
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = settings.activeServerHost
-        components.port = settings.activeServerWebPort
+        guard var components = server(settings) else { return nil }
         components.path = "/music/\(id)/cover_200x200_o.jpg"
 
         return components.url
@@ -37,10 +39,7 @@ enum LMSArtworkURL {
     static func materialPlaylist(name: String?, settings: SettingsManager) -> URL? {
         guard let name, !name.isEmpty else { return nil }
 
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = settings.activeServerHost
-        components.port = settings.activeServerWebPort
+        guard var components = server(settings) else { return nil }
         components.path = "/material/playlists/\(name)"
         return components.url
     }
@@ -52,10 +51,7 @@ enum LMSArtworkURL {
     static func maiArtist(id: String?, settings: SettingsManager) -> URL? {
         guard let id, !id.isEmpty else { return nil }
 
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = settings.activeServerHost
-        components.port = settings.activeServerWebPort
+        guard var components = server(settings) else { return nil }
         components.path = "/imageproxy/mai/artist/\(id)/image_200x200_o.png"
         return components.url
     }
@@ -74,10 +70,7 @@ enum LMSArtworkURL {
             return URL(string: raw)
         }
 
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = settings.activeServerHost
-        components.port = settings.activeServerWebPort
+        guard var components = server(settings) else { return nil }
         let prefixed = raw.hasPrefix("/") ? raw : "/" + raw
         // LMS sends these paths ALREADY percent-encoded — a URL-set favorite icon
         // arrives as "/imageproxy/https%3A%2F%2F…/image.png". `components.path`
