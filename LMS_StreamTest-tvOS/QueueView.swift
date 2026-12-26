@@ -75,9 +75,7 @@ struct QueueView: View {
                 }
                 // The queue itself, from the status polls that already run: an
                 // edit from another controller changes no title.
-                .onChange(of: controlled.queueSeen) { _, seen in
-                    if let seen { model.queueSeen(seen) }
-                }
+                .onReceive(controlled.queuePolled) { model.queueSeen($0) }
                 .onReceive(NotificationCenter.default.publisher(for: .lmsPlayerStatusPolled)) { note in
                     guard !controlled.isRemote, let result = note.userInfo?["result"] as? [String: Any] else { return }
                     model.queueSeen(QueueStamp(playerID: settings.playerMACAddress, result: result))

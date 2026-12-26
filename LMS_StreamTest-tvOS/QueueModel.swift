@@ -73,7 +73,20 @@ struct QueueStatus {
         // any index, so while shuffled only the next row, or no move, is the same order.
         if isShuffled && currentIndex != highlighted && currentIndex != highlighted + 1 { return false }
         // New radio titles and redirected streams don't change the timestamp either.
-        return firstRow == rows[currentIndex] && firstRow?.playlistIndex == currentIndex
+        return firstRow?.isSameRow(as: rows[currentIndex]) == true && firstRow?.playlistIndex == currentIndex
+    }
+}
+
+extension PlaylistTrack {
+    /// The same row of a queue in two replies. A row LMS sent without an id got
+    /// a random one when it was parsed (a UUID; LMS's own ids are numbers), so
+    /// such rows are compared by everything else.
+    func isSameRow(as other: PlaylistTrack) -> Bool {
+        guard UUID(uuidString: id) != nil || UUID(uuidString: other.id) != nil else { return self == other }
+        return title == other.title && artist == other.artist && album == other.album
+            && duration == other.duration && trackNumber == other.trackNumber
+            && artworkURL == other.artworkURL && remoteArtworkURL == other.remoteArtworkURL
+            && albumID == other.albumID && artistID == other.artistID && playlistIndex == other.playlistIndex
     }
 }
 
@@ -114,6 +127,14 @@ final class QueueModel: ObservableObject {
     private var checkInFlight = false
     private var selectionInFlight = false
     private var retryScheduled = false
+    /// A poll's reply that came while a request was out, looked at again when that one is done.
+    private var seenMeanwhile: QueueStamp?
+    /// Poll replies since the last idle tick: none means no poll is running
+    /// (a stopped player), and the model asks itself.
+    private var seenSinceIdleTick = 0
+    private var idleRequestInFlight = false
+    /// Counts `start()`: an idle tick of an earlier showing of the screen ends.
+    private var showing = 0
     /// The screen is showing: a failed load is tried again.
     private var isActive = false
     private var whenLoaded: (() -> Void)?
@@ -123,7 +144,9 @@ final class QueueModel: ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "QueueView")
 
     var retryDelay: TimeInterval = 3
-    /// Runs a failed load's retry later. Replaced in tests.
+    /// Longer than the status polls' own intervals (1 s and 3 s).
+    var idleInterval: TimeInterval = 5
+    /// Runs a failed load's retry and the idle tick later. Replaced in tests.
     var schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { work() }
     }
@@ -145,8 +168,10 @@ final class QueueModel: ObservableObject {
     /// The screen appeared. `whenLoaded` runs once, with the first rows that arrive.
     func start(whenLoaded: (() -> Void)? = nil) {
         isActive = true
+        showing += 1
         self.whenLoaded = whenLoaded
         reload()
+        idleTickLater()
     }
 
     func stop() {
@@ -169,7 +194,8 @@ final class QueueModel: ObservableObject {
     func trackMayHaveChanged() {
         guard checkScope() else { return }
         guard rowsAreCurrent, let snapshot, snapshot.isComplete else {
-            reload()
+            // One load at a time: a poll's reply corrects one that was too early.
+            if !reloadInFlight { reload() }
             return
         }
         check()
@@ -178,17 +204,36 @@ final class QueueModel: ObservableObject {
     /// A status poll's reply. It sees what a title can't: a queue edited from
     /// another controller while the song plays on, and a next song with the same title.
     func queueSeen(_ seen: QueueStamp) {
-        guard checkScope(), seen.playerID == scope().playerID else { return }
-        // Not current: a load is in flight or its retry is scheduled.
+        guard seen.playerID == scope().playerID else { return }
+        seenSinceIdleTick += 1
+        observe(seen)
+    }
+
+    private func observe(_ seen: QueueStamp) {
+        guard checkScope() else { return }
+        // A request is out: its reply may be older than this. Kept until it is done.
+        guard !reloadInFlight, !checkInFlight else {
+            seenMeanwhile = seen
+            return
+        }
+        // Not current: the load failed and its retry is scheduled.
         guard rowsAreCurrent, let snapshot else { return }
         if seen.timestamp != snapshot.status.timestamp || seen.trackCount != snapshot.status.trackCount {
             os_log(.info, log: logger, "Queue: changed on the server, loading the rows again")
             rowsAreCurrent = false
             reload()
-        } else if let index = seen.currentIndex, index != currentIndex, !checkInFlight, !reloadInFlight {
-            // In flight: the polls repeat, the next one asks again if it is still needed.
+        } else if let index = seen.currentIndex, index != currentIndex {
             if snapshot.isComplete { check() } else { reload() }
         }
+    }
+
+    /// A request is done: what a poll said meanwhile is looked at now. Once: if
+    /// it was older than the reply it costs one more request, not a loop.
+    private func observeWhatWasSeenMeanwhile() {
+        guard let seen = seenMeanwhile, !reloadInFlight, !checkInFlight else { return }
+        seenMeanwhile = nil
+        guard seen.playerID == scope().playerID else { return }
+        observe(seen)
     }
 
     /// A row was selected. The absolute index is only sent after the server
@@ -198,35 +243,44 @@ final class QueueModel: ObservableObject {
             os_log(.error, log: logger, "❌ Queue: track has no playlist index, cannot jump")
             return
         }
-        guard index != currentIndex else { return }
         guard checkScope(), rowsAreCurrent, let snapshot else {
             os_log(.info, log: logger, "Queue: the rows are being loaded again, nothing sent")
             if !reloadInFlight && !retryScheduled { reload() }
             return
         }
+        // One at a time, until the jump has been answered.
         guard !selectionInFlight else { return }
         selectionInFlight = true
         let asked = scope()
+        // The highlighted row too: the highlight can be as old as the rows.
         send(to: asked.playerID, ["status", index, 1, Self.tags]) { [weak self] result in
             guard let self else { return }
-            self.selectionInFlight = false
             guard self.checkScope(), asked.isSameQueue(as: self.scope()),
-                  self.rowsAreCurrent, self.snapshot?.id == snapshot.id else { return }
-            guard let result else {
-                os_log(.error, log: self.logger, "❌ Queue: no answer for the selected row, nothing sent")
+                  self.rowsAreCurrent, self.snapshot?.id == snapshot.id else {
+                self.selectionInFlight = false
                 return
             }
-            let now = QueueStatus(playerID: asked.playerID, result: result)
-            guard now.timestamp == snapshot.status.timestamp, now.trackCount == snapshot.status.trackCount,
-                  now.firstRow == track else {
-                os_log(.info, log: self.logger, "Queue: row %d is another track now, loading the rows again", index)
+            let now = result.map { QueueStatus(playerID: asked.playerID, result: $0) }
+            guard let now, now.timestamp == snapshot.status.timestamp, now.trackCount == snapshot.status.trackCount,
+                  now.firstRow?.isSameRow(as: track) == true else {
+                // Dimmed and loaded again, so the press is seen to have done something.
+                os_log(.info, log: self.logger, "Queue: row %d is not confirmed, loading the rows again", index)
+                self.selectionInFlight = false
                 self.rowsAreCurrent = false
                 self.reload()
                 return
             }
+            guard now.currentIndex != index else {
+                // Already playing there.
+                self.selectionInFlight = false
+                if self.currentIndex != index { self.currentIndex = index }
+                return
+            }
             os_log(.info, log: self.logger, "⏭️ Queue: jumping to track %d (%{public}s)", index, track.title)
             // The server's track change moves the highlight (title, status poll).
-            self.send(to: asked.playerID, ["playlist", "index", index]) { _ in }
+            self.send(to: asked.playerID, ["playlist", "index", index]) { [weak self] _ in
+                self?.selectionInFlight = false
+            }
         }
     }
 
@@ -243,6 +297,7 @@ final class QueueModel: ObservableObject {
         send(to: asked.playerID, ["status", "-", 1, Self.tags]) { [weak self] result in
             guard let self, request == self.newestCheck else { return }
             self.checkInFlight = false
+            defer { self.observeWhatWasSeenMeanwhile() }
             guard self.checkScope(), asked.isSameQueue(as: self.scope()),
                   self.rowsAreCurrent, self.snapshot?.id == snapshot.id else { return }
             let status = result.map { QueueStatus(playerID: asked.playerID, result: $0) }
@@ -270,6 +325,7 @@ final class QueueModel: ObservableObject {
             guard let self, request == self.newestReload else { return }
             self.reloadInFlight = false
             self.isLoading = false
+            defer { self.observeWhatWasSeenMeanwhile() }
             guard asked.isSameQueue(as: self.scope()) else {
                 // Asked of another server or player than the one we have now.
                 self.dropRows()
@@ -305,6 +361,28 @@ final class QueueModel: ObservableObject {
             self.retryScheduled = false
             guard self.isActive, !self.rowsAreCurrent, !self.reloadInFlight else { return }
             self.reload()
+        }
+    }
+
+    /// While the screen shows and no status poll reports the queue (this Apple
+    /// TV stopped, the other player's poll failing), the model asks for it itself.
+    private func idleTickLater() {
+        let showing = self.showing
+        schedule(idleInterval) { [weak self] in
+            guard let self, self.isActive, showing == self.showing else { return }
+            let fed = self.seenSinceIdleTick > 0
+            self.seenSinceIdleTick = 0
+            self.idleTickLater()
+            guard !fed, self.rowsAreCurrent, !self.reloadInFlight, !self.checkInFlight,
+                  !self.idleRequestInFlight else { return }
+            self.idleRequestInFlight = true
+            let asked = self.scope()
+            self.send(to: asked.playerID, ["status", "-", 1, "tags:"]) { [weak self] result in
+                guard let self else { return }
+                self.idleRequestInFlight = false
+                guard self.isActive, let result, asked.isSameQueue(as: self.scope()) else { return }
+                self.observe(QueueStamp(playerID: asked.playerID, result: result))
+            }
         }
     }
 

@@ -23,10 +23,16 @@ struct QueueModelTests {
     final class Rig {
         let runner = FakeRunner()
         var scope = QueueScope(server: "http://a.example:9000", identity: nil, playerID: "aa:bb:cc:00:00:01")
+        /// Scheduled work, by what it is for (told apart by the delay asked for).
         var retries: [() -> Void] = []
+        var idleTicks: [() -> Void] = []
         private(set) lazy var model: QueueModel = {
             let model = QueueModel(runner: runner) { [unowned self] in self.scope }
-            model.schedule = { [unowned self] _, work in self.retries.append(work) }
+            model.retryDelay = 3
+            model.idleInterval = 5
+            model.schedule = { [unowned self] delay, work in
+                if delay == 5 { self.idleTicks.append(work) } else { self.retries.append(work) }
+            }
             return model
         }()
 
@@ -53,7 +59,10 @@ struct QueueModelTests {
 
     static func row(_ index: Int, _ title: String) -> [String: Any] {
         // The track is known by its title here: the same title is the same track.
-        ["id": "id-\(title)", "title": title, "artist": "A", "duration": 180.5, "playlist index": index]
+        // "No id …": a row LMS sent without an id.
+        var row: [String: Any] = ["title": title, "artist": "A", "duration": 180.5, "playlist index": index]
+        if !title.hasPrefix("No id") { row["id"] = "id-\(title)" }
+        return row
     }
 
     static func status(index: Int, count: Int, timestamp: Double = loadedAt, shuffle: Int = 0,
@@ -199,6 +208,147 @@ struct QueueModelTests {
         rig.model.select(rig.model.tracks[3])
         await rig.answer(1, nil)
         #expect(rig.runner.jumps.isEmpty)
+        // Dimmed and loaded again: the press is seen to have done something.
+        #expect(!rig.model.rowsAreCurrent)
+        #expect(rig.runner.commands.last == Self.fullCommand)
+    }
+
+    @Test func pressedAgainBeforeTheJumpIsAnswered_jumpsOnce() async {
+        let rig = Rig()
+        await rig.load()
+        rig.model.select(rig.model.tracks[3])
+        await rig.answer(1, Self.one(Self.songs, index: 1, row: 3))   // confirmed, the jump is out
+        rig.model.select(rig.model.tracks[3])
+        rig.model.select(rig.model.tracks[2])
+        #expect(rig.runner.commands.count == 3)
+
+        // The jump is answered; the highlight has not moved yet (no poll, no title).
+        await rig.answer(2, [:])
+        rig.model.select(rig.model.tracks[3])
+        await rig.answer(3, Self.one(Self.songs, index: 3, row: 3))   // the server is already there
+        #expect(rig.runner.jumps == ["playlist index 3"])
+        #expect(rig.model.currentIndex == 3)
+    }
+
+    @Test func highlightedRow_isCheckedToo() async {
+        let rig = Rig()
+        await rig.load()
+        // Stopped player: the queue was replaced, the highlight is as old as the rows.
+        rig.model.select(rig.model.tracks[1])
+        #expect(rig.runner.commands.last == "status 1 1 tags:dalcK")
+        await rig.answer(1, Self.one(["Other 0", "Other 1"], index: 0, row: 1, timestamp: Self.editedAt))
+        #expect(rig.runner.jumps.isEmpty)
+        #expect(!rig.model.rowsAreCurrent)
+        #expect(rig.runner.commands.last == Self.fullCommand)
+    }
+
+    @Test func highlightedRow_stillPlaying_sendsNoJump() async {
+        let rig = Rig()
+        await rig.load()
+        rig.model.select(rig.model.tracks[1])
+        await rig.answer(1, Self.one(Self.songs, index: 1))
+        #expect(rig.runner.jumps.isEmpty)
+        #expect(rig.model.rowsAreCurrent)
+    }
+
+    @Test func rowsWithoutAnId_canBeSelected_andFollowed() async {
+        let rig = Rig()
+        let titles = ["No id 0", "No id 1", "No id 2", "No id 3"]
+        await rig.load(titles)
+
+        rig.model.trackMayHaveChanged()
+        await rig.answer(1, Self.one(titles, index: 2))
+        #expect(rig.model.currentIndex == 2)
+        #expect(rig.runner.commands == [Self.fullCommand, Self.lightCommand])
+
+        rig.model.select(rig.model.tracks[3])
+        await rig.answer(2, Self.one(titles, index: 2, row: 3))
+        #expect(rig.runner.jumps == ["playlist index 3"])
+    }
+
+    // MARK: - Polls that arrive while a request is out
+
+    @Test func editSeenWhileTheRowsLoad_isNotLostToTheOlderReply() async {
+        let rig = Rig()
+        await rig.load()
+        rig.model.queueSeen(stamp(rig, index: 1, timestamp: Self.editedAt))            // request 1
+        // A second edit, seen once while request 1 is out. Its reply is from before it.
+        rig.model.queueSeen(stamp(rig, index: 1, count: 5, timestamp: Self.editedAt + 5))
+        await rig.answer(1, Self.full(["Song 3", "Song 1", "Song 0", "Song 2"], index: 1, timestamp: Self.editedAt))
+
+        #expect(!rig.model.rowsAreCurrent)
+        #expect(rig.runner.commands == [Self.fullCommand, Self.fullCommand, Self.fullCommand])
+        await rig.answer(2, Self.full(Self.songs + ["Song 4"], index: 1, timestamp: Self.editedAt + 5))
+        #expect(rig.model.rowsAreCurrent)
+        #expect(rig.model.tracks.count == 5)
+        #expect(rig.runner.commands.count == 3)
+    }
+
+    @Test func advanceSeenWhileTheCurrentRowIsAsked_isNotLostToTheOlderReply() async {
+        let rig = Rig()
+        let titles = ["Same", "Same", "Same", "Same"]
+        await rig.load(titles)
+        rig.model.queueSeen(stamp(rig, index: 2))   // request 1
+        rig.model.queueSeen(stamp(rig, index: 3))   // seen once while it is out
+        await rig.answer(1, Self.one(titles, index: 2))
+        #expect(rig.model.currentIndex == 2)
+        #expect(rig.runner.commands == [Self.fullCommand, Self.lightCommand, Self.lightCommand])
+        await rig.answer(2, Self.one(titles, index: 3))
+        #expect(rig.model.currentIndex == 3)
+        #expect(rig.runner.commands.count == 3)
+    }
+
+    // MARK: - No poll running
+
+    @Test func noPollRunning_theModelAsksItself_andFollowsAReplacedQueue() async {
+        let rig = Rig()
+        await rig.load()
+        #expect(rig.idleTicks.count == 1)
+
+        rig.idleTicks[0]()   // nothing was heard from a poll
+        #expect(rig.runner.commands.last == "status - 1 tags:")
+        #expect(rig.idleTicks.count == 2)
+        await rig.answer(1, Self.status(index: 0, count: 2, timestamp: Self.editedAt, rows: []))
+
+        #expect(!rig.model.rowsAreCurrent)
+        #expect(rig.runner.commands.last == Self.fullCommand)
+        await rig.answer(2, Self.full(["Other 0", "Other 1"], index: 0, timestamp: Self.editedAt))
+        #expect(rig.model.tracks.map(\.title) == ["Other 0", "Other 1"])
+    }
+
+    @Test func noPollRunning_unchangedQueue_asksNothingMore() async {
+        let rig = Rig()
+        await rig.load()
+        rig.idleTicks[0]()
+        await rig.answer(1, Self.status(index: 1, count: 4, rows: []))
+        #expect(rig.runner.commands == [Self.fullCommand, "status - 1 tags:"])
+        #expect(rig.model.rowsAreCurrent)
+    }
+
+    @Test func pollRunning_theModelDoesNotAskItself() async {
+        let rig = Rig()
+        await rig.load()
+        rig.model.queueSeen(stamp(rig, index: 1))
+        rig.idleTicks[0]()
+        #expect(rig.runner.commands == [Self.fullCommand])
+        // The poll stopped: the next tick asks.
+        rig.idleTicks[1]()
+        #expect(rig.runner.commands.count == 2)
+    }
+
+    @Test func screenClosed_theModelStopsAsking() async {
+        let rig = Rig()
+        await rig.load()
+        rig.model.stop()
+        rig.idleTicks[0]()
+        #expect(rig.runner.commands == [Self.fullCommand])
+        #expect(rig.idleTicks.count == 1)
+
+        // Opened again: one chain of ticks, not two.
+        rig.model.start()
+        await rig.answer(1, Self.full(Self.songs, index: 1))
+        rig.idleTicks[0]()
+        #expect(rig.idleTicks.count == 2)
     }
 
     // MARK: - A load that fails
@@ -376,16 +526,24 @@ struct QueueModelTests {
         await rig.answer(1, Self.status(index: 2, count: 12_000,
                                         rows: Self.songs.enumerated().map { Self.row($0.offset, $0.element) }))
         #expect(rig.model.currentIndex == 2)
-        // The same when only the poll saw the change.
+        // The same when only the poll saw the change. The title and more
+        // polls arriving while it loads start no second load.
+        rig.model.queueSeen(stamp(rig, index: 3, count: 12_000))
+        rig.model.trackMayHaveChanged()
         rig.model.queueSeen(stamp(rig, index: 3, count: 12_000))
         #expect(rig.runner.commands == [Self.fullCommand, Self.fullCommand, Self.fullCommand])
+        await rig.answer(2, Self.status(index: 3, count: 12_000,
+                                        rows: Self.songs.enumerated().map { Self.row($0.offset, $0.element) }))
+        #expect(rig.model.currentIndex == 3)
+        #expect(rig.runner.commands.count == 3)
     }
 
     @Test func olderLoad_doesNotReplaceANewerOne() async {
         let rig = Rig()
         await rig.load()
         rig.model.queueSeen(stamp(rig, index: 1, timestamp: Self.editedAt))        // request 1
-        rig.model.trackMayHaveChanged()                                            // request 2
+        rig.scope = QueueScope(server: rig.scope.server, identity: nil, playerID: "11:11:11:11:11:11")
+        rig.model.checkScope()                                                     // request 2
         await rig.answer(2, Self.full(["New 0", "New 1"], index: 0, timestamp: Self.editedAt + 5))
         await rig.answer(1, Self.full(Self.songs, index: 3, timestamp: Self.editedAt))
         #expect(rig.model.tracks.map(\.title) == ["New 0", "New 1"])
