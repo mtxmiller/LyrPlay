@@ -13,7 +13,7 @@ enum LMSConnections {
         return "\(scheme)://\(urlHost):\(port)\(normalizedPath)"
     }
 
-    static let invalidHostMessage = "Enter only an IP address or host name, without http://, a port or spaces. Ports are set separately."
+    static let invalidHostMessage = String(localized: "Enter only an IP address or host name, without http://, a port or spaces. Ports are set separately.")
 
     /// The host to use for an address the user typed, or nil when no server URL
     /// can be built with it. An IPv6 address loses its brackets: the socket to

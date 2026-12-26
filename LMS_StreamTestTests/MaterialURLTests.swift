@@ -36,6 +36,14 @@ struct MaterialURLTests {
         #expect(try server("http://nas.local/material/") != server("https://nas.local/material/"))
     }
 
+    @Test func theLoginIsTakenOutOfAnAddress() throws {
+        func open(_ text: String) throws -> String { MaterialURL.withoutLogin(try #require(URL(string: text))).absoluteString }
+        #expect(try open("http://me:p%40w@192.168.1.8:9010/Default/settings/index.html?player=aa%3Abb#x")
+                == "http://192.168.1.8:9010/Default/settings/index.html?player=aa%3Abb#x")
+        #expect(try open("https://me@nas.local/a%20b") == "https://nas.local/a%20b")
+        #expect(try open("https://lyrion.org/a%20b?c=d%26e") == "https://lyrion.org/a%20b?c=d%26e")
+    }
+
     private func target(_ text: String) throws -> MaterialURL.Target { MaterialURL.target(of: try #require(URL(string: text))) }
 
     @Test func anotherServerLoadsWithTheCache() throws {

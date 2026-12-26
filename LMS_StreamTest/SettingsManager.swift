@@ -1003,12 +1003,53 @@ class SettingsManager: ObservableObject {
     }
     
     // MARK: - Connection Testing
+    /// The web port answered, but not as LMS does.
+    enum WebFailure: Equatable {
+        case status(Int)
+        case certificate
+        case tls
+        case notLMS
+
+        init(_ code: URLError.Code) {
+            switch code {
+            case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid,
+                 .serverCertificateHasUnknownRoot:
+                self = .certificate
+            case .secureConnectionFailed, .clientCertificateRequired, .clientCertificateRejected:
+                self = .tls
+            default:
+                self = .notLMS
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .status(401):
+                return String(localized: "The server asked for a password. Check the username and password.")
+            case .status(let code) where code >= 500:
+                return String(localized: "The server answered with error \(String(code)). Try again in a moment.")
+            case .status(let code):
+                return String(localized: "The server answered with error \(String(code)). Check the address, the web port and the HTTPS setting.")
+            case .certificate:
+                return String(localized: "The server's certificate is not trusted.")
+            case .tls:
+                return String(localized: "The secure connection failed. Check the web port and the HTTPS setting.")
+            case .notLMS:
+                return String(localized: "Something answered, but it does not look like LMS. Check the address, the web port and the HTTPS setting.")
+            }
+        }
+    }
+
+    /// iOS reports both the same way.
+    static let offlineMessage = "iPhone is offline, or iOS blocks LyrPlay from your network. Check Wi-Fi, and Local Network in iOS Settings › Privacy & Security."
+
     enum ConnectionTestResult {
         case success
-        case webPortFailure(String)
+        case webPortFailure(WebFailure)
         case slimProtoPortFailure(String)
         case invalidHost(String)
-        case timeout
+        /// Nothing answered at the address and web port.
+        case unreachable(String)
         case networkError(String)
     }
     
@@ -1023,13 +1064,13 @@ class SettingsManager: ObservableObject {
         os_log(.info, log: logger, "Testing connection to %{public}s", host)
 
         guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .invalidHost("Host address cannot be empty")
+            return .invalidHost(String(localized: "Host address cannot be empty"))
         }
         guard let cleanHost = LMSConnections.host(fromTyped: host) else {
             return .invalidHost(LMSConnections.invalidHostMessage)
         }
         guard (1...65535).contains(webPort), (1...65535).contains(slimProtoPort) else {
-            return .invalidHost("Ports must be between 1 and 65535")
+            return .invalidHost(String(localized: "Ports must be between 1 and 65535"))
         }
 
         // Note: Local network permission is triggered by server discovery UDP broadcasts
@@ -1044,16 +1085,16 @@ class SettingsManager: ObservableObject {
         switch webTestResult {
         case .offline(let msg):
             return .networkError(msg)
-        case .failure(let error):
-            return .webPortFailure(error)
+        case .unreachable(let error):
+            return .unreachable(error)
+        case .badAnswer(let failure):
+            return .webPortFailure(failure)
         case .success:
             break
         }
 
         let slimProtoTestResult = await testTCPConnection(host: cleanHost, port: slimProtoPort)
         switch slimProtoTestResult {
-        case .offline(let msg):
-            return .networkError(msg)
         case .failure(let error):
             return .slimProtoPortFailure(error)
         case .success:
@@ -1064,10 +1105,16 @@ class SettingsManager: ObservableObject {
         return .success
     }
 
+    private enum WebTestResult {
+        case success
+        case badAnswer(WebFailure)
+        case unreachable(String)
+        case offline(String)
+    }
+
     private enum PortTestResult {
         case success
         case failure(String)
-        case offline(String)
     }
 
     private func testHTTPConnection(
@@ -1076,14 +1123,14 @@ class SettingsManager: ObservableObject {
         useHTTPS: Bool,
         allowSelfSignedCert: Bool,
         authHeader: String?
-    ) async -> PortTestResult {
+    ) async -> WebTestResult {
         let urlString = LMSConnections.buildURLString(
             useHTTPS: useHTTPS,
             host: host,
             port: port,
             path: "/")
         guard let url = URL(string: urlString) else {
-            return .failure("Invalid URL format")
+            return .badAnswer(.notLMS)
         }
 
         var request = URLRequest(url: url)
@@ -1105,22 +1152,24 @@ class SettingsManager: ObservableObject {
                     os_log(.info, log: logger, "HTTP test successful - Status: %d", httpResponse.statusCode)
                     return .success
                 } else {
-                    return .failure("HTTP Error \(httpResponse.statusCode)")
+                    return .badAnswer(.status(httpResponse.statusCode))
                 }
             } else {
-                return .failure("Invalid HTTP response")
+                return .badAnswer(.notLMS)
             }
         } catch {
             os_log(.error, log: logger, "HTTP test failed: %{public}s", error.localizedDescription)
             if let urlError = error as? URLError {
                 switch urlError.code {
                 case .notConnectedToInternet, .dataNotAllowed, .networkConnectionLost:
-                    return .offline("iPhone is offline. Reconnect to Wi-Fi or cellular to test.")
+                    return .offline(Self.offlineMessage)
+                case .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                    return .unreachable(error.localizedDescription)
                 default:
-                    break
+                    return .badAnswer(WebFailure(urlError.code))
                 }
             }
-            return .failure("HTTP connection failed: \(error.localizedDescription)")
+            return .badAnswer(.notLMS)
         }
     }
 

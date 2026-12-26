@@ -94,6 +94,19 @@ final class CarPlayOpenListTests: XCTestCase {
         row.handler?(row, completion)
     }
 
+    /// The command a tap that plays sends to LMS.
+    private func commandAfterTapping(_ text: String) -> NSArray? {
+        let mark = queueCommands.count
+        tap(text)
+        let deadline = Date().addingTimeInterval(5)
+        while queueCommands.count == mark, Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        guard queueCommands.count > mark,
+              let json = try? JSONSerialization.jsonObject(with: Data(queueCommands[mark].utf8)) as? [String: Any] else { return nil }
+        return (json["params"] as? [Any])?.last as? NSArray
+    }
+
     func testAPlaylistThatFailsToLoadCanBeTriedAgain() throws {
         answer("busy", status: 503)
         XCTAssertEqual(try rows { scene.handlePlaylistSelection(playlist: playlist) }, ["Couldn't load"])
@@ -126,6 +139,21 @@ final class CarPlayOpenListTests: XCTestCase {
         answer(#"{"result":{"count":12}}"#)
         XCTAssertEqual(try rows { scene.handlePlaylistSelection(playlist: playlist) }, ["Couldn't load"])
         XCTAssertEqual(try rows { scene.playAlbum(album) }, ["Couldn't load"])
+    }
+
+    /// The list shows songs the player's virtual library hides, so the queue
+    /// must be loaded with them: the song's place counts them.
+    func testAnAlbumSongIsPlayedFromTheWholeAlbum() throws {
+        answer(#"{"result":{"count":2,"titles_loop":[{"id":1,"title":"One"},{"id":2,"title":"Two"}]}}"#)
+        _ = try rows { scene.playAlbum(album) }
+        XCTAssertEqual(commandAfterTapping("Two"),
+                       ["playlistcontrol", "cmd:load", "album_id:9", "play_index:1", "library_id:-1"])
+    }
+
+    func testAPlaylistSongIsPlayedFromTheWholePlaylist() throws {
+        answer(#"{"result":{"count":2,"playlisttracks_loop":[{"id":1,"title":"One","playlist index":0},{"id":2,"title":"Two","playlist index":1}]}}"#)
+        _ = try rows { scene.handlePlaylistSelection(playlist: playlist) }
+        XCTAssertEqual(commandAfterTapping("Two"), ["playlist", "loadtracks", "playlist.id=7", "", "", 1])
     }
 
     func testAPlaylistWhoseIdIsTextOpensToItsTracks() throws {

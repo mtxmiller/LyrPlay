@@ -26,9 +26,7 @@ struct ContentView: View {
     @State private var hasLoadedInitially = false
     @State private var webView: WKWebView?
     @State private var hasConnectionError = false
-    @State private var hasHandledError = false
     @State private var hasShownError = false
-    @State private var previousActiveServer: SettingsManager.ServerType?
     @State private var coldLaunchRecoveryChecked = false
     // bd toz7: Material link restarts (see nudgeMaterial)
     @State private var slimProtoConnections = 0
@@ -52,7 +50,7 @@ struct ContentView: View {
     @State private var loadingRetried = false
     @State private var showLoadingEscape = false
     @State private var lastCrumbState = ""
-    @State private var gaveUpLoadingAt: Date?
+    @State private var cantConnectSince: Date?
     private static let offlineBannerHeight: CGFloat = 30
     /// GH#75: hardware volume rocker → external player forwarding
     @StateObject private var volumeRocker = VolumeRockerForwarder()
@@ -131,7 +129,6 @@ struct ContentView: View {
             // Reset error states when dismissing settings
             leaveCantConnectScreen()
             hasShownError = false
-            hasHandledError = false
             loadError = nil
 
             // Reset All Settings: there is no server to reconnect to until setup
@@ -283,11 +280,6 @@ struct ContentView: View {
                 serverErrorView
             }
             
-            // Error overlay (only show when there's an error)
-            if loadError != nil {
-                errorOverlay
-            }
-
             if showsOfflineBanner {
                 offlineBanner
                     .zIndex(2)
@@ -375,6 +367,9 @@ struct ContentView: View {
             // App open recovery for warm resume is handled by the phone scene's
             // UIScene.willEnterForegroundNotification below; cold launches by the block above.
         }
+        .onChange(of: hasConnectionError) { shown in
+            cantConnectSince = shown ? Date() : nil
+        }
         .onReceive(audioManager.audioPlayer.$currentStreamInfo) { _ in
             pushStreamInfoToWebView()
         }
@@ -391,14 +386,11 @@ struct ContentView: View {
             let player = isAppInBackground ? nil : slimProtoCoordinator.offlinePlayerState
             if player != offlinePlayer { offlinePlayer = player }
             if hasConnectionError && !showingSettings && slimProtoCoordinator.connectionIsLive
-                && !(gaveUpLoadingAt.map { Date().timeIntervalSince($0) < LoadingWatchdog.retryAfterGiveUp } ?? false) {
+                && LoadingWatchdog.leavesCantConnectScreen(shownSince: cantConnectSince, connectedAt: slimProtoCoordinator.connectedAt) {
                 // Launched offline and the server is back: load Material (as closing Settings does).
-                // Not right after the watchdog gave up: the can't-connect screen stays up
-                // a while instead of flashing for a second (review, bd f9r0).
                 os_log(.info, log: logger, "🌐 Server reachable again - loading Material")
                 leaveCantConnectScreen()
                 hasShownError = false
-                hasHandledError = false
                 loadError = nil
             }
             if player != nil && slimProtoCoordinator.offlinePlayerRequested {
@@ -507,40 +499,6 @@ struct ContentView: View {
                 } else {
                     print("❌ WebView is nil!")
                 }
-            }
-        }
-        .onReceive(settings.$currentActiveServer) { newServer in
-            // Track previous value and update at end of handler
-            defer { previousActiveServer = newServer }
-
-            // Skip first fire (initial subscription during view creation)
-            guard let previous = previousActiveServer else {
-                os_log(.debug, log: logger, "⏭️ Skipping initial currentActiveServer subscription (value: %{public}s)", newServer.displayName)
-                return
-            }
-
-            // Skip if server didn't actually change
-            guard previous != newServer else {
-                os_log(.debug, log: logger, "⏭️ Skipping - currentActiveServer unchanged (still: %{public}s)", newServer.displayName)
-                return
-            }
-
-            // Server actually changed - reconnect. The WebView loads the new server in
-            // updateUIView: this runs before the property has changed, so
-            // materialWebURL still names the old server here.
-            os_log(.info, log: logger, "🔄 Active server changed: %{public}s → %{public}s",
-                   previous.displayName, newServer.displayName)
-
-            // Update SlimProto connection to new server
-            slimProtoCoordinator.updateServerSettings(
-                host: settings.activeServerHost,
-                port: UInt16(settings.activeServerSlimProtoPort)
-            )
-
-            // Reconnect SlimProto to new server
-            Task {
-                await slimProtoCoordinator.restartConnection()
-                os_log(.info, log: logger, "✅ SlimProto reconnected to: %{public}s:%d", settings.activeServerHost, settings.activeServerSlimProtoPort)
             }
         }
     }
@@ -837,8 +795,8 @@ struct ContentView: View {
                 .foregroundColor(.white)
 
             Text(errorMessage)
-                .font(.caption)
-                .foregroundColor(.secondary)
+                .font(.subheadline)
+                .foregroundColor(.white)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal)
 
@@ -903,25 +861,18 @@ struct ContentView: View {
     }
 
     private var errorTitle: String {
-        if let error = loadError {
-            if error.contains("Authentication") {
-                return "Authentication Required"
-            } else if error.contains("Cannot find") {
-                return "Server Not Found"
-            }
+        if let error = loadError, error.contains("Authentication") {
+            return "Authentication Required"
         }
         return "Connection Error"
     }
 
     private var errorMessage: String {
-        if let error = loadError {
-            if error.contains("Authentication") {
-                return "Please check your username and password in settings. Most LMS servers don't require authentication."
-            } else if error.contains("Cannot find") {
-                return "Cannot reach the server. Check your server address and network connection."
-            }
+        guard let loadError else { return "Check your server configuration and network connection." }
+        if loadError.contains("Authentication") {
+            return "Please check your username and password in settings. Most LMS servers don't require authentication."
         }
-        return "Check your server configuration and network connection."
+        return loadError
     }
     
     // MARK: - Loading watchdog (bd f9r0)
@@ -1001,7 +952,6 @@ struct ContentView: View {
     /// server answers, offlinePoll builds a new web view as for any failed load.
     private func giveUpLoading() {
         webView?.stopLoading()
-        gaveUpLoadingAt = Date()
         isLoading = false
         loadError = "Material did not load. Check the connection, or open Settings."
         hasConnectionError = true
@@ -1154,63 +1104,6 @@ struct ContentView: View {
         .ignoresSafeArea(.container, edges: .top)
         .transition(.move(edge: .top).combined(with: .opacity))
         .animation(.easeInOut(duration: 0.25), value: offlineStatus?.isPaused)
-    }
-
-    private var errorOverlay: some View {
-        VStack {
-            Spacer()
-            
-            if let error = loadError, !hasHandledError {
-                VStack(spacing: 12) {
-                    HStack {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundColor(.red)
-                            .font(.title2)
-                        Text(error)
-                            .font(.body)
-                            .foregroundColor(.white)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.center)
-                    }
-                    
-                    Button("Check Settings") {
-                        showingSettings = true
-                    }
-                    .buttonStyle(.bordered)
-                    .foregroundColor(.blue)
-                }
-                .padding(.vertical, 20)
-                .padding(.horizontal, 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(.black.opacity(0.85))
-                        .background(
-                            RoundedRectangle(cornerRadius: 16)
-                                .stroke(.white.opacity(0.2), lineWidth: 1)
-                        )
-                )
-                .onAppear {
-                    // Only handle the error ONCE
-                    hasHandledError = true
-                    hasConnectionError = true
-                    
-                    // Auto-show settings after 10 seconds, but not while the app
-                    // is in the background: the user would come back to Settings
-                    // instead of the error. The Check Settings button stays.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) {
-                        if self.loadError != nil && !self.showingSettings && !self.showingOfflinePlayer
-                            && !self.isAppInBackground {
-                            self.showingSettings = true
-                        }
-                    }
-                }
-            }
-            
-            Spacer()
-                .frame(height: 50) // Account for home indicator
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .allowsHitTesting(loadError != nil) // Allow touches only when there's an error
     }
 
     private func connectToLMS() {
@@ -1741,6 +1634,7 @@ struct WebView: UIViewRepresentable {
                 os_log(.debug, log: self.logger, "❌ WebView: Setting isLoading = false (didFail)")
                 self.parent.isLoading = false
                 self.parent.loadError = "Failed to load Material: \(error.localizedDescription)"
+                self.parent.hasConnectionError = true
                 // Enable fallback settings button on error
                 SettingsManager.shared.showFallbackSettingsButton = true
             }
@@ -1921,23 +1815,10 @@ struct WebView: UIViewRepresentable {
                 let urlString = url.absoluteString
                 os_log(.info, log: logger, "📄 Material requesting iframe/popup for: %{public}s", urlString.maskingURLCredentials)
                 
-                // Check if this is a server administration page (like server.log)
-                if let host = url.host {
-                    let serverHost = SettingsManager.shared.serverHost
-                    
-                    // If it's from our LMS server, load it in the main WebView
-                    if host == serverHost || host.hasSuffix(".\(serverHost)") {
-                        os_log(.info, log: logger, "✅ Loading LMS admin page in main WebView: %{public}s", urlString.maskingURLCredentials)
-                        
-                        // Load the URL in the main WebView instead of creating a new one
-                        webView.load(navigationAction.request)
-                        return nil
-                    }
-                }
-                
-                // For external URLs (Material weblinks open via window.open, which routes here),
-                // present an in-app Safari sheet instead of ejecting to the system Safari app.
-                os_log(.info, log: logger, "🌐 Opening external URL in in-app Safari sheet: %{public}s", urlString.maskingURLCredentials)
+                // Material weblinks and LMS's own pages (Default skin settings) open via
+                // window.open, which routes here. Never load one in this web view: it
+                // replaces Material, with no way back.
+                os_log(.info, log: logger, "🌐 Opening URL in in-app Safari sheet: %{public}s", urlString.maskingURLCredentials)
                 presentInAppBrowser(url, from: webView)
             }
 
@@ -1951,6 +1832,8 @@ struct WebView: UIViewRepresentable {
         /// back to player controls. This whole file is iOS-only (it uses WKWebView); the
         /// `canImport(SafariServices)` guard just keeps the new dependency honestly conditional.
         private func presentInAppBrowser(_ url: URL, from webView: WKWebView) {
+            // A relative link takes over the login in Material's own address.
+            let url = MaterialURL.withoutLogin(url)
             #if canImport(SafariServices)
             // SFSafariViewController only supports http/https; anything else falls through to the system.
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {

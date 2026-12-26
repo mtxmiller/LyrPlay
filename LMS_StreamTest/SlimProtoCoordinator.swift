@@ -42,7 +42,7 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Components
     private let client: SlimProtoClient
     private let commandHandler: SlimProtoCommandHandler
-    private let connectionManager: SlimProtoConnectionManager
+    let connectionManager: SlimProtoConnectionManager
     private let audioManager: AudioManager
     private let simpleTimeTracker: SimpleTimeTracker // NEW: Material-style time tracking
     #if os(iOS)
@@ -1193,16 +1193,7 @@ class SlimProtoCoordinator: ObservableObject {
         streamConnectionEpoch += 1
         streamRerequest.void()
         audioManager.forgetSupersededStreamOpen()
-        // A playlist recovery under way stands down (as when a user play
-        // takes a silent one over): its server wait, its pause and its
-        // re-sends are for the old session. Nothing stays muted for the next.
-        recoveryGeneration += 1
-        isRecoveryInProgress = false
-        currentRecoveryIsSilent = false
-        silentRecoveryPauseGeneration = nil
-        silentRecoveryWaiting = false
-        awaitingSilentRecoveryUnmute = false
-        audioManager.disableSilentRecoveryMode()
+        standDownRecovery()
         lifeboatRestartMuted = false
         // Nothing the user asked for is still wanted: a pause LMS never
         // confirmed would hold the next server's unpause and be sent again.
@@ -1257,6 +1248,20 @@ class SlimProtoCoordinator: ObservableObject {
         client.abandonConnection()
     }
 
+    /// A playlist recovery under way stands down (as when a user play
+    /// takes a silent one over): its server wait, its pause and its
+    /// re-sends are for the old session. Nothing stays muted for the next.
+    /// Stop the audio first.
+    private func standDownRecovery() {
+        recoveryGeneration += 1
+        isRecoveryInProgress = false
+        currentRecoveryIsSilent = false
+        silentRecoveryPauseGeneration = nil
+        silentRecoveryWaiting = false
+        awaitingSilentRecoveryUnmute = false
+        audioManager.disableSilentRecoveryMode()
+    }
+
     func disconnect() {
         os_log(.info, log: logger, "🔌 Disconnecting from server with position save")
         DispatchQueue.main.async { [weak self] in
@@ -1289,8 +1294,10 @@ class SlimProtoCoordinator: ObservableObject {
         os_log(.info, log: logger, "🔄 Restarting connection to apply new capabilities...")
         
         // Quick disconnect without position saving (just a reconnect)
-        await MainActor.run { beginConnectionTeardown() }
-        client.disconnect()
+        await MainActor.run {
+            beginConnectionTeardown()
+            client.disconnect()
+        }
         
         // Wait briefly for clean disconnect
         try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
@@ -1313,6 +1320,23 @@ class SlimProtoCoordinator: ObservableObject {
         client.updateServerSettings(host: host, port: port)
 
         os_log(.info, log: logger, "Server settings updated and tracked - Host: %{public}s, Port: %d", host, port)
+    }
+
+    /// Settings › Switch: the user's own change of server. (An automatic
+    /// failover connects by itself, see connectionManagerShouldReconnect.)
+    func switchToOtherServer() {
+        if silentRecoveryOwnsMute {
+            // Its muted stream is the old server's: freed before the mute
+            // lifts, even while it is still opening.
+            audioManager.stop()
+            audioManager.stopPushStreamPlayback()
+            copyOwnership.bufferReleased()
+            standDownRecovery()
+        }
+        connectionManager.resetAllReconnectionTracking()
+        settings.switchToOtherServer()
+        updateServerSettings(host: settings.activeServerHost, port: UInt16(settings.activeServerSlimProtoPort))
+        Task { await restartConnection() }
     }
 
     func resetConnectionManager() {
@@ -2955,7 +2979,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
             followSavedCopiesServer()
 
             // Update client with backup server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
@@ -2979,7 +3003,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
             followSavedCopiesServer()
 
             // Update client with primary server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
@@ -4884,17 +4908,27 @@ extension SlimProtoCoordinator {
 
     /// Toggle play/pause for SwiftUI HW handlers (.onPlayPauseCommand on tvOS).
     ///
-    /// Uses the synchronous `commandHandler.isPausedByLockScreen` flag rather than
-    /// `getCurrentInterpolatedTime().playing`. The latter is driven by server STAT
-    /// updates and lags the user's last action by one server roundtrip — fast HW
-    /// presses see stale state and send the wrong command, producing the
-    /// "press-twice-to-resume" bug on tvOS Search/Queue views (hardware-verified
-    /// 2026-05-07). The flag flips the moment we send pause/play locally.
     func toggleLockScreenPlayPause() {
-        if commandHandler.isPausedByLockScreen {
-            sendLockScreenCommand("play")
-        } else {
-            sendLockScreenCommand("pause")
+        sendLockScreenCommand(isPlayingOrAboutTo ? "pause" : "play")
+    }
+
+    /// Follows the audio engine: every pause stops it at once, whether it came
+    /// from here, from LMS or while offline. `commandHandler.isPausedByLockScreen`
+    /// only knows pauses sent from here, so it decides only while no song has
+    /// started.
+    private var isPlayingOrAboutTo: Bool {
+        // Our own Play is on its way: to LMS, or not yet carried out by it.
+        if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil { return true }
+        // A strm 's' whose audio has not begun. The engine may still say
+        // "Paused" (the song before) and the clock "stopped".
+        let songIsStarting = copyDecisionPending || (pendingUnpauseSTMs && commandHandler.isStreamActive)
+        if songIsStarting { return !commandHandler.isPausedByLockScreen }
+
+        switch audioManager.getPlayerState() {
+        case "Playing", "Buffering": return true
+        // Pauses that end by themselves: LMS refilling the buffer, a drift correction.
+        case "Paused": return rebufferPausedByServer || audioManager.isPausedForDriftCorrection
+        default: return !commandHandler.isPausedByLockScreen && getCurrentInterpolatedTime().playing
         }
     }
     
@@ -8427,6 +8461,7 @@ extension SlimProtoCoordinator {
         rebufferPausedByServer = false
         let state = audioManager.getPlayerState()
         guard UserPausePolicy.pausesLocally(playerState: state) else {
+            audioManager.cancelPendingResumeAll()   // a drift correction would start it again
             os_log(.default, log: logger, "⏸️ User pause: engine already %{public}s - telling LMS", state)
             return
         }

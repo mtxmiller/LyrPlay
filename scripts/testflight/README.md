@@ -19,6 +19,11 @@ What it does:
 5. Sets "What to Test" from `--notes-file`, adds the build to the groups,
    and submits it for beta review if any group is external.
 
+Steps 4 and 5 repeat a request for about 3 minutes when App Store Connect
+fails or can't be reached. If it still fails, the build is uploaded: run the
+`asc.py distribute` command it prints, not `upload.sh`.
+`python3 scripts/testflight/test_asc.py` tests this against a local fake.
+
 Logs and the archive go to `build/testflight/<platform>-<version>-<build>/`.
 
 ## One-time setup

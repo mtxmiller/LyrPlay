@@ -80,7 +80,7 @@ struct SearchView: View {
         // events, so HW play/pause press never bubbles up to ContentView's
         // TabView-level handler. Local handler ensures resume-from-paused works
         // here too. See ContentView for the asymmetric-MPRC explanation.
-        .onPlayPauseCommand { coordinator.toggleLockScreenPlayPause() }
+        .playPauseTogglesChosenPlayer(coordinator)
         .onChange(of: searchTerm) { _, newValue in
             scheduleSearch(for: newValue)
         }
@@ -99,8 +99,11 @@ struct SearchView: View {
                     coordinator: coordinator,
                     settings: settings
                 )
+                // On the root screen, not the stack: on the stack it also takes
+                // Back from an album's tracks and closes the whole cover.
+                .onExitCommand { selectedArtist = nil }
             }
-            .onExitCommand { selectedArtist = nil }
+            .playPauseTogglesChosenPlayer(coordinator)
         }
         .fullScreenCover(item: $selectedDrill) { source in
             NavigationStack {
@@ -111,6 +114,7 @@ struct SearchView: View {
                 )
             }
             .onExitCommand { selectedDrill = nil }
+            .playPauseTogglesChosenPlayer(coordinator)
         }
     }
 

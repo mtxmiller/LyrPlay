@@ -5,16 +5,17 @@ import Foundation
 /// bd dtz: sign-in for LMS servers with password protection on.
 /// Serialized: the tests below set a server and login on the shared
 /// SettingsManager (not saved) and put the old values back.
+@MainActor   // settings are published to the running app's views
 @Suite(.serialized)
 struct ServerSignInTests {
 
     @Test func needsSignIn_onlyFor401() {
-        #expect(ServerSetup.needsSignIn(.webPortFailure("HTTP Error 401")))
-        #expect(!ServerSetup.needsSignIn(.webPortFailure("HTTP Error 404")))
-        #expect(!ServerSetup.needsSignIn(.webPortFailure("HTTP connection failed: timed out")))
+        #expect(ServerSetup.needsSignIn(.webPortFailure(.status(401))))
+        #expect(!ServerSetup.needsSignIn(.webPortFailure(.status(404))))
+        #expect(!ServerSetup.needsSignIn(.webPortFailure(.notLMS)))
         #expect(!ServerSetup.needsSignIn(.slimProtoPortFailure("refused")))
         #expect(!ServerSetup.needsSignIn(.success))
-        #expect(!ServerSetup.needsSignIn(.timeout))
+        #expect(!ServerSetup.needsSignIn(.unreachable("The request timed out.")))
     }
 
     /// bd 7e4/8ch: the login never goes in an artwork URL, even when one is saved.

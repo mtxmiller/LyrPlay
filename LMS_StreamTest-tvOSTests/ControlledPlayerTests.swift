@@ -146,4 +146,38 @@ struct ControlledPlayerTests {
         #expect(player.statusFailed)
         #expect(published == 1)
     }
+
+    /// The previous song's cover must not stay under the new title. A failed
+    /// download is tried three times, and only while its player is selected.
+    @MainActor @Test func aFailedCoverIsClearedAndTriedThreeTimes() async throws {
+        func until(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<5000 where !condition() { try? await Task.sleep(nanoseconds: 1_000_000) }
+            return condition()
+        }
+        func status(cover port: Int) -> PlayerStatus {
+            PlayerStatus.parse(["mode": "pause", "playlist_loop": [
+                ["title": "Song", "artwork_url": "http://127.0.0.1:\(port)/\(UUID().uuidString).png"]]])
+        }
+        let covers = try CoverServer()
+        let broken = try WebServer()   // answers a cover request with JSON
+        defer { covers.stop(); broken.stop() }
+        let player = ControlledPlayer(testingSelectedID: "11:11:11:11:11:11")
+        player.artworkRetryDelay = 10_000_000
+
+        player.apply(status(cover: covers.port))
+        #expect(await until { player.artwork != nil })
+        let next = status(cover: broken.port)
+        player.apply(next)
+        #expect(await until { player.artwork == nil }, "the previous song's cover is still shown")
+        #expect(await until { broken.requestCount >= 3 }, "the cover was not asked for again")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(broken.requestCount == 3, "a cover that never loads is asked for without end")
+
+        player.artworkRetryDelay = 300_000_000
+        player.apply(status(cover: broken.port))
+        #expect(await until { broken.requestCount == 4 })
+        player.selectThisDevice()
+        try await Task.sleep(nanoseconds: 600_000_000)
+        #expect(broken.requestCount == 4, "the cover of a player no longer selected was asked for")
+    }
 }

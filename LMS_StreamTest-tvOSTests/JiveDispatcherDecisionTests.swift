@@ -159,6 +159,38 @@ struct JiveDispatcherDecisionTests {
         }
     }
 
+    /// An album or playlist LMS can also play carries a favorites_url like a
+    /// song does. Select opens it; Play in its menu still plays all of it.
+    @Test func playableContainer_opensAndStillOffersPlay() throws {
+        for favoritesType in ["playlist", "audio"] {
+            let (base, items) = JiveItem.parseObj(parseFixture("""
+            {
+              "item_loop": [{
+                "text": "An Album\\nSomeone", "type": "playlist",
+                "params": {"item_id": "3", "isContextMenu": 1},
+                "presetParams": {"favorites_url": "spotify:album:1", "favorites_title": "An Album",
+                                 "favorites_type": "\(favoritesType)"}
+              }],
+              "base": {"actions": {
+                "go": {"cmd": ["spotty", "items"], "params": {"menu": "spotty"}, "itemsParams": "params"},
+                "play": {"cmd": ["spotty", "playlist", "play"], "params": {"menu": "spotty"},
+                         "itemsParams": "params", "nextWindow": "nowPlaying"}
+              }}
+            }
+            """))
+            let item = try #require(items.first)
+            guard case .drill(let opened) = JiveDispatcher.decide(item: item, base: base) else {
+                Issue.record("select plays the container instead of opening it")
+                continue
+            }
+            #expect(opened.cmd == ["spotty", "items"])
+            #expect(opened.params["item_id"] as? String == "3")
+            let play = try #require(item.resolvedAction(named: "play", base: base))
+            #expect(play.cmd == ["spotty", "playlist", "play"])
+            #expect(play.params["item_id"] as? String == "3")
+        }
+    }
+
     @Test func itemWithNoUsableAction_classifiesUnresolved() {
         // Defensive: an item with no goAction and no resolvable base.go.
         let item = makeItem()

@@ -53,13 +53,7 @@ struct QueueView: View {
                 // TabView-level .onPlayPauseCommand never sees presses from inside the
                 // cover. Local handler restores resume-from-paused here. See ContentView
                 // for the tvOS-asymmetric-MPRC explanation.
-                .onPlayPauseCommand {
-                    if controlled.isRemote {
-                        controlled.togglePlayPause()
-                    } else {
-                        coordinator.toggleLockScreenPlayPause()
-                    }
-                }
+                .playPauseTogglesChosenPlayer(coordinator)
                 .onAppear {
                     model.start {
                         scrollToCurrent(proxy: proxy, animated: false)
