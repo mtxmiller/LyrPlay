@@ -235,14 +235,14 @@ struct BuiltinTrackListView: View {
         let loop = (result["titles_loop"] as? [[String: Any]])
             ?? (result["playlisttracks_loop"] as? [[String: Any]])
             ?? []
-        tracks = loop.compactMap(parseTrack)
+        tracks = loop.compactMap(Self.parseTrack)
         isLoading = false
         os_log(.info, log: logger, "✅ Loaded %d tracks for %{public}s", tracks.count, source.title)
     }
 
     /// Manual dict → `Track` parse. Handles LMS's mixed Int/String id form.
     /// Drops items missing `id` or `title`.
-    private func parseTrack(_ raw: [String: Any]) -> Track? {
+    static func parseTrack(_ raw: [String: Any]) -> Track? {
         let id: String
         if let s = raw["id"] as? String { id = s }
         else if let n = raw["id"] as? Int { id = String(n) }

@@ -49,45 +49,96 @@ struct CachedAsyncImage<Placeholder: View>: View {
         }
         // Genuine miss — drop any stale image, fetch, decode, cache.
         image = nil
-        let loaded = await SharedImageFetch.image(for: url) {
-            let artwork = ArtworkRequest(url: url)
-            // Transient failure — placeholder stays; recovers on the next
-            // remount via `.task(id:)`.
-            guard let (data, _) = try? await artwork.session.data(for: artwork.request, delegate: artwork.redirectGuard),
-                  !Task.isCancelled, let decoded = UIImage(data: data) else { return nil }
-            ImageCache.shared.setObject(decoded, forKey: url as NSURL)
-            return decoded
-        }
+        let loaded = await SharedImageFetch.image(for: url)
         guard !Task.isCancelled else { return }
         image = loaded
     }
 }
 
 /// One request per URL at a time. An album's rows appear together and all want
-/// the same cover before the first reply is cached: the first row fetches it,
-/// the others wait for that reply. If it fails they ask once more, together, so
-/// one dropped reply does not leave the whole album without a cover.
+/// the same cover before the first reply is cached: they share one download.
+/// The download belongs to all of them: it goes on until the last waiting row
+/// has scrolled away, is sent once more if it fails, and every row still
+/// waiting gets what it ends with.
 @MainActor
 enum SharedImageFetch {
-    private static var running: [URL: Task<UIImage?, Never>] = [:]
+    private final class Download {
+        var waiting: [UUID: CheckedContinuation<UIImage?, Never>] = [:]
+        var task: Task<Void, Never>?
+    }
+
+    private static var running: [URL: Download] = [:]
+
+    /// The picture at `url`: from the cache, or downloaded once for every row
+    /// that is waiting for it.
+    static func image(for url: URL) async -> UIImage? {
+        if let cached = ImageCache.shared.object(forKey: url as NSURL) { return cached }
+        return await image(for: url) { await download(url) }
+    }
+
+    private static func download(_ url: URL) async -> UIImage? {
+        let artwork = ArtworkRequest(url: url)
+        guard let (data, response) = try? await artwork.session.data(for: artwork.request, delegate: artwork.redirectGuard),
+              !Task.isCancelled, let decoded = UIImage(data: data) else { return nil }
+        if mayRemember(response) {
+            ImageCache.shared.setObject(decoded, forKey: url as NSURL)
+        }
+        return decoded
+    }
+
+    /// LMS answers a missing cover with its generic picture and marks it
+    /// no-cache (Slim/Web/Graphics.pm): shown, but asked for again next time,
+    /// so the real cover replaces it once the server has one. The same for a
+    /// picture that comes with an error status.
+    private static func mayRemember(_ response: URLResponse) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return true }
+        let cacheControl = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased() ?? ""
+        return (200..<300).contains(http.statusCode)
+            && !cacheControl.contains("no-cache") && !cacheControl.contains("no-store")
+    }
+
+    /// Rows waiting for `url` (tests).
+    static func waiting(for url: URL) -> Int { running[url]?.waiting.count ?? 0 }
 
     static func image(for url: URL, fetch: @escaping @MainActor () async -> UIImage?) async -> UIImage? {
-        var failures = 0
-        while !Task.isCancelled && failures < 2 {
-            guard let shared = running[url] else {
-                let task = Task {
-                    defer { running[url] = nil }
-                    return await fetch()
+        let row = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: nil)
+                    return
                 }
-                running[url] = task
-                // The row that fetches scrolled away: stop, as before.
-                return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+                let download = running[url] ?? start(url, fetch)
+                download.waiting[row] = continuation
             }
-            if let image = await shared.value { return image }
-            // Cancelled by its own row is not a failure.
-            if !shared.isCancelled { failures += 1 }
+        } onCancel: {
+            Task { @MainActor in leave(url, row) }
         }
-        return nil
+    }
+
+    private static func start(_ url: URL, _ fetch: @escaping @MainActor () async -> UIImage?) -> Download {
+        let download = Download()
+        running[url] = download
+        download.task = Task {
+            var image = await fetch()
+            // One dropped reply does not leave the whole album without a cover.
+            if image == nil && !Task.isCancelled { image = await fetch() }
+            if running[url] === download { running[url] = nil }
+            let waiting = download.waiting
+            download.waiting = [:]
+            for row in waiting.values { row.resume(returning: image) }
+        }
+        return download
+    }
+
+    /// A row scrolled away. The download stops when no row is left.
+    private static func leave(_ url: URL, _ row: UUID) {
+        guard let download = running[url], let continuation = download.waiting.removeValue(forKey: row) else { return }
+        continuation.resume(returning: nil)
+        if download.waiting.isEmpty {
+            running[url] = nil
+            download.task?.cancel()
+        }
     }
 }
 

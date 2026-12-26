@@ -26,6 +26,33 @@ struct ServerSignInTests {
         }
     }
 
+    /// With HTTPS set for the server every artwork URL is https, so the
+    /// request carries the login and uses the server's certificate rule.
+    @Test func artworkURLs_followTheServerScheme() throws {
+        try withLogin {
+            let settings = SettingsManager.shared
+            func urls() -> [URL?] {
+                [LMSArtworkURL.cover(coverID: "abc", fallbackID: nil, settings: settings),
+                 LMSArtworkURL.materialPlaylist(name: "Road trip", settings: settings),
+                 LMSArtworkURL.maiArtist(id: "12", settings: settings),
+                 LMSArtworkURL.favoriteIcon("/imageproxy/https%3A%2F%2Fexample.com%2Fa.png/image.png", settings: settings)]
+            }
+            #expect(urls().map { $0?.absoluteString } == [
+                "http://192.0.2.10:9002/music/abc/cover_200x200_o.jpg",
+                "http://192.0.2.10:9002/material/playlists/Road%20trip",
+                "http://192.0.2.10:9002/imageproxy/mai/artist/12/image_200x200_o.png",
+                "http://192.0.2.10:9002/imageproxy/https%3A%2F%2Fexample.com%2Fa.png/image.png"])
+            settings.serverWebUseHTTPS = true
+            for url in urls() {
+                let url = try #require(url)
+                #expect(url.scheme == "https")
+                #expect(url.host == "192.0.2.10")
+                #expect(url.port == 9002)
+                #expect(ArtworkRequest(url: url).request.value(forHTTPHeaderField: "Authorization") != nil)
+            }
+        }
+    }
+
     /// The login header goes to the active LMS server only, read from the
     /// shared settings (bd 92bz.1: scheme, host and port must all match).
     @Test func artworkRequest_authorizationOnlyForActiveServer() throws {
