@@ -14,9 +14,9 @@ enum LoadingWatchdog {
     static let freshLoadAfter = 20
     /// Give up: show the can't-connect screen (its buttons, the saved-music offer).
     static let giveUpAfter = 60
-    /// The can't-connect screen stays this long before a connection that was
-    /// already up brings Material back by itself (Settings acts at once).
-    static let retryAfter: TimeInterval = 30
+    /// The can't-connect screen stays this long, to be read, before a connection
+    /// that was already up brings Material back by itself (Settings acts at once).
+    static let retryAfter: TimeInterval = 10
 
     /// With the player connection live: is Material worth another try? At once
     /// when the connection is newer than the failure (the server came back).

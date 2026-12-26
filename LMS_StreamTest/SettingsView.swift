@@ -1473,7 +1473,7 @@ struct ConnectionTestSheet: View {
         case .mixed:
             return isPrimaryFail ? "Primary failed" : "Backup failed"
         case .allRed:
-            return hasBackup ? "Neither reachable" : "Connection Failed"
+            return hasBackup ? "Both servers failed" : "Connection Failed"
         }
     }
 
@@ -1595,10 +1595,12 @@ struct ConnectionTestSheet: View {
         switch (kind, result) {
         case (_, .success):
             return .init(name: label, status: .success, message: "Connected")
-        case (.web, .webPortFailure(let e)), (.web, .unreachable(let e)):
+        case (.web, .webPortFailure):
+            return .init(name: label, status: .failure, message: "Failed")
+        case (.web, .unreachable(let e)):
             return .init(name: label, status: .failure, message: e)
         case (.slim, .webPortFailure), (.slim, .unreachable):
-            return .init(name: label, status: .testing, message: "Skipped")
+            return .init(name: label, status: .skipped, message: "Skipped")
         case (.web, .slimProtoPortFailure):
             return .init(name: label, status: .success, message: "Connected")
         case (.slim, .slimProtoPortFailure(let e)):
@@ -1621,6 +1623,7 @@ struct ConnectionTestSheet: View {
     private func statusWord(_ s: ConnectionTestView.TestDetail.Status) -> String {
         switch s {
         case .testing: return "testing"
+        case .skipped: return "skipped"
         case .success: return "connected"
         case .failure: return "failed"
         }
@@ -1635,7 +1638,7 @@ struct ConnectionTestSheet: View {
         case .allGreen where !hasBackup:
             return "Connection successful. Your LMS server is reachable and ready for streaming."
         case .allGreen:
-            return "Both servers reachable. Failover is ready if your primary becomes unavailable."
+            return Self.bothReachable(automaticFailover: automaticFailover)
         case .mixed where isPrimaryFail:
             return "Primary: \(fallbackErrorMessage(primary?.result))\n\n\(Self.backupStatus(primaryIsActive: primaryIsActive, automaticFailover: automaticFailover))"
         case .mixed:
@@ -1643,14 +1646,20 @@ struct ConnectionTestSheet: View {
         case .allRed where !hasBackup:
             return fallbackErrorMessage(primary?.result)
         case .allRed:
-            if case .networkError = primary?.result {
-                return "iPhone is offline. Reconnect to Wi-Fi or cellular to test."
+            if case .networkError(let message) = primary?.result {
+                return message
             }
             if case .unreachable = primary?.result, case .unreachable = backup?.result {
                 return "Neither server is reachable. Check your network, VPN, or server addresses. If using a 10.x network, verify Local Network permission in iOS Settings."
             }
             return "Primary: \(fallbackErrorMessage(primary?.result))\n\nBackup: \(fallbackErrorMessage(backup?.result))"
         }
+    }
+
+    static func bothReachable(automaticFailover: Bool) -> String {
+        automaticFailover
+            ? "Both servers reachable. LyrPlay switches to the other one if yours becomes unavailable."
+            : "Both servers reachable. Automatic Failover is off: use Switch to change servers."
     }
 
     /// What the app does now that the primary failed the test and the backup
@@ -1670,10 +1679,8 @@ struct ConnectionTestSheet: View {
         switch result {
         case .success:
             return ""
-        case .webPortFailure(let error) where error.contains("401"):
-            return "The server asked for a password. Check the username and password."
-        case .webPortFailure:
-            return "Something answered, but it does not look like LMS. Check the address, the web port and Use HTTPS."
+        case .webPortFailure(let failure):
+            return failure.message
         case .slimProtoPortFailure:
             return "Web interface is accessible but streaming protocol failed. Check if SlimProto is enabled in LMS."
         case .invalidHost:

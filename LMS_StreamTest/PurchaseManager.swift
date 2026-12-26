@@ -61,7 +61,9 @@ class PurchaseManager: ObservableObject {
     // MARK: - Product Loading
 
     /// Load products from App Store Connect
-    func loadProducts() async {
+    /// - Returns: Why it failed, for the purchase that needed them
+    @discardableResult
+    func loadProducts() async -> Error? {
         do {
             let productIDs = ProductID.allCases.map { $0.rawValue }
             let storeProducts = try await Product.products(for: productIDs)
@@ -77,14 +79,15 @@ class PurchaseManager: ObservableObject {
             #else
             os_log(.info, log: logger, "📦 Loaded %d products from App Store", storeProducts.count)
             #endif
+            return nil
 
         } catch {
             #if DEBUG
             os_log(.debug, log: logger, "ℹ️ Product loading skipped (expected in debug without StoreKit config)")
             #else
             os_log(.error, log: logger, "❌ Failed to load products: %{public}s", error.localizedDescription)
-            self.purchaseError = error
             #endif
+            return error
         }
     }
 
@@ -114,11 +117,12 @@ class PurchaseManager: ObservableObject {
             isPurchasing = false
         }
 
+        var loadError: Error?
         if !products.contains(where: { $0.id == productID.rawValue }) {
-            await loadProducts()
+            loadError = await loadProducts()
         }
         guard let product = products.first(where: { $0.id == productID.rawValue }) else {
-            if purchaseError == nil { purchaseError = ProductUnavailable() }
+            purchaseError = loadError ?? ProductUnavailable()
             #if DEBUG
             os_log(.debug, log: logger, "ℹ️ Product not found (expected in debug without StoreKit config): %{public}s", productID.rawValue)
             #else
@@ -179,10 +183,11 @@ class PurchaseManager: ObservableObject {
 
         do {
             try await AppStore.sync()
-            await updatePurchasedProducts()
+            let found = await updatePurchasedProducts()
+            if let error = found.unverified { throw error }
 
-            os_log(.info, log: logger, "✅ Restore complete - %d products owned", purchasedProductIDs.count)
-            return purchasedProductIDs.isEmpty ? .nothingToRestore : .restored
+            os_log(.info, log: logger, "✅ Restore complete - %d products owned", found.owned.count)
+            return found.owned.isEmpty ? .nothingToRestore : .restored
 
         } catch StoreKitError.userCancelled {
             os_log(.info, log: logger, "Restore cancelled")
@@ -213,21 +218,30 @@ class PurchaseManager: ObservableObject {
         }
     }
 
+    /// What the App Store lists as bought. A purchase that can't be verified
+    /// unlocks nothing, and locks nothing that was unlocked before.
+    nonisolated static func entitlements(_ listed: [(productID: String, error: Error?)],
+                                         unlocked: Set<String>) -> (owned: Set<String>, unverified: Error?) {
+        let owned = listed.filter { $0.error == nil || unlocked.contains($0.productID) }.map(\.productID)
+        return (Set(owned), listed.compactMap(\.error).first)
+    }
+
     /// Update the list of purchased products
-    private func updatePurchasedProducts() async {
-        var purchased: Set<String> = []
+    @discardableResult
+    private func updatePurchasedProducts() async -> (owned: Set<String>, unverified: Error?) {
+        var listed: [(productID: String, error: Error?)] = []
 
         for await result in Transaction.currentEntitlements {
-            do {
-                let transaction = try checkVerified(result)
-
-                // Add to purchased set
-                purchased.insert(transaction.productID)
-
-            } catch {
+            switch result {
+            case .verified(let transaction):
+                listed.append((transaction.productID, nil))
+            case .unverified(let transaction, let error):
+                listed.append((transaction.productID, error))
                 os_log(.error, log: logger, "❌ Failed to verify entitlement: %{public}s", error.localizedDescription)
             }
         }
+        let found = Self.entitlements(listed, unlocked: purchasedProductIDs)
+        var purchased = found.owned
 
         #if DEBUG || TESTFLIGHT
         // In debug/testflight mode, preserve simulated purchases
@@ -241,6 +255,7 @@ class PurchaseManager: ObservableObject {
         self.purchasedProductIDs = purchased
 
         os_log(.debug, log: logger, "📊 Updated purchases: %{public}s", purchased.joined(separator: ", "))
+        return found
     }
 
     // MARK: - Transaction Verification

@@ -422,6 +422,7 @@ struct ConnectionTestView: View {
             case testing
             case success
             case failure
+            case skipped
         }
     }
 
@@ -568,10 +569,15 @@ struct ConnectionTestView: View {
                 TestDetail(name: web, status: .success, message: "Connected"),
                 TestDetail(name: slim, status: .success, message: "Connected")
             ]
-        case .webPortFailure(let error), .unreachable(let error):
+        case .webPortFailure:
+            testDetails = [
+                TestDetail(name: web, status: .failure, message: "Failed"),
+                TestDetail(name: slim, status: .skipped, message: "Skipped")
+            ]
+        case .unreachable(let error):
             testDetails = [
                 TestDetail(name: web, status: .failure, message: error),
-                TestDetail(name: slim, status: .testing, message: "Skipped")
+                TestDetail(name: slim, status: .skipped, message: "Skipped")
             ]
         case .slimProtoPortFailure(let error):
             testDetails = [
@@ -593,10 +599,8 @@ struct ConnectionTestView: View {
 
     private func errorMessage(for result: SettingsManager.ConnectionTestResult) -> String {
         switch result {
-        case .webPortFailure(let error) where error.contains("401"):
-            return "The server asked for a password. Go back and check the username and password."
-        case .webPortFailure:
-            return "Something answered, but it does not look like LMS. Check the address, the web port and Use HTTPS."
+        case .webPortFailure(let failure):
+            return failure.message
         case .slimProtoPortFailure:
             return "The web interface answered, but the player port did not. Check the player port, and that nothing blocks it."
         case .invalidHost:
@@ -647,6 +651,11 @@ struct TestDetailRow: View {
             Image(systemName: "xmark.circle.fill")
                 .foregroundColor(.red)
                 .font(.title2)
+        case .skipped:
+            Image(systemName: "minus.circle")
+                .foregroundColor(.gray)
+                .font(.title2)
+                .accessibilityHidden(true)
         }
     }
 }

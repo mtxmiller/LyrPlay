@@ -9,4 +9,9 @@ struct ConnectionTestSummaryTests {
         #expect(text.contains("still uses the primary"))
         #expect(text.contains("Automatic Failover is off") == !automaticFailover)
     }
+
+    @Test func aSwitchIsPromisedOnlyWithAutomaticFailoverOn() {
+        #expect(ConnectionTestSheet.bothReachable(automaticFailover: true).contains("LyrPlay switches"))
+        #expect(!ConnectionTestSheet.bothReachable(automaticFailover: false).contains("LyrPlay switches"))
+    }
 }

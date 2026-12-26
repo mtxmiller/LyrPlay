@@ -878,15 +878,6 @@ struct ContentView: View {
             .padding(.horizontal, 40)
         }
         .padding()
-        .task(id: hasConnectionError) {
-            // Auto-show settings after 10 seconds, but not while the app
-            // is in the background: the user would come back to Settings
-            // instead of the error. The Open Settings button stays.
-            guard hasConnectionError, (try? await Task.sleep(nanoseconds: 10_000_000_000)) != nil else { return }
-            if !showingSettings && !showingOfflinePlayer && !isAppInBackground {
-                showingSettings = true
-            }
-        }
     }
 
     // Error message helpers for serverErrorView

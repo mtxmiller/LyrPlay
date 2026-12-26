@@ -243,14 +243,17 @@ struct ManualServerEntryView: View {
             os_log(.info, log: logger, "%{public}s:%ld requires sign-in", host, port)
             signInTarget = ServerSignInTarget(host: host, port: port, slimPort: slimPort)
 
-        case .webPortFailure:
-            errorMessage = "\(host):\(port) answered, but it doesn't look like LMS."
+        case .webPortFailure(.notLMS):
+            errorMessage = String(localized: "\(host):\(String(port)) answered, but it doesn't look like LMS.")
+
+        case .webPortFailure(let failure):
+            errorMessage = failure.message
 
         case .slimProtoPortFailure:
-            errorMessage = "\(host) answered on the web port, but the player port (\(slimPort)) didn't. Make sure LMS is fully running."
+            errorMessage = String(localized: "\(host) answered on the web port, but the player port (\(String(slimPort))) didn't. Make sure LMS is fully running.")
 
         case .networkError, .unreachable:
-            errorMessage = "Couldn't reach \(host):\(port). Check the address and that LMS is on the same network."
+            errorMessage = String(localized: "Couldn't reach \(host):\(String(port)). Check the address and that LMS is on the same network.")
 
         case .invalidHost(let msg):
             errorMessage = msg

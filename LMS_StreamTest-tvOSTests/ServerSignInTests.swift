@@ -9,9 +9,9 @@ import Foundation
 struct ServerSignInTests {
 
     @Test func needsSignIn_onlyFor401() {
-        #expect(ServerSetup.needsSignIn(.webPortFailure("HTTP Error 401")))
-        #expect(!ServerSetup.needsSignIn(.webPortFailure("HTTP Error 404")))
-        #expect(!ServerSetup.needsSignIn(.webPortFailure("HTTP connection failed: bad response")))
+        #expect(ServerSetup.needsSignIn(.webPortFailure(.status(401))))
+        #expect(!ServerSetup.needsSignIn(.webPortFailure(.status(404))))
+        #expect(!ServerSetup.needsSignIn(.webPortFailure(.notLMS)))
         #expect(!ServerSetup.needsSignIn(.slimProtoPortFailure("refused")))
         #expect(!ServerSetup.needsSignIn(.success))
         #expect(!ServerSetup.needsSignIn(.unreachable("The request timed out.")))

@@ -95,6 +95,33 @@ final class OpenAfterCarPlayTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 5) { self.slim.connectionCount > before && coordinator.isConnected })
     }
 
+    /// The web interface answers 502 for a few seconds; the player connection stays up.
+    func testAShortWebFailureEndsByItselfWithoutOpeningSettings() throws {
+        let web = try WebServer()
+        defer { web.stop() }
+        web.respond { $0.isEmpty ? (502, "") : nil }   // the page; JSON-RPC requests have a body
+        settings.serverWebPort = web.port
+        let coordinator = connectedCoordinator()
+        let alive = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
+            self.slim.send(Data([0, 9]) + Data("vers9.0.0".utf8), thenClose: false)
+        }
+        defer { alive.invalidate() }
+        alive.fire()
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.connectionIsLive }, "precondition: the connection is live")
+        let start = web.requestCount
+        try openThePhoneScreen()
+        XCTAssertTrue(runMain(upTo: 5) { web.requests(since: start).contains("") }, "precondition: the page is asked for")
+        runMain(upTo: 5) { false }
+        web.respond { _ in nil }
+        let recovered = web.requestCount
+        var settingsOpened = false
+        XCTAssertTrue(runMain(upTo: 15) {
+            settingsOpened = settingsOpened || self.window?.rootViewController?.presentedViewController != nil
+            return web.requests(since: recovered).contains("")
+        }, "Material was not loaded again")
+        XCTAssertFalse(settingsOpened, "Settings opened by itself")
+    }
+
     /// A song whose stream was lost is asked for again (`status`, then
     /// `time +0`). The phone screen opens between the two.
     func testOpeningThePhoneScreenKeepsAStreamReRequest() throws {

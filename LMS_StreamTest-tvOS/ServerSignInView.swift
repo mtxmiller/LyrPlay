@@ -14,7 +14,7 @@ enum ServerSetup {
     /// LMS answers 401 on the web port when Settings › Advanced › Security
     /// password protection is on. Same check as iOS onboarding.
     static func needsSignIn(_ result: SettingsManager.ConnectionTestResult) -> Bool {
-        if case .webPortFailure(let error) = result { return error.contains("401") }
+        if case .webPortFailure(.status(401)) = result { return true }
         return false
     }
 
@@ -232,17 +232,20 @@ struct ServerSignInView: View {
                                settings: settings, onComplete: onComplete)
 
         case _ where ServerSetup.needsSignIn(result):
-            errorMessage = "Wrong username or password."
+            errorMessage = String(localized: "Wrong username or password.")
             focusedField = .password
 
-        case .webPortFailure:
-            errorMessage = "\(host):\(target.port) answered, but it doesn't look like LMS."
+        case .webPortFailure(.notLMS):
+            errorMessage = String(localized: "\(host):\(String(target.port)) answered, but it doesn't look like LMS.")
+
+        case .webPortFailure(let failure):
+            errorMessage = failure.message
 
         case .slimProtoPortFailure:
-            errorMessage = "\(host) answered on the web port, but the player port (\(target.slimPort)) didn't. Make sure LMS is fully running."
+            errorMessage = String(localized: "\(host) answered on the web port, but the player port (\(String(target.slimPort))) didn't. Make sure LMS is fully running.")
 
         case .networkError, .unreachable:
-            errorMessage = "Couldn't reach \(host):\(target.port). Check that LMS is running."
+            errorMessage = String(localized: "Couldn't reach \(host):\(String(target.port)). Check that LMS is running.")
 
         case .invalidHost(let msg):
             errorMessage = msg

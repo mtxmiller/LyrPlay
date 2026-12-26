@@ -1685,6 +1685,146 @@
           }
         }
       }
+    },
+    "The server asked for a password. Check the username and password." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server verlangt ein Passwort. Prüfe Benutzername und Passwort."
+          }
+        }
+      }
+    },
+    "The server answered with error %@. Try again in a moment." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server hat mit Fehler %@ geantwortet. Versuche es gleich noch einmal."
+          }
+        }
+      }
+    },
+    "The server answered with error %@. Check the address, the web port and the HTTPS setting." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server hat mit Fehler %@ geantwortet. Prüfe die Adresse, den Web-Port und die HTTPS-Einstellung."
+          }
+        }
+      }
+    },
+    "The server's certificate is not trusted." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dem Zertifikat des Servers wird nicht vertraut."
+          }
+        }
+      }
+    },
+    "The secure connection failed. Check the web port and the HTTPS setting." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die sichere Verbindung ist fehlgeschlagen. Prüfe den Web-Port und die HTTPS-Einstellung."
+          }
+        }
+      }
+    },
+    "Something answered, but it does not look like LMS. Check the address, the web port and the HTTPS setting." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Etwas hat geantwortet, aber es sieht nicht nach LMS aus. Prüfe die Adresse, den Web-Port und die HTTPS-Einstellung."
+          }
+        }
+      }
+    },
+    "Host address cannot be empty" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Serveradresse darf nicht leer sein"
+          }
+        }
+      }
+    },
+    "Ports must be between 1 and 65535" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ports müssen zwischen 1 und 65535 liegen"
+          }
+        }
+      }
+    },
+    "Enter only an IP address or host name, without http://, a port or spaces. Ports are set separately." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gib nur eine IP-Adresse oder einen Hostnamen ein, ohne http://, Port oder Leerzeichen. Ports stellst du getrennt ein."
+          }
+        }
+      }
+    },
+    "Wrong username or password." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Benutzername oder Passwort ist falsch."
+          }
+        }
+      }
+    },
+    "%@:%@ answered, but it doesn't look like LMS." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@:%2$@ hat geantwortet, sieht aber nicht nach LMS aus."
+          }
+        }
+      }
+    },
+    "%@ answered on the web port, but the player port (%@) didn't. Make sure LMS is fully running." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ hat auf dem Web-Port geantwortet, aber nicht auf dem Player-Port (%2$@). Stelle sicher, dass LMS vollständig läuft."
+          }
+        }
+      }
+    },
+    "Couldn't reach %@:%@. Check that LMS is running." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@:%2$@ ist nicht erreichbar. Prüfe, ob LMS läuft."
+          }
+        }
+      }
+    },
+    "Couldn't reach %@:%@. Check the address and that LMS is on the same network." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@:%2$@ ist nicht erreichbar. Prüfe die Adresse und ob LMS im selben Netzwerk ist."
+          }
+        }
+      }
     }
   },
   "version" : "1.1"

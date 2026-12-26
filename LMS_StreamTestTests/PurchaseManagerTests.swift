@@ -25,6 +25,16 @@ final class PurchaseManagerTests: XCTestCase {
         store.disableDialogs = true
     }
 
+    /// A store without products: what a failed first load leaves behind.
+    private func emptyStore() throws -> URL {
+        var empty = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any])
+        empty["products"] = []
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Empty.storekit")
+        try JSONSerialization.data(withJSONObject: empty).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
     override func tearDown() async throws {
         store.clearTransactions()
         manager.resetPurchases()
@@ -32,13 +42,7 @@ final class PurchaseManagerTests: XCTestCase {
     }
 
     func testBuyingLoadsTheProductAgainAndSaysWhyWhenItCannot() async throws {
-        // A store without products: what a failed first load leaves behind.
-        var empty = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any])
-        empty["products"] = []
-        let emptyConfig = FileManager.default.temporaryDirectory.appendingPathComponent("Empty.storekit")
-        try JSONSerialization.data(withJSONObject: empty).write(to: emptyConfig)
-        defer { try? FileManager.default.removeItem(at: emptyConfig) }
-        try open(emptyConfig)
+        try open(emptyStore())
         await manager.loadProducts()
         XCTAssertNil(manager.iconPackProduct, "precondition: no product")
 
@@ -50,6 +54,40 @@ final class PurchaseManagerTests: XCTestCase {
         let bought = await manager.purchase(.iconPack)
         XCTAssertTrue(bought)
         XCTAssertTrue(manager.hasIconPack)
+    }
+
+    /// The product list also loads in the background (launch, Settings).
+    func testOnlyAPurchaseReportsAFailedProductLoad() async throws {
+        guard #available(iOS 17.0, *) else { return }
+        try open(emptyStore())
+        await manager.loadProducts()
+        XCTAssertNil(manager.iconPackProduct, "precondition: no product")
+        try await store.setSimulatedError(.generic(.networkError(URLError(.notConnectedToInternet))), forAPI: .loadProducts)
+        await manager.loadProducts()
+        XCTAssertNil(manager.purchaseError, "a background load reported an error")
+
+        let bought = await manager.purchase(.iconPack)
+        XCTAssertFalse(bought)
+        guard case StoreKitError.networkError? = manager.purchaseError else {
+            return XCTFail("\(String(describing: manager.purchaseError))")
+        }
+    }
+
+    func testRestoreFailsWhenThePurchaseCannotBeVerified() async throws {
+        guard #available(iOS 17.0, *) else { return }
+        try await store.buyProduct(identifier: PurchaseManager.ProductID.iconPack.rawValue)
+        try await store.setSimulatedError(.verification(.invalidSignature), forAPI: .verification)
+        let result = await manager.restorePurchases()
+        guard case .failed = result else { return XCTFail("\(result)") }
+    }
+
+    /// Debug builds keep every unlocked product, so this asks the rule itself.
+    func testAVerificationErrorLocksNothingAndUnlocksNothing() {
+        let unverified: [(productID: String, error: Error?)] = [("pack", URLError(.unknown))]
+        XCTAssertEqual(PurchaseManager.entitlements(unverified, unlocked: ["pack"]).owned, ["pack"])
+        XCTAssertEqual(PurchaseManager.entitlements(unverified, unlocked: []).owned, [])
+        XCTAssertNotNil(PurchaseManager.entitlements(unverified, unlocked: ["pack"]).unverified)
+        XCTAssertEqual(PurchaseManager.entitlements([], unlocked: ["pack"]).owned, [], "a refund locks it")
     }
 
     func testRestoreSaysWhatHappened() async throws {
