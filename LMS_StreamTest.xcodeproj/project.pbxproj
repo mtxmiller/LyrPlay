@@ -504,6 +504,9 @@
 				en,
 				Base,
 				de,
+				fr,
+				it,
+				nl,
 			);
 			mainGroup = 6B9C4D452DEB81F500D22FD6;
 			minimizedProjectReferenceProxies = 1;

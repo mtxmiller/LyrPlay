@@ -6,6 +6,8 @@ import os.log
 @objc(CarPlaySceneDelegate)
 class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPNowPlayingTemplateObserver, CPInterfaceControllerDelegate {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "CarPlay")
+    /// Counts in texts without a thousands separator.
+    private static let plainNumbers = Locale(identifier: "en_US_POSIX")
     var interfaceController: CPInterfaceController?
     private var browseTemplate: CPListTemplate?
     /// The Up Next list currently shown, so a late jump reply only pops that screen.
@@ -542,7 +544,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     private func displayPlaylists(_ playlists: [Playlist], server: String, from: CPTemplate? = nil) {
-        showPagedList(title: "Playlists", server: server, emptyText: "No playlists", from: from) { [weak self] offset, limit, done in
+        showPagedList(title: String(localized: "Playlists"), server: server, emptyText: String(localized: "No playlists"), from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             let page = playlists.dropFirst(offset).prefix(limit)
             let items = page.map { playlist -> CPListItem in
@@ -573,7 +575,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         guard isStillOn(server, title: playlist.name, replacing: interfaceController?.topTemplate),
               let numericId = playlist.originalNumericId else { return }
         guard let coordinator = AudioManager.shared.slimClient else {
-            showErrorMessage("No connection to LMS server")
+            showErrorMessage(String(localized: "No connection to LMS server"))
             return
         }
 
@@ -597,7 +599,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     self.pushNowPlayingTemplate()
                 } else {
                     os_log(.error, log: self.logger, "❌ Failed to load playlist")
-                    self.showErrorMessage("Failed to load playlist. Please check connection and try again.")
+                    self.showErrorMessage(String(localized: "Failed to load playlist. Please check connection and try again."))
                 }
             }
         }
@@ -609,8 +611,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         let leading: () -> [CPListSection] = { [weak self] in
             if isEmpty { return [] }
             let playAllItem = CPListItem(
-                text: "Play All",
-                detailText: "Play entire playlist",
+                text: String(localized: "Play All"),
+                detailText: String(localized: "Play entire playlist"),
                 image: nil,
                 accessoryImage: nil,
                 accessoryType: .disclosureIndicator
@@ -623,7 +625,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         showPagedList(title: playlist.name, server: server, leadingSections: leading,
-                      emptyText: "No tracks") { [weak self] offset, limit, done in
+                      emptyText: String(localized: "No tracks")) { [weak self] offset, limit, done in
             guard let self = self else { return }
             self.fetchPlaylistTracks(playlist: playlist, offset: offset, limit: limit) { [weak self] tracks, total in
                 guard let self = self else { return }
@@ -719,7 +721,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             let tracksToShow = Array(playlistLoop.prefix(15))
 
             for (index, trackData) in tracksToShow.enumerated() {
-                let title = trackData["title"] as? String ?? "Unknown Track"
+                let title = trackData["title"] as? String ?? String(localized: "Unknown Track")
                 let artist = trackData["artist"] as? String
                 let duration = SlimProtoCoordinator.durationValue(trackData["duration"])
                 let playlistIndex = trackData["playlist index"] as? Int
@@ -787,8 +789,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         // Show message if no tracks
         if queueItems.isEmpty {
             let emptyItem = CPListItem(
-                text: "No Tracks",
-                detailText: "Queue is empty",
+                text: String(localized: "No Tracks"),
+                detailText: String(localized: "Queue is empty"),
                 image: nil,
                 accessoryImage: nil,
                 accessoryType: .none
@@ -797,7 +799,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         let upNextTemplate = CPListTemplate(
-            title: "Up Next (\(currentIndex + 1)/\(totalTracks))",
+            title: String(localized: "Up Next (\(String(currentIndex + 1))/\(String(totalTracks)))"),
             sections: [CPListSection(items: queueItems)]
         )
 
@@ -1172,12 +1174,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// or the folder name when drilling. Folders get a disclosure chevron and
     /// drill; everything else plays on tap. Artwork loads async and fills rows
     /// in after the push (capped — see below).
-    func displayFavorites(_ favorites: [FavoriteItem], title: String = "Favorites", from: CPTemplate? = nil) {
+    func displayFavorites(_ favorites: [FavoriteItem], title: String = String(localized: "Favorites"), from: CPTemplate? = nil) {
         // Empty list: show an explicit row, not a blank template.
         guard !favorites.isEmpty else {
             let emptyItem = CPListItem(
-                text: "No favorites",
-                detailText: "Add favorites in LyrPlay to see them here",
+                text: String(localized: "No favorites"),
+                detailText: String(localized: "Add favorites in LyrPlay to see them here"),
                 image: nil,
                 accessoryImage: nil,
                 accessoryType: .none
@@ -1203,7 +1205,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             let favoriteItems = page.map { favorite -> CPListItem in
                 let item = CPListItem(
                     text: favorite.name,
-                    detailText: favorite.isFolder ? "Folder" : nil,
+                    detailText: favorite.isFolder ? String(localized: "Folder") : nil,
                     image: placeholder,
                     accessoryImage: nil,
                     accessoryType: favorite.isFolder ? .disclosureIndicator : .none
@@ -1236,7 +1238,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         guard let coordinator = AudioManager.shared.slimClient else {
             os_log(.error, log: logger, "❌ No coordinator available to play favorite")
-            showErrorMessage("No connection to LMS server")
+            showErrorMessage(String(localized: "No connection to LMS server"))
             return
         }
 
@@ -1268,8 +1270,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                               replaceAtCap: true) != .refuse else {
             // Present modally — a push here would itself exceed the cap and crash
             let alert = CPAlertTemplate(
-                titleVariants: ["Can’t open this folder right now — try again"],
-                actions: [CPAlertAction(title: "OK", style: .default) { [weak self] _ in
+                titleVariants: [String(localized: "Can’t open this folder right now — try again")],
+                actions: [CPAlertAction(title: String(localized: "OK"), style: .default) { [weak self] _ in
                     self?.interfaceController?.dismissTemplate(animated: true, completion: nil)
                 }]
             )
@@ -1288,7 +1290,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
     private func showErrorMessage(_ message: String) {
         let errorItem = CPListItem(
-            text: "Error",
+            text: String(localized: "Error"),
             detailText: message,
             image: nil,
             accessoryImage: nil,
@@ -1311,8 +1313,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Resume button - still available even when disconnected
         let resumeItem = CPListItem(
-            text: "▶︎ Resume Playback",
-            detailText: "Start or resume from saved position",
+            text: String(localized: "▶︎ Resume Playback"),
+            detailText: String(localized: "Start or resume from saved position"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .none
@@ -1325,8 +1327,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Connection error item with retry action
         let errorItem = CPListItem(
-            text: "⚠️ Cannot Connect to Server",
-            detailText: "Check network connection and server status",
+            text: String(localized: "⚠️ Cannot Connect to Server"),
+            detailText: String(localized: "Check network connection and server status"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .none
@@ -1334,8 +1336,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Retry button
         let retryItem = CPListItem(
-            text: "🔄 Retry Connection",
-            detailText: "Attempt to reconnect to LMS server",
+            text: String(localized: "🔄 Retry Connection"),
+            detailText: String(localized: "Attempt to reconnect to LMS server"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .disclosureIndicator
@@ -1379,8 +1381,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Show loading state while reconnecting
         let loadingItem = CPListItem(
-            text: "Connecting...",
-            detailText: "Attempting to connect to LMS server",
+            text: String(localized: "Connecting..."),
+            detailText: String(localized: "Attempting to connect to LMS server"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .none
@@ -1463,7 +1465,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = false
                     return
                 }
-                let name = (current["artist"] as? String) ?? "Artist"
+                let name = (current["artist"] as? String) ?? String(localized: "Artist", comment: "Title of a list of albums when the artist has no name")
                 let artist = Artist(id: artistID, name: name, albumCount: nil)
 
                 guard let interfaceController = self.interfaceController else { return }
@@ -1519,8 +1521,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func buildImmediateHomeTemplate() -> CPListTemplate {
         // Resume Playback item - always available immediately
         let resumeItem = CPListItem(
-            text: "▶︎ Resume Playback",
-            detailText: "Start or resume from saved position",
+            text: String(localized: "▶︎ Resume Playback"),
+            detailText: String(localized: "Start or resume from saved position"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .none
@@ -1533,8 +1535,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Loading indicator item
         let loadingItem = CPListItem(
-            text: "Loading...",
-            detailText: "Fetching music library",
+            text: String(localized: "Loading..."),
+            detailText: String(localized: "Fetching music library"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .none
@@ -1603,7 +1605,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             guard let self = self else { return }
             // Home keeps its rows (same server) and the stack is left alone.
             os_log(.error, log: self.logger, "⚠️ Home refresh got no data - keeping the current rows")
-            self.homeRefreshItem?.setDetailText("Couldn't refresh. Tap to try again")
+            self.homeRefreshItem?.setDetailText(String(localized: "Couldn't refresh. Tap to try again"))
         }
         loader.onServerChanged = { [weak self] in
             guard let self = self, self.interfaceController != nil else { return }
@@ -1641,8 +1643,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Item 1: Resume Playback (always first)
         let resumeItem = CPListItem(
-            text: "▶︎ Resume Playback",
-            detailText: "Start or resume from saved position",
+            text: String(localized: "▶︎ Resume Playback"),
+            detailText: String(localized: "Start or resume from saved position"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .none
@@ -1655,14 +1657,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         items.append(resumeItem)
 
         // Add New Music row if we have albums
-        let newMusicRow = buildAlbumImageRow(cachedNewMusic, title: "New Music", server: cachedHomeServer)
+        let newMusicRow = buildAlbumImageRow(cachedNewMusic, title: String(localized: "New Music"), isNewMusic: true, server: cachedHomeServer)
         homeNewMusicRow = newMusicRow
         if let newMusicRow = newMusicRow {
             items.append(newMusicRow)
         }
 
         // Add Random Releases row if we have albums
-        let randomRow = buildAlbumImageRow(cachedRandomReleases, title: "Random Releases", server: cachedHomeServer)
+        let randomRow = buildAlbumImageRow(cachedRandomReleases, title: String(localized: "Random Releases"), isNewMusic: false, server: cachedHomeServer)
         homeRandomReleasesRow = randomRow
         if let randomRow = randomRow {
             items.append(randomRow)
@@ -1673,8 +1675,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         // !isAudio) drill recursively into their children (guarded by CarPlay's
         // template-depth cap). Album browse-then-play is out of scope by design.
         let favoritesItem = CPListItem(
-            text: "Favorites",
-            detailText: "Your saved favorites",
+            text: String(localized: "Favorites"),
+            detailText: String(localized: "Your saved favorites"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .disclosureIndicator
@@ -1687,8 +1689,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Add Browse Artists item (alphabetical)
         let browseArtistsItem = CPListItem(
-            text: "Artists",
-            detailText: "Browse artists A–Z",
+            text: String(localized: "Artists"),
+            detailText: String(localized: "Browse artists A–Z"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .disclosureIndicator
@@ -1701,8 +1703,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Add Playlists item (navigates to full playlist list)
         let playlistsItem = CPListItem(
-            text: "Playlists",
-            detailText: "\(cachedPlaylists.count) playlists",
+            text: String(localized: "Playlists"),
+            detailText: String(localized: "\(cachedPlaylists.count) playlists", locale: Self.plainNumbers),
             image: nil,
             accessoryImage: nil,
             accessoryType: .disclosureIndicator
@@ -1715,8 +1717,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Add Random Artists item
         let randomArtistsItem = CPListItem(
-            text: "Random Artists",
-            detailText: "Discover artists from your library",
+            text: String(localized: "Random Artists"),
+            detailText: String(localized: "Discover artists from your library"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .disclosureIndicator
@@ -1729,8 +1731,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Add Refresh item at bottom
         let refreshItem = CPListItem(
-            text: "Refresh",
-            detailText: "Reload home screen data",
+            text: String(localized: "Refresh"),
+            detailText: String(localized: "Reload home screen data"),
             image: nil,
             accessoryImage: nil,
             accessoryType: .disclosureIndicator
@@ -1824,14 +1826,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             guard let self = self else { return }
 
             // Add New Music row
-            if let newMusicRow = self.buildAlbumImageRow(newMusicAlbums, title: "New Music", server: SettingsManager.shared.serverToken) {
+            if let newMusicRow = self.buildAlbumImageRow(newMusicAlbums, title: "New Music", isNewMusic: true, server: SettingsManager.shared.serverToken) {
                 items.append(newMusicRow)
             }
 
             // Then fetch Random Releases
             self.fetchRandomReleasesWithArtwork { randomAlbums in
                 // Add Random Releases row
-                if let randomRow = self.buildAlbumImageRow(randomAlbums, title: "Random Releases", server: SettingsManager.shared.serverToken) {
+                if let randomRow = self.buildAlbumImageRow(randomAlbums, title: "Random Releases", isNewMusic: false, server: SettingsManager.shared.serverToken) {
                     items.append(randomRow)
                 }
 
@@ -1873,7 +1875,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// `server`: the server the albums were fetched from (`serverToken`).
-    private func buildAlbumImageRow(_ albums: [Album], title: String, server: String?) -> CPListImageRowItem? {
+    private func buildAlbumImageRow(_ albums: [Album], title: String, isNewMusic: Bool, server: String?) -> CPListImageRowItem? {
         guard !albums.isEmpty else { return nil }
 
         // iOS 26 deprecates the image-array initializer and marks updateImages
@@ -1899,9 +1901,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Handler for tapping the title text - show full list
         imageRowItem.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-            if title == "New Music" {
+            if isNewMusic {
                 self?.showFullNewMusicList()
-            } else if title == "Random Releases" {
+            } else {
                 self?.showFullRandomReleasesList()
             }
             completion()
@@ -2164,7 +2166,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
                     let item = CPListItem(
                         text: range.label,
-                        detailText: "\(range.count) artist\(range.count == 1 ? "" : "s")",
+                        detailText: String(localized: "\(range.count) artists", locale: Self.plainNumbers),
                         image: nil,
                         accessoryImage: nil,
                         accessoryType: .disclosureIndicator
@@ -2185,7 +2187,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 if let existing = existing {
                     self.finishReload(existing, sections: sections, limit: maxItems)
                 } else {
-                    let browseTemplate = CPListTemplate(title: "Artists", sections: sections)
+                    let browseTemplate = CPListTemplate(title: String(localized: "Artists"), sections: sections)
                     self.showTemplate(browseTemplate)
                     self.registerRefresh(browseTemplate, limit: maxItems, usesIcons: false) { [weak self] template in
                         self?.showBrowseArtists(into: template)
@@ -2261,7 +2263,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 let remaining = count - pageSize
                 if remaining > 0 {
                     let moreItem = CPListItem(
-                        text: "More (\(remaining) remaining)",
+                        text: String(localized: "More (\(String(remaining)) remaining)"),
                         detailText: nil,
                         image: nil,
                         accessoryImage: nil,
@@ -2299,7 +2301,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// row: a second random page would repeat albums. Each visit reshuffles.
     private func showRandomAlbums() {
         os_log(.info, log: logger, "💿 Fetching random albums for CarPlay")
-        showPagedList(title: "Random Releases", emptyText: "No albums") { [weak self] _, limit, done in
+        showPagedList(title: String(localized: "Random Releases"), emptyText: String(localized: "No albums")) { [weak self] _, limit, done in
             self?.fetchAlbumsPage(sort: "random", offset: 0, limit: limit) { albums, _ in
                 guard let self = self else { return }
                 let items = self.albumListItems(albums) { $0.artist }
@@ -2311,7 +2313,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// Newest albums first, paged with More (GH #147).
     private func showFullNewMusicList() {
         os_log(.info, log: logger, "🆕 Fetching new music for CarPlay")
-        showPagedList(title: "New Music", emptyText: "No albums") { [weak self] offset, limit, done in
+        showPagedList(title: String(localized: "New Music"), emptyText: String(localized: "No albums")) { [weak self] offset, limit, done in
             self?.fetchAlbumsPage(sort: "new", offset: offset, limit: limit) { albums, total in
                 guard let self = self else { return }
                 done(self.albumListItems(albums) { $0.artist }, total)
@@ -2376,7 +2378,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                           let name = albumData["album"] as? String else {
                         return nil
                     }
-                    let artist = albumData["artist"] as? String ?? "Unknown Artist"
+                    let artist = albumData["artist"] as? String ?? String(localized: "Unknown Artist")
                     let artworkTrackId = albumData["artwork_track_id"] as? String
                     return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
                 }
@@ -2422,7 +2424,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             }
 
             let artistsTemplate = CPListTemplate(
-                title: "Random Artists",
+                title: String(localized: "Random Artists"),
                 sections: [CPListSection(items: artistItems)]
             )
 
@@ -2447,7 +2449,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             }
 
             self.showPagedList(title: artist.name, server: server, leadingSections: leading, usesIcons: hitsAvailable,
-                               emptyText: "No albums", replacing: replacing, from: from) { [weak self] offset, limit, done in
+                               emptyText: String(localized: "No albums"), replacing: replacing, from: from) { [weak self] offset, limit, done in
                 guard let self = self else { return }
                 self.fetchArtistAlbums(artistId: artist.id, offset: offset, limit: limit) { [weak self] albums, total in
                     guard let self = self else { return }
@@ -2477,7 +2479,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                server: String = SettingsManager.shared.serverToken,
                                leadingSections: @escaping () -> [CPListSection] = { [] },
                                usesIcons: Bool = false,
-                               emptyText: String = "Nothing here",
+                               emptyText: String = String(localized: "Nothing here"),
                                offset: Int = 0,
                                replacing: CPTemplate? = nil,
                                from: CPTemplate? = nil,
@@ -2538,7 +2540,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             var items: [CPListItem] = shown
             if remaining > 0 && !shown.isEmpty {
                 let moreItem = CPListItem(
-                    text: "More (\(remaining) remaining)",
+                    text: String(localized: "More (\(String(remaining)) remaining)"),
                     detailText: nil,
                     image: nil,
                     accessoryImage: nil,
@@ -2586,7 +2588,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// replace it, and what to call once answered: the row stays busy until then.
     private func showLoadFailure(title: String, replacing: CPTemplate?, from: CPTemplate?,
                                  retry: @escaping (_ failed: CPTemplate?, _ answered: @escaping () -> Void) -> Void) {
-        let item = CPListItem(text: "Couldn't load", detailText: "Tap to try again", image: nil,
+        let item = CPListItem(text: String(localized: "Couldn't load"), detailText: String(localized: "Tap to try again"), image: nil,
                               accessoryImage: nil, accessoryType: .none)
         let template = CPListTemplate(title: title, sections: [CPListSection(items: [item])])
         item.handler = { [weak template] (_: CPSelectableListItem, completion: @escaping () -> Void) in
@@ -2601,7 +2603,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func isStillOn(_ server: String, title: String, replacing: CPTemplate?, from: CPTemplate? = nil) -> Bool {
         if server == SettingsManager.shared.serverToken { return true }
         os_log(.error, log: logger, "↩️ Server changed since %{public}s was opened", title)
-        let item = CPListItem(text: "The server changed", detailText: nil, image: nil,
+        let item = CPListItem(text: String(localized: "The server changed"), detailText: nil, image: nil,
                               accessoryImage: nil, accessoryType: .none)
         showNotice(CPListTemplate(title: title, sections: [CPListSection(items: [item])]), replacing: replacing, from: from)
         return false
@@ -2749,8 +2751,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
     private func hitsItems(for artist: Artist, server: String) -> [CPListItem] {
         let hitsItem = CPListItem(
-            text: "Play Hits",
-            detailText: "This artist's top tracks in your library",
+            text: String(localized: "Play Hits", comment: "Hits: an artist's most popular songs"),
+            detailText: String(localized: "This artist's top tracks in your library"),
             image: listIcon("flame"),
             accessoryImage: nil,
             accessoryType: .none
@@ -2760,8 +2762,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         let similarItem = CPListItem(
-            text: "Play Hits + Similar",
-            detailText: "Top tracks from this artist and similar artists",
+            text: String(localized: "Play Hits + Similar", comment: "Similar: similar artists"),
+            detailText: String(localized: "Top tracks from this artist and similar artists"),
             image: listIcon("person.2.wave.2"),
             accessoryImage: nil,
             accessoryType: .none
@@ -2808,13 +2810,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
                 guard let result = response["result"] as? [String: Any] else {
                     os_log(.error, log: self.logger, "❌ Play Hits failed for %{public}s (no response)", artist.name)
-                    item?.setDetailText("Couldn't build hits. Try again.")
+                    item?.setDetailText(String(localized: "Couldn't build hits. Try again."))
                     return
                 }
                 let count = Self.intValue(result["count"]) ?? 0
                 guard count > 0 else {
                     os_log(.info, log: self.logger, "🔥 No hits in library for %{public}s", artist.name)
-                    item?.setDetailText("No hits found in your library")
+                    item?.setDetailText(String(localized: "No hits found in your library"))
                     return
                 }
 
@@ -2852,7 +2854,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             artistInfoItems(artistID: artist.id, itemID: itemID) { [weak self] items in
                 guard let self = self else { return }
                 guard let items = items else {
-                    fail("no response at step \(step)", detail: "Couldn't build hits. Try again.")
+                    fail("no response at step \(step)", detail: String(localized: "Couldn't build hits. Try again."))
                     return
                 }
 
@@ -2867,9 +2869,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 guard let row = items.first(where: { steps[step](($0["text"] as? String) ?? "") }),
                       let nextID = Self.goItemID(row) else {
                     if step == steps.count - 1 {
-                        fail("no Play all row", detail: "No hits found in your library")
+                        fail("no Play all row", detail: String(localized: "No hits found in your library"))
                     } else {
-                        fail("menu row \(step) not found", detail: "Couldn't find Hits on the server")
+                        fail("menu row \(step) not found", detail: String(localized: "Couldn't find Hits on the server"))
                     }
                     return
                 }
@@ -3055,7 +3057,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                         return nil
                     }
 
-                    let artist = albumData["artist"] as? String ?? "Unknown Artist"
+                    let artist = albumData["artist"] as? String ?? String(localized: "Unknown Artist")
                     let artworkTrackId = albumData["artwork_track_id"] as? String
 
                     return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
@@ -3109,7 +3111,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                   let name = albumData["album"] as? String else {
                 return nil
             }
-            let artist = albumData["artist"] as? String ?? "Unknown Artist"
+            let artist = albumData["artist"] as? String ?? String(localized: "Unknown Artist")
             let artworkTrackId = albumData["artwork_track_id"] as? String
             return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
         }
@@ -3391,7 +3393,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                         trackId = UUID().uuidString
                     }
 
-                    let title = trackData["title"] as? String ?? "Unknown Track"
+                    let title = trackData["title"] as? String ?? String(localized: "Unknown Track")
                     let artist = trackData["artist"] as? String
                     let albumName = trackData["album"] as? String
                     let duration = trackData["duration"] as? Double
@@ -3445,7 +3447,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         let leading: () -> [CPListSection] = { [weak self] in
             guard let self = self, !tracks.isEmpty else { return [] }
             let goToArtistItem = CPListItem(
-                text: "Go to Artist",
+                text: String(localized: "Go to Artist"),
                 detailText: album.artist,
                 image: self.listIcon("music.mic"),
                 accessoryImage: nil,
@@ -3458,7 +3460,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         showPagedList(title: album.name, server: server, leadingSections: leading, usesIcons: true,
-                      emptyText: "No tracks", replacing: replacing, from: from) { [weak self] offset, limit, done in
+                      emptyText: String(localized: "No tracks"), replacing: replacing, from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             // Already in album order (disc, then track) from fetchAlbumTracks.
             let page = Array(tracks.dropFirst(offset).prefix(limit))
@@ -3468,7 +3470,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 // Format detail text with track number if available
                 var detailText = track.artist ?? album.artist
                 if let trackNum = track.trackNumber {
-                    detailText = "Track \(trackNum) • \(detailText)"
+                    detailText = String(localized: "Track \(trackNum) • \(detailText)", comment: "CarPlay row: track number, then artist")
                 }
 
                 // Format duration

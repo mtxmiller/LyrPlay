@@ -574,7 +574,7 @@ struct ContentView: View {
 
                 os_log(.error, log: logger, "[APP-RECOVERY] 🎯 APP OPEN RECOVERY TRIGGERED (connection live: %{public}s)",
                        connectionWasLive ? "yes" : "no")
-                os_log(.error, log: logger, "[APP-RECOVERY] 📊 Audio format: %{public}s", settings.audioFormat.displayName)
+                os_log(.error, log: logger, "[APP-RECOVERY] 📊 Audio format: %{public}s", String(describing: settings.audioFormat))
                 os_log(.error, log: logger, "[APP-RECOVERY] 📊 Current player state: %{public}s", audioManager.getPlayerState())
 
                 // UNIFIED RECOVERY: Set trigger and let slimProtoDidConnect handle recovery (LMS_StreamTest-6lb)
@@ -847,30 +847,30 @@ struct ContentView: View {
 
     // Error message helpers for serverErrorView
     private var errorIcon: String {
-        if let error = loadError, error.contains("Authentication") {
+        if loadError == WebView.authenticationError {
             return "lock.shield"
         }
         return "exclamationmark.triangle"
     }
 
     private var errorColor: Color {
-        if let error = loadError, error.contains("Authentication") {
+        if loadError == WebView.authenticationError {
             return .red
         }
         return .orange
     }
 
     private var errorTitle: String {
-        if let error = loadError, error.contains("Authentication") {
-            return "Authentication Required"
+        if loadError == WebView.authenticationError {
+            return String(localized: "Authentication Required")
         }
-        return "Connection Error"
+        return String(localized: "Connection Error")
     }
 
     private var errorMessage: String {
-        guard let loadError else { return "Check your server configuration and network connection." }
-        if loadError.contains("Authentication") {
-            return "Please check your username and password in settings. Most LMS servers don't require authentication."
+        guard let loadError else { return String(localized: "Check your server configuration and network connection.") }
+        if loadError == WebView.authenticationError {
+            return String(localized: "Please check your username and password in settings. Most LMS servers don't require authentication.")
         }
         return loadError
     }
@@ -953,7 +953,7 @@ struct ContentView: View {
     private func giveUpLoading() {
         webView?.stopLoading()
         isLoading = false
-        loadError = "Material did not load. Check the connection, or open Settings."
+        loadError = String(localized: "Material did not load. Check the connection, or open Settings.")
         hasConnectionError = true
     }
 
@@ -1065,11 +1065,11 @@ struct ContentView: View {
 
     private var offlineBannerText: (main: String, detail: String) {
         if let offline = offlineStatus {
-            let left = offline.minutesLeft < 1 ? "under 1 min" : "\(offline.minutesLeft) min"
-            return (offline.isPaused ? "Offline · paused" : "Offline · playing saved music", "· \(left) left")
+            let left = offline.minutesLeft < 1 ? String(localized: "under 1 min left") : String(localized: "\(offline.minutesLeft) min left")
+            return (offline.isPaused ? String(localized: "Offline · paused") : String(localized: "Offline · playing saved music"), "· \(left)")
         }
         // Paused (or stopped) and the server unreachable: the copies can take over.
-        return ("Offline · saved music ready", "· \(savedMusicOffer?.minutesLeft ?? 0) min")
+        return (String(localized: "Offline · saved music ready"), "· \(String(localized: "\(savedMusicOffer?.minutesLeft ?? 0) min"))")
     }
 
     /// Material can't reach the server and freezes, but the music goes on from
@@ -1232,6 +1232,9 @@ struct WebView: UIViewRepresentable {
     let topInset: CGFloat
     @Binding var isLoading: Bool
     @Binding var loadError: String?
+    /// `loadError` for a refused login. Compared, never shown: the can't-connect
+    /// screen has its own text for it.
+    static let authenticationError = "Authentication"
     @Binding var hasConnectionError: Bool
     @Binding var webViewReference: WKWebView?
     let onSettingsPressed: () -> Void
@@ -1522,7 +1525,7 @@ struct WebView: UIViewRepresentable {
                         os_log(.error, log: self.logger, "🔐 Detected 401 error page in WebView - title: %{public}s", title)
                         DispatchQueue.main.async {
                             self.parent.isLoading = false
-                            self.parent.loadError = "Authentication required - Please enter credentials in Settings"
+                            self.parent.loadError = WebView.authenticationError
                             self.parent.hasConnectionError = true
                             SettingsManager.shared.showFallbackSettingsButton = true
                         }
@@ -1545,6 +1548,9 @@ struct WebView: UIViewRepresentable {
                 // later and the 1 s re-check that stood here is gone (bd hpqx).
 
                 // CRITICAL: Inject JavaScript to handle Material's appSettings integration
+                let settingsRowName = String(localized: "LyrPlay Settings", comment: "Row in Material's menu that opens the app's settings")
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "'", with: "\\'")
                 let settingsHandlerScript = """
                 (function() {
                     console.log('LyrPlay: Injecting Material settings handler...');
@@ -1560,8 +1566,8 @@ struct WebView: UIViewRepresentable {
                     // Our listener is added after Material's, so it runs after it.
                     var nameSettingsRow = function() {
                         if (typeof TB_APP_SETTINGS !== 'undefined') {
-                            TB_APP_SETTINGS.stitle = 'LyrPlay Settings';
-                            TB_APP_SETTINGS.title = 'LyrPlay Settings';
+                            TB_APP_SETTINGS.stitle = '\(settingsRowName)';
+                            TB_APP_SETTINGS.title = '\(settingsRowName)';
                         }
                     };
                     nameSettingsRow();
@@ -1633,7 +1639,7 @@ struct WebView: UIViewRepresentable {
                 guard !self.isDismantled else { return }  // bd f9r0
                 os_log(.debug, log: self.logger, "❌ WebView: Setting isLoading = false (didFail)")
                 self.parent.isLoading = false
-                self.parent.loadError = "Failed to load Material: \(error.localizedDescription)"
+                self.parent.loadError = String(localized: "Failed to load Material: \(error.localizedDescription)")
                 self.parent.hasConnectionError = true
                 // Enable fallback settings button on error
                 SettingsManager.shared.showFallbackSettingsButton = true
@@ -1664,11 +1670,11 @@ struct WebView: UIViewRepresentable {
 
             let message: String
             if status == 401 {
-                message = "Authentication failed - Wrong username or password"
+                message = WebView.authenticationError
             } else if status == 400 && !SettingsManager.shared.activeServerWebUseHTTPS {
-                message = "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS\" in Server Config."
+                message = String(localized: "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS\" in Server Config.")
             } else {
-                message = "Server returned HTTP \(status)"
+                message = String(localized: "Server returned HTTP \(String(status))")
             }
 
             DispatchQueue.main.async {
@@ -1726,10 +1732,10 @@ struct WebView: UIViewRepresentable {
 
                 // Set specific error messages based on error type
                 if isAuthError {
-                    self.parent.loadError = "Authentication failed - Wrong username or password"
+                    self.parent.loadError = WebView.authenticationError
                     self.parent.hasConnectionError = true
                 } else {
-                    self.parent.loadError = "Connection failed: \(error.localizedDescription)"
+                    self.parent.loadError = String(localized: "Connection failed: \(error.localizedDescription)")
                     self.parent.hasConnectionError = true
                 }
 

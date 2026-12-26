@@ -190,25 +190,25 @@ class SettingsManager: ObservableObject {
 
         var displayName: String {
             switch self {
-            case .compressed: return "Compressed (MP3 preferred)"
-            case .aacPreferred: return "Compressed (AAC preferred)"
-            case .wavSeekable: return "Lossless (WAV)"
-            case .oggVorbis: return "High Quality (OGG Vorbis)"
-            case .opus: return "Premium Quality (Opus)"
-            case .flac: return "Lossless (FLAC)"
-            case .custom: return "Custom Format Codes"
+            case .compressed: return String(localized: "Compressed (MP3 preferred)")
+            case .aacPreferred: return String(localized: "Compressed (AAC preferred)")
+            case .wavSeekable: return String(localized: "Lossless (WAV)")
+            case .oggVorbis: return String(localized: "High Quality (OGG Vorbis)")
+            case .opus: return String(localized: "Premium Quality (Opus)")
+            case .flac: return String(localized: "Lossless (FLAC)")
+            case .custom: return String(localized: "Custom Format Codes")
             }
         }
 
         var description: String {
             switch self {
-            case .compressed: return "Compressed formats: mp3, aac"
-            case .aacPreferred: return "Compressed formats: aac, mp3"
-            case .wavSeekable: return "Lossless (higher data usage): wav, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))"
-            case .oggVorbis: return "High quality: ogg, aac, mp3"
-            case .opus: return "Premium quality: ops, ogg, aac, mp3"
-            case .flac: return "Lossless: flc, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))"
-            case .custom: return "User-defined format codes"
+            case .compressed: return String(localized: "Compressed formats: mp3, aac")
+            case .aacPreferred: return String(localized: "Compressed formats: aac, mp3")
+            case .wavSeekable: return String(localized: "Lossless (higher data usage): wav, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))")
+            case .oggVorbis: return String(localized: "High quality: ogg, aac, mp3")
+            case .opus: return String(localized: "Premium quality: ops, ogg, aac, mp3")
+            case .flac: return String(localized: "Lossless: flc, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))")
+            case .custom: return String(localized: "User-defined format codes")
             }
         }
 
@@ -533,7 +533,7 @@ class SettingsManager: ObservableObject {
         isConfigured = UserDefaults.standard.bool(forKey: Keys.isConfigured)
 
         os_log(.info, log: logger, "Settings loaded - Host: %{public}s, Player: %{public}s, Configured: %{public}s, Format: %{public}s, AppOpenRecovery: %{public}s",
-               serverHost, playerName, isConfigured ? "YES" : "NO", audioFormat.displayName, enableAppOpenRecovery ? "ON" : "OFF")
+               serverHost, playerName, isConfigured ? "YES" : "NO", String(describing: audioFormat), enableAppOpenRecovery ? "ON" : "OFF")
     }
     
     /// The launch-time read of both server logins (after the addresses are
@@ -1041,7 +1041,7 @@ class SettingsManager: ObservableObject {
     }
 
     /// iOS reports both the same way.
-    static let offlineMessage = "iPhone is offline, or iOS blocks LyrPlay from your network. Check Wi-Fi, and Local Network in iOS Settings › Privacy & Security."
+    static let offlineMessage = String(localized: "iPhone is offline, or iOS blocks LyrPlay from your network. Check Wi-Fi, and Local Network in iOS Settings › Privacy & Security.")
 
     enum ConnectionTestResult {
         case success
@@ -1198,12 +1198,12 @@ class SettingsManager: ObservableObject {
                         if !hasResumed {
                             hasResumed = true
                             os_log(.error, log: self.logger, "TCP connection test failed: %{public}s", error.localizedDescription)
-                            continuation.resume(returning: .failure("TCP connection failed: \(error.localizedDescription)"))
+                            continuation.resume(returning: .failure(String(localized: "TCP connection failed: \(error.localizedDescription)")))
                         }
                     case .cancelled:
                         if !hasResumed {
                             hasResumed = true
-                            continuation.resume(returning: .failure("Connection cancelled"))
+                            continuation.resume(returning: .failure(String(localized: "Connection cancelled")))
                         }
                     default:
                         break
@@ -1216,7 +1216,7 @@ class SettingsManager: ObservableObject {
                     if !hasResumed {
                         hasResumed = true
                         connection.cancel()
-                        continuation.resume(returning: .failure("Connection timeout"))
+                        continuation.resume(returning: .failure(String(localized: "Connection timeout")))
                     }
                 }
             }

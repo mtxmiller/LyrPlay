@@ -9,7 +9,7 @@ import StoreKit
 
 // MARK: - Main Settings View
 struct SettingsView: View {
-    @State private var offlineStorageText = "None"
+    @State private var offlineStorageText = String(localized: "None", comment: "Storage used: nothing saved")
     @StateObject private var settings = SettingsManager.shared
     @ObservedObject private var audioPlayer = AudioManager.shared.audioPlayer
     @EnvironmentObject private var coordinator: SlimProtoCoordinator
@@ -25,7 +25,7 @@ struct SettingsView: View {
     @State private var downloadStatus: OfflineDownloadStatus?
     @State private var savedMusicOffer: SlimProtoCoordinator.SavedMusicOffer?
     @State private var connectionStateText = ""
-    @State private var playbackSource: String?   // "streaming" / "playing saved copy" while audio plays
+    @State private var playbackSource: String?   // "streaming" / "playing saved copy" while audio plays, translated
     private let connectionPoll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     // Server-side Fixed Output + ReplayGain prefs (bd x19i)
@@ -35,7 +35,7 @@ struct SettingsView: View {
     )
 
     // Diagnostic log export (bd 34l field debugging)
-    @State private var diagnosticLogStatus: String? = nil
+    @State private var diagnosticLogStatus: LocalizedStringKey? = nil
 
     // App Icon state
     @ObservedObject private var purchaseManager = PurchaseManager.shared
@@ -191,7 +191,7 @@ struct SettingsView: View {
                         .disabled(isRestoringPurchases)
 
                     NavigationLink(destination: AdvancedConfigView()) {
-                        valueRow("Advanced", "Ports, Timeouts")
+                        valueRow("Advanced", String(localized: "Ports, Timeouts"))
                     }
                 } header: {
                     Text("About")
@@ -276,13 +276,13 @@ struct SettingsView: View {
             defer { isRestoringPurchases = false }
             switch await purchaseManager.restorePurchases() {
             case .restored:
-                restoreAlertTitle = "Restore Complete"
-                restoreAlertMessage = "Your previous purchases have been restored."
+                restoreAlertTitle = String(localized: "Restore Complete")
+                restoreAlertMessage = String(localized: "Your previous purchases have been restored.")
             case .nothingToRestore:
-                restoreAlertTitle = "Nothing to Restore"
-                restoreAlertMessage = "No purchases were found for this Apple Account."
+                restoreAlertTitle = String(localized: "Nothing to Restore")
+                restoreAlertMessage = String(localized: "No purchases were found for this Apple Account.")
             case .failed(let error):
-                restoreAlertTitle = "Restore Failed"
+                restoreAlertTitle = String(localized: "Restore Failed")
                 restoreAlertMessage = error.localizedDescription
             case .cancelled:
                 return
@@ -295,7 +295,7 @@ struct SettingsView: View {
 
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(settings.playerName.isEmpty ? "Player name not set" : settings.playerName)
+            Text(settings.playerName.isEmpty ? String(localized: "Player name not set") : settings.playerName)
             HStack(spacing: 6) {
                 Circle()
                     .fill(statusColor)
@@ -303,7 +303,7 @@ struct SettingsView: View {
                 Text(statusText)
                     .foregroundColor(statusColor)
                 if offlineStatus == nil {
-                    Text("· \(settings.activeServerHost.isEmpty ? "No server set" : settings.activeServerHost)")
+                    Text(verbatim: "· \(settings.activeServerHost.isEmpty ? String(localized: "No server set") : settings.activeServerHost)")
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
@@ -322,16 +322,21 @@ struct SettingsView: View {
     private var statusText: String {
         if let offline = offlineStatus {
             // The server can't be reached, but the downloaded copies keep the music going.
-            let left = offline.minutesLeft < 1 ? "under 1 min left" : "\(offline.minutesLeft) min left"
-            return "Offline · \(offline.isPaused ? "paused" : "playing saved music") · \(left)"
+            let left = offline.minutesLeft < 1 ? String(localized: "under 1 min left") : String(localized: "\(offline.minutesLeft) min left")
+            let state = offline.isPaused ? String(localized: "Offline · paused") : String(localized: "Offline · playing saved music")
+            return "\(state) · \(left)"
         }
         if isConnectedNow {
-            let server = settings.currentActiveServer == .backup ? "Connected to backup" : "Connected"
+            let server = settings.currentActiveServer == .backup ? String(localized: "Connected to backup") : String(localized: "Connected")
             // Online, a song can come from its saved copy instead of the stream (bd 5syr).
             return playbackSource.map { "\(server) · \($0)" } ?? server
         }
         switch connectionStateText {
-        case "Connecting", "Reconnecting": return "\(connectionStateText)…"
+        case "Connecting": return String(localized: "Connecting…")
+        case "Reconnecting": return String(localized: "Reconnecting…")
+        case "Disconnected": return String(localized: "Disconnected")
+        case "Failed": return String(localized: "Failed", comment: "Connection or check failed")
+        case "No Network": return String(localized: "No Network")
         default: return connectionStateText
         }
     }
@@ -359,7 +364,7 @@ struct SettingsView: View {
         connectionStateText = coordinator.connectionState
         switch audioPlayer.getPlayerState() {
         case "Playing", "Buffering":
-            playbackSource = audioPlayer.currentStreamInfo?.isSavedCopy == true ? "playing saved copy" : "streaming"
+            playbackSource = audioPlayer.currentStreamInfo?.isSavedCopy == true ? String(localized: "playing saved copy") : String(localized: "streaming", comment: "After \"Connected ·\": the song comes from the server")
         default:
             playbackSource = nil
         }
@@ -432,7 +437,7 @@ struct SettingsView: View {
     }
 
     static func formatStorage(_ bytes: Int64) -> String {
-        bytes <= 0 ? "None" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        bytes <= 0 ? String(localized: "None", comment: "Storage used: nothing saved") : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private var audioSection: some View {
@@ -525,7 +530,7 @@ struct SettingsView: View {
         case .native: alterations = []
         case .nativeRate(let a), .resampled(let a): alterations = a
         }
-        let source = stream.isSavedCopy ? "Saved copy · " : ""
+        let source = stream.isSavedCopy ? "\(String(localized: "Saved copy")) · " : ""
         let path = "\(source)\(stream.signalPathSource) → \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
         return VStack(alignment: .leading, spacing: 3) {
             HStack {
@@ -580,7 +585,7 @@ struct SettingsView: View {
         }
     }
 
-    private func valueRow(_ title: String, _ value: String) -> some View {
+    private func valueRow(_ title: LocalizedStringKey, _ value: String) -> some View {
         HStack {
             Text(title)
                 .foregroundColor(.primary)
@@ -667,7 +672,7 @@ struct ServerSettingsView: View {
         Form {
             Section {
                 NavigationLink(destination: ServerConfigView()) {
-                    valueRow("Server Address", settings.serverHost.isEmpty ? "Not Set" : settings.serverHost,
+                    valueRow("Server Address", settings.serverHost.isEmpty ? String(localized: "Not Set") : settings.serverHost,
                              valueColor: settings.serverHost.isEmpty ? .red : .secondary)
                 }
 
@@ -690,7 +695,7 @@ struct ServerSettingsView: View {
 
                 if settings.isBackupServerEnabled {
                     NavigationLink(destination: BackupServerConfigView()) {
-                        valueRow("Backup Address", settings.backupServerHost.isEmpty ? "Not Set" : settings.backupServerHost,
+                        valueRow("Backup Address", settings.backupServerHost.isEmpty ? String(localized: "Not Set") : settings.backupServerHost,
                                  valueColor: settings.backupServerHost.isEmpty ? .red : .secondary)
                     }
 
@@ -703,12 +708,13 @@ struct ServerSettingsView: View {
                     HStack {
                         Text("Active Server")
                         Spacer()
-                        Text(settings.currentActiveServer.displayName)
+                        Text(settings.currentActiveServer == .primary ? "Primary" : "Backup")
                             .foregroundColor(.secondary)
                         Button("Switch") {
                             coordinator.switchToOtherServer()
                         }
                         .buttonStyle(.bordered)
+                        .fixedSize()
                         .disabled(settings.backupServerHost.isEmpty)
                     }
                 }
@@ -722,7 +728,7 @@ struct ServerSettingsView: View {
 
             Section {
                 NavigationLink(destination: PlayerConfigView()) {
-                    valueRow("Player Name", settings.playerName.isEmpty ? "Not Set" : settings.playerName,
+                    valueRow("Player Name", settings.playerName.isEmpty ? String(localized: "Not Set") : settings.playerName,
                              valueColor: settings.playerName.isEmpty ? .red : .secondary)
                 }
 
@@ -774,7 +780,7 @@ struct ServerSettingsView: View {
         }
     }
 
-    private func valueRow(_ title: String, _ value: String, valueColor: Color = .secondary) -> some View {
+    private func valueRow(_ title: LocalizedStringKey, _ value: String, valueColor: Color = .secondary) -> some View {
         HStack {
             Text(title)
                 .foregroundColor(.primary)
@@ -1137,7 +1143,7 @@ struct ServerConfigView: View {
         let trimmedHost = serverHost.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmedHost.isEmpty {
-            validationErrors.append("Server address is required")
+            validationErrors.append(String(localized: "Server address is required"))
             return
         }
         guard let newHost = LMSConnections.host(fromTyped: trimmedHost) else {
@@ -1329,17 +1335,17 @@ struct AdvancedConfigView: View {
         validationErrors.removeAll()
         
         guard let webPortInt = Int(webPort), webPortInt > 0, webPortInt < 65536 else {
-            validationErrors.append("Web port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Web port must be between 1 and 65535"))
             return
         }
         
         guard let slimPortInt = Int(slimProtoPort), slimPortInt > 0, slimPortInt < 65536 else {
-            validationErrors.append("Stream port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Stream port must be between 1 and 65535"))
             return
         }
         
         if webPortInt == slimPortInt {
-            validationErrors.append("Web port and stream port cannot be the same")
+            validationErrors.append(String(localized: "Web port and stream port cannot be the same"))
             return
         }
         
@@ -1359,7 +1365,7 @@ struct ConnectionTestSheet: View {
     let primaryIsActive: Bool
     var automaticFailover = false
     let backupLabel: String?  // nil = no backup card; "Not configured" = empty-placeholder
-    var primaryTitle: String = "Primary"  // Card label for the primary slot (e.g. "Backup" when invoked from BackupServerConfigView)
+    var primaryTitle = String(localized: "Primary")  // Card label for the primary slot (e.g. "Backup" when invoked from BackupServerConfigView)
 
     @Environment(\.presentationMode) var presentationMode
 
@@ -1391,7 +1397,7 @@ struct ConnectionTestSheet: View {
                         backupPlaceholderCard
                     } else if hasBackup {
                         serverCard(
-                            title: "Backup",
+                            title: String(localized: "Backup"),
                             outcome: backup,
                             isActive: !primaryIsActive && hasBackup
                         )
@@ -1467,14 +1473,14 @@ struct ConnectionTestSheet: View {
 
     private var headerTitle: String {
         switch overallStatus {
-        case .idle: return "Ready to Test"
-        case .testing: return "Testing Connection"
+        case .idle: return String(localized: "Ready to Test")
+        case .testing: return String(localized: "Testing Connection")
         case .allGreen:
-            return hasBackup ? "Both servers reachable" : "Connection Successful"
+            return hasBackup ? String(localized: "Both servers reachable") : String(localized: "Connection Successful")
         case .mixed:
-            return isPrimaryFail ? "Primary failed" : "Backup failed"
+            return isPrimaryFail ? String(localized: "Primary failed") : String(localized: "Backup failed")
         case .allRed:
-            return hasBackup ? "Both servers failed" : "Connection Failed"
+            return hasBackup ? String(localized: "Both servers failed") : String(localized: "Connection Failed")
         }
     }
 
@@ -1514,12 +1520,12 @@ struct ConnectionTestSheet: View {
         let host = outcome?.host
 
         let webDetail = rowDetail(
-            label: "Web Interface\(webPort.map { " (Port \($0))" } ?? "")",
+            label: webPort.map { String(localized: "Web Interface (Port \(String($0)))") } ?? String(localized: "Web Interface"),
             kind: .web,
             result: outcome?.result
         )
         let slimDetail = rowDetail(
-            label: "Stream Protocol\(slimPort.map { " (Port \($0))" } ?? "")",
+            label: slimPort.map { String(localized: "Stream Protocol (Port \(String($0)))") } ?? String(localized: "Stream Protocol"),
             kind: .slim,
             result: outcome?.result
         )
@@ -1588,22 +1594,22 @@ struct ConnectionTestSheet: View {
 
     private func rowDetail(label: String, kind: RowKind, result: SettingsManager.ConnectionTestResult?) -> ConnectionTestView.TestDetail {
         if testState == .testing {
-            return .init(name: label, status: .testing, message: "Testing...")
+            return .init(name: label, status: .testing, message: String(localized: "Testing..."))
         }
         guard let result = result else {
-            return .init(name: label, status: .testing, message: "Waiting...")
+            return .init(name: label, status: .testing, message: String(localized: "Waiting..."))
         }
         switch (kind, result) {
         case (_, .success):
-            return .init(name: label, status: .success, message: "Connected")
+            return .init(name: label, status: .success, message: String(localized: "Connected"))
         case (.web, .webPortFailure):
-            return .init(name: label, status: .failure, message: "Failed")
+            return .init(name: label, status: .failure, message: String(localized: "Failed"))
         case (.web, .unreachable(let e)):
             return .init(name: label, status: .failure, message: e)
         case (.slim, .webPortFailure), (.slim, .unreachable):
-            return .init(name: label, status: .skipped, message: "Skipped")
+            return .init(name: label, status: .skipped, message: String(localized: "Skipped"))
         case (.web, .slimProtoPortFailure):
-            return .init(name: label, status: .success, message: "Connected")
+            return .init(name: label, status: .success, message: String(localized: "Connected"))
         case (.slim, .slimProtoPortFailure(let e)):
             return .init(name: label, status: .failure, message: e)
         case (_, .invalidHost(let e)):
@@ -1616,17 +1622,17 @@ struct ConnectionTestSheet: View {
     // MARK: - Accessibility
 
     private func cardA11yLabel(title: String, host: String?, isActive: Bool, web: ConnectionTestView.TestDetail, slim: ConnectionTestView.TestDetail) -> String {
-        let hostStr = host ?? "address unknown"
-        let activeStr = isActive ? " Active server." : ""
-        return "\(title) server \(hostStr).\(activeStr) \(web.name): \(statusWord(web.status)). \(slim.name): \(statusWord(slim.status))."
+        let hostStr = host ?? String(localized: "address unknown")
+        let activeStr = isActive ? " " + String(localized: "Active server.") : ""
+        return "\(String(localized: "\(title) server \(hostStr)", comment: "VoiceOver. Primary or Backup, then the address")).\(activeStr) \(web.name): \(statusWord(web.status)). \(slim.name): \(statusWord(slim.status))."
     }
 
     private func statusWord(_ s: ConnectionTestView.TestDetail.Status) -> String {
         switch s {
-        case .testing: return "testing"
-        case .skipped: return "skipped"
-        case .success: return "connected"
-        case .failure: return "failed"
+        case .testing: return String(localized: "testing", comment: "VoiceOver: state of a connection check")
+        case .skipped: return String(localized: "skipped", comment: "VoiceOver: state of a connection check")
+        case .success: return String(localized: "connected", comment: "VoiceOver: state of a connection check")
+        case .failure: return String(localized: "failed", comment: "VoiceOver: state of a connection check")
         }
     }
 
@@ -1637,13 +1643,13 @@ struct ConnectionTestSheet: View {
         case .idle, .testing:
             return ""
         case .allGreen where !hasBackup:
-            return "Connection successful. Your LMS server is reachable and ready for streaming."
+            return String(localized: "Connection successful. Your LMS server is reachable and ready for streaming.")
         case .allGreen:
             return Self.bothReachable(automaticFailover: automaticFailover)
         case .mixed where isPrimaryFail:
-            return "Primary: \(fallbackErrorMessage(primary?.result))\n\n\(Self.backupStatus(primaryIsActive: primaryIsActive, automaticFailover: automaticFailover))"
+            return "\(String(localized: "Primary: \(fallbackErrorMessage(primary?.result))"))\n\n\(Self.backupStatus(primaryIsActive: primaryIsActive, automaticFailover: automaticFailover))"
         case .mixed:
-            return "Your primary is working. Backup: \(fallbackErrorMessage(backup?.result))"
+            return String(localized: "Your primary is working. Backup: \(fallbackErrorMessage(backup?.result))")
         case .allRed where !hasBackup:
             return fallbackErrorMessage(primary?.result)
         case .allRed:
@@ -1651,28 +1657,28 @@ struct ConnectionTestSheet: View {
                 return message
             }
             if case .unreachable = primary?.result, case .unreachable = backup?.result {
-                return "Neither server is reachable. Check your network, VPN, or server addresses. If using a 10.x network, verify Local Network permission in iOS Settings."
+                return String(localized: "Neither server is reachable. Check your network, VPN, or server addresses. If using a 10.x network, verify Local Network permission in iOS Settings.")
             }
-            return "Primary: \(fallbackErrorMessage(primary?.result))\n\nBackup: \(fallbackErrorMessage(backup?.result))"
+            return "\(String(localized: "Primary: \(fallbackErrorMessage(primary?.result))"))\n\n\(String(localized: "Backup: \(fallbackErrorMessage(backup?.result))"))"
         }
     }
 
     static func bothReachable(automaticFailover: Bool) -> String {
         automaticFailover
-            ? "Both servers reachable. LyrPlay switches to the other one if yours becomes unavailable."
-            : "Both servers reachable. Automatic Failover is off: use Switch to change servers."
+            ? String(localized: "Both servers reachable. LyrPlay switches to the other one if yours becomes unavailable.")
+            : String(localized: "Both servers reachable. Automatic Failover is off: use Switch to change servers.")
     }
 
     /// What the app does now that the primary failed the test and the backup
     /// passed it. The test itself switches nothing.
     static func backupStatus(primaryIsActive: Bool, automaticFailover: Bool) -> String {
         if !primaryIsActive {
-            return "The backup works, and LyrPlay is set to it. Tap Switch to go back to the primary."
+            return String(localized: "The backup works, and LyrPlay is set to it. Tap Switch to go back to the primary.")
         }
         if automaticFailover {
-            return "The backup works. LyrPlay still uses the primary, and switches to the backup if it cannot connect."
+            return String(localized: "The backup works. LyrPlay still uses the primary, and switches to the backup if it cannot connect.")
         }
-        return "The backup works, but LyrPlay still uses the primary and Automatic Failover is off. Tap Switch to use the backup."
+        return String(localized: "The backup works, but LyrPlay still uses the primary and Automatic Failover is off. Tap Switch to use the backup.")
     }
 
     private func fallbackErrorMessage(_ result: SettingsManager.ConnectionTestResult?) -> String {
@@ -1683,11 +1689,11 @@ struct ConnectionTestSheet: View {
         case .webPortFailure(let failure):
             return failure.message
         case .slimProtoPortFailure:
-            return "Web interface is accessible but streaming protocol failed. Check if SlimProto is enabled in LMS."
+            return String(localized: "Web interface is accessible but streaming protocol failed. Check if SlimProto is enabled in LMS.")
         case .invalidHost:
-            return "Check the address and ports."
+            return String(localized: "Check the address and ports.")
         case .unreachable:
-            return "The server could not be reached. Check that it is running and that the address and web port are right."
+            return String(localized: "The server could not be reached. Check that it is running and that the address and web port are right.")
         case .networkError(let msg):
             return msg
         }
@@ -1888,7 +1894,7 @@ struct BackupServerConfigView: View {
                 testBackup: nil,
                 primaryIsActive: true,
                 backupLabel: nil,
-                primaryTitle: "Backup"
+                primaryTitle: String(localized: "Backup")
             )
         }
     }
@@ -1924,7 +1930,7 @@ struct BackupServerConfigView: View {
         let trimmedHost = backupHost.trimmingCharacters(in: .whitespacesAndNewlines)
         
         if trimmedHost.isEmpty {
-            validationErrors.append("Backup server address is required")
+            validationErrors.append(String(localized: "Backup server address is required"))
             return
         }
         guard let newHost = LMSConnections.host(fromTyped: trimmedHost) else {
@@ -1933,12 +1939,12 @@ struct BackupServerConfigView: View {
         }
         
         guard let webPortInt = Int(backupWebPort), webPortInt > 0, webPortInt < 65536 else {
-            validationErrors.append("Web port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Web port must be between 1 and 65535"))
             return
         }
         
         guard let slimPortInt = Int(backupSlimPort), slimPortInt > 0, slimPortInt < 65536 else {
-            validationErrors.append("Stream port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Stream port must be between 1 and 65535"))
             return
         }
         
@@ -1981,6 +1987,7 @@ struct ServerDiscoverySettingsView: View {
                         .fontWeight(.semibold)
                     
                     Text("Search for Lyrion Music Servers on your local network using UDP broadcast discovery.")
+                        .fixedSize(horizontal: false, vertical: true)
                         .font(.body)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -2074,7 +2081,7 @@ struct ServerDiscoverySettingsView: View {
         // Validate server first
         discoveryManager.validateServer(server) { validation in
             guard validation != .notLMS else {
-                alertMessage = "Unable to connect to server '\(server.name)' at \(server.host). Please try another server."
+                alertMessage = String(localized: "Unable to connect to server '\(server.name)' at \(server.host). Please try another server.")
                 showingAlert = true
                 return
             }
@@ -2087,10 +2094,10 @@ struct ServerDiscoverySettingsView: View {
                 // Password-protected server and no login for it: lead the
                 // user to the login fields instead of closing.
                 signInAfterAlert = true
-                alertMessage = "Server '\(server.name)' at \(server.host) has been selected. It has password protection on: enter its username and password on the next screen."
+                alertMessage = String(localized: "Server '\(server.name)' at \(server.host) has been selected. It has password protection on: enter its username and password on the next screen.")
                 showingAlert = true
             } else {
-                alertMessage = "Server '\(server.name)' at \(server.host) has been selected and saved to your settings."
+                alertMessage = String(localized: "Server '\(server.name)' at \(server.host) has been selected and saved to your settings.")
                 showingAlert = true
 
                 // Auto-dismiss after selection
@@ -2365,9 +2372,9 @@ struct IconPreviewView: View {
     var onPurchaseError: ((Error) -> Void)?
 
     let columns = [
-        GridItem(.flexible()),
-        GridItem(.flexible()),
-        GridItem(.flexible())
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top)
     ]
 
     var body: some View {
@@ -2485,7 +2492,7 @@ struct IconPreviewButton: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
             }
-            .frame(height: 36)
+            .frame(minHeight: 48, alignment: .top)
         }
     }
 
@@ -2511,9 +2518,9 @@ struct IconPickerView: View {
     @Environment(\.presentationMode) var presentationMode
 
     let columns = [
-        GridItem(.flexible()),
-        GridItem(.flexible()),
-        GridItem(.flexible())
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top)
     ]
 
     var body: some View {
@@ -2602,7 +2609,7 @@ struct IconButton: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
                 }
-                .frame(height: 36)
+                .frame(minHeight: 48, alignment: .top)
             }
         }
         .buttonStyle(.plain)

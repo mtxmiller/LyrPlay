@@ -39,25 +39,26 @@ struct OfflineDownloadStatus: Equatable {
 
     /// "18 of 30 min saved · downloading 5 of 9", or the reason it isn't.
     var text: String {
-        let minutes = plannedCount == 0 ? "Nothing queued" : "\(numbersText) saved"
+        let minutes = plannedCount == 0 ? numbersText : String(localized: "\(numbersText) saved", comment: "18 of 30 min saved")
         return stateText.isEmpty ? minutes : "\(minutes) · \(stateText)"
     }
 
     /// "18 of 30 min" (the ring's label); "Nothing queued" with an empty plan.
     var numbersText: String {
-        plannedCount == 0 ? "Nothing queued" : "\(Self.minutes(savedSeconds)) of \(Self.minutes(plannedSeconds)) min"
+        plannedCount == 0 ? String(localized: "Nothing queued")
+            : String(localized: "\(Self.minutes(savedSeconds)) of \(Self.minutes(plannedSeconds)) min", comment: "Music saved for offline, of the minutes to save")
     }
 
     /// "downloading 5 of 9", or the reason nothing downloads; "" for an empty plan that is up to date.
     var stateText: String {
         switch idle {
-        case nil: return "downloading \(pendingCount) of \(plannedCount)"
-        case .notConnected?: return "not connected"
-        case .syncGroup?: return "off in a sync group"
-        case .waitingForWiFi?: return "waiting for Wi-Fi"
-        case .streamFirst?: return "waiting for the stream to catch up"
-        case .storageFull?: return "storage full"
-        case .upToDate?: return plannedCount == 0 ? "" : "up to date"
+        case nil: return String(localized: "downloading \(pendingCount) of \(plannedCount)", comment: "Songs still to download, of the songs to save")
+        case .notConnected?: return String(localized: "not connected")
+        case .syncGroup?: return String(localized: "off in a sync group")
+        case .waitingForWiFi?: return String(localized: "waiting for Wi-Fi")
+        case .streamFirst?: return String(localized: "waiting for the stream to catch up")
+        case .storageFull?: return String(localized: "storage full")
+        case .upToDate?: return plannedCount == 0 ? "" : String(localized: "up to date")
         }
     }
 

@@ -42,7 +42,7 @@ struct Playlist: Identifiable, Codable {
             id = UUID().uuidString
         }
 
-        name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Unknown Playlist"
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? String(localized: "Unknown Playlist")
         trackCount = try container.decodeIfPresent(Int.self, forKey: .trackCount)
         duration = try container.decodeIfPresent(Double.self, forKey: .duration)
         url = try container.decodeIfPresent(String.self, forKey: .url)
@@ -116,7 +116,7 @@ struct PlaylistTrack: Identifiable, Codable, Equatable {
             id = UUID().uuidString
         }
 
-        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "Unknown Track"
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? String(localized: "Unknown Track")
         artist = try container.decodeIfPresent(String.self, forKey: .artist)
         album = try container.decodeIfPresent(String.self, forKey: .album)
 
@@ -441,7 +441,7 @@ extension FavoriteItem {
             // LMS uses `name` for favorites items but `title` is a documented fallback.
             let name = (itemData["name"] as? String)
                 ?? (itemData["title"] as? String)
-                ?? "Unknown"
+                ?? String(localized: "Unknown", comment: "A favorite without a name")
 
             // Artwork can arrive under any of these keys depending on item source.
             // Material's lmsList similarly probes image / cover / icon.
@@ -1102,7 +1102,7 @@ enum LibraryShelf: String, CaseIterable, Identifiable {
 
     /// Localized title shown in the Settings toggle AND as the shelf header on
     /// Library. `titleEN` is the String Catalog key; on a build with no
-    /// matching catalog (the iOS target ships none) `String(localized:)`
+    /// matching catalog (iOS has no use for these) `String(localized:)`
     /// returns the key unchanged — so this stays safe for shared callers.
     var title: String { String(localized: String.LocalizationValue(titleEN)) }
 

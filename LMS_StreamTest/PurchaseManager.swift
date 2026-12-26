@@ -94,7 +94,7 @@ class PurchaseManager: ObservableObject {
     // MARK: - Purchase Flow
 
     private struct ProductUnavailable: LocalizedError {
-        var errorDescription: String? { "The App Store did not answer. Check your internet connection and try again." }
+        var errorDescription: String? { String(localized: "The App Store did not answer. Check your internet connection and try again.") }
     }
 
     /// Purchase a product
