@@ -46,6 +46,8 @@ struct LibraryView: View {
 
     @SwiftUI.State private var state: State = .loading
     @SwiftUI.State private var hasFetched: Bool = false
+    /// Failed fetches in a row. Each one starts the wait for the next try.
+    @SwiftUI.State private var failedFetches = 0
     @Environment(\.scenePhase) private var scenePhase
 
     /// Per-fetch `count` param. Material's `NUM_HOME_ITEMS` is the floor (10);
@@ -59,14 +61,24 @@ struct LibraryView: View {
     /// JSON-RPC round trip at most once per hour.
     private static let shelfCacheTTL: TimeInterval = 60 * 60
 
+    /// Wait before a failed fetch is tried again. Internal for tests.
+    var retryDelay: UInt64 = 30_000_000_000
+
     private let logger = OSLog(subsystem: "com.lmsstream", category: "tvOSLibraryView")
 
     var body: some View {
         TVScreen(artwork: nowPlaying.currentArtwork) {
             content
         }
-        .onAppear {
-            Task { await refresh() }
+        .task { await refresh() }
+        .task(id: failedFetches) {
+            // Bounded: LMS without Material does not answer home-extra at all,
+            // so there every fetch fails.
+            guard (1...3).contains(failedFetches) else { return }
+            try? await Task.sleep(nanoseconds: retryDelay)
+            // Cancelled when another screen was opened: coming back refreshes.
+            guard !Task.isCancelled else { return }
+            await refresh()
         }
         .onChange(of: settings.enabledLibraryShelves) { _, _ in
             // User toggled shelf selection in Settings — refetch so the new
@@ -208,21 +220,23 @@ struct LibraryView: View {
         // the fallback until the next refetch (GH #104).
         if result == nil, token == settings.serverToken {
             os_log(.info, log: logger, "🔁 home-extra: no response — retrying once before fallback")
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            result = await fetchHomeExtra()
+            // Cancelled when the screen was left: coming back refreshes.
+            guard (try? await Task.sleep(nanoseconds: 2_000_000_000)) != nil else { return }
+            if token == settings.serverToken { result = await fetchHomeExtra() }
         }
 
-        guard token == settings.serverToken else {
-            os_log(.info, log: logger, "🚫 Library: server changed during home-extra fetch — dropping")
+        guard token == settings.serverToken, !Task.isCancelled else {
+            os_log(.info, log: logger, "🚫 Library: server changed or screen left during home-extra fetch — dropping")
             return
         }
 
         // 3. Route + render.
         guard let result else {
-            os_log(.error, log: logger, "❌ home-extra: invalid response — BrowseLibraryView fallback")
-            state = .browseLibraryFallback
-            settings.lastShelfFetchDate[token] = Date()
-            hasFetched = true
+            os_log(.error, log: logger, "❌ home-extra: invalid response — keeping what is shown, trying again")
+            if case .loading = state { state = .browseLibraryFallback }
+            // Not a fetched state: the next refresh asks again.
+            settings.lastShelfFetchDate[token] = nil
+            failedFetches += 1
             return
         }
 
@@ -232,6 +246,7 @@ struct LibraryView: View {
             state = .browseLibraryFallback
             settings.lastShelfFetchDate[token] = Date()
             hasFetched = true
+            failedFetches = 0
             return
         }
 
@@ -246,6 +261,7 @@ struct LibraryView: View {
         }
         settings.lastShelfFetchDate[token] = Date()
         hasFetched = true
+        failedFetches = 0
     }
 
     /// Settle `state` after merging all shelf sections.

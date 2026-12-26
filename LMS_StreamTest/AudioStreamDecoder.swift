@@ -451,6 +451,7 @@ class AudioStreamDecoder {
     /// Pending BASS_ChannelStart work item for sync-correction pauseForInterval.
     /// Cancelled when superseded by stop/flush/another pause/unpause/skipAhead/free.
     private var pendingResumeWorkItem: DispatchWorkItem?
+    var hasPendingResume: Bool { pendingResumeWorkItem != nil }
 
     /// Generation counter for pendingResumeWorkItem. Defends against BASS handle
     /// reuse: after BASS_StreamFree, the same DWORD value may be allocated to a
@@ -621,6 +622,7 @@ class AudioStreamDecoder {
                 os_log(.info, log: self.logger, "⏸️→▶️ Resume skipped — generation mismatch (cancelled)")
                 return
             }
+            self.pendingResumeWorkItem = nil
             // Stream identity guard: BASS_StreamFree may have freed our handle and
             // BASS may have reused the DWORD for a new stream. Don't start the wrong stream.
             guard self.pushStream != 0, self.pushStream == myStream else {

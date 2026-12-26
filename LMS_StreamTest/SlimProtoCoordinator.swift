@@ -4882,17 +4882,27 @@ extension SlimProtoCoordinator {
 
     /// Toggle play/pause for SwiftUI HW handlers (.onPlayPauseCommand on tvOS).
     ///
-    /// Uses the synchronous `commandHandler.isPausedByLockScreen` flag rather than
-    /// `getCurrentInterpolatedTime().playing`. The latter is driven by server STAT
-    /// updates and lags the user's last action by one server roundtrip — fast HW
-    /// presses see stale state and send the wrong command, producing the
-    /// "press-twice-to-resume" bug on tvOS Search/Queue views (hardware-verified
-    /// 2026-05-07). The flag flips the moment we send pause/play locally.
     func toggleLockScreenPlayPause() {
-        if commandHandler.isPausedByLockScreen {
-            sendLockScreenCommand("play")
-        } else {
-            sendLockScreenCommand("pause")
+        sendLockScreenCommand(isPlayingOrAboutTo ? "pause" : "play")
+    }
+
+    /// Follows the audio engine: every pause stops it at once, whether it came
+    /// from here, from LMS or while offline. `commandHandler.isPausedByLockScreen`
+    /// only knows pauses sent from here, so it decides only while no song has
+    /// started.
+    private var isPlayingOrAboutTo: Bool {
+        // Our own Play is on its way: to LMS, or not yet carried out by it.
+        if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil { return true }
+        // A strm 's' whose audio has not begun. The engine may still say
+        // "Paused" (the song before) and the clock "stopped".
+        let songIsStarting = copyDecisionPending || (pendingUnpauseSTMs && commandHandler.isStreamActive)
+        if songIsStarting { return !commandHandler.isPausedByLockScreen }
+
+        switch audioManager.getPlayerState() {
+        case "Playing", "Buffering": return true
+        // Pauses that end by themselves: LMS refilling the buffer, a drift correction.
+        case "Paused": return rebufferPausedByServer || audioManager.isPausedForDriftCorrection
+        default: return !commandHandler.isPausedByLockScreen && getCurrentInterpolatedTime().playing
         }
     }
     
@@ -8417,6 +8427,7 @@ extension SlimProtoCoordinator {
         rebufferPausedByServer = false
         let state = audioManager.getPlayerState()
         guard UserPausePolicy.pausesLocally(playerState: state) else {
+            audioManager.cancelPendingResumeAll()   // a drift correction would start it again
             os_log(.default, log: logger, "⏸️ User pause: engine already %{public}s - telling LMS", state)
             return
         }
