@@ -3,9 +3,12 @@ import SwiftUI
 import Network
 @testable import LMS_StreamTest_tvOS
 
-/// The connecting screen gives way to the tabs when the server has answered
-/// on the new connection, not at the next tick of the 1 s poll. A server that
-/// never answers is left to the poll.
+/// The connecting screen gives way to the tabs when the server sends its
+/// first frame on the new connection, not at the next tick of the 1 s poll.
+/// A server that never sends one is left to the poll.
+///
+/// No wall-clock thresholds: each test runs with one of the two paths
+/// switched off (the poll set to an hour, or the server silent).
 ///
 /// Uses a listener on 127.0.0.1. The shared SettingsManager's server address
 /// is changed in memory only and put back.
@@ -76,38 +79,52 @@ final class ConnectScreenTests: XCTestCase {
         controller is UITabBarController || controller.children.contains(where: showsTabs)
     }
 
-    /// Shows ContentView and returns how long after the connect was reported the tabs came.
-    private func timeFromConnectToTabs() throws -> TimeInterval {
-        var reportedAt: Date?
-        var onMain = false
-        var connectedWhenReported = false
+    /// Shows ContentView and waits until the socket has connected.
+    private func showContentView(pollInterval: TimeInterval) throws -> UIViewController {
+        var connected = false
         let observer = NotificationCenter.default.addObserver(forName: .slimProtoDidConnect, object: nil, queue: nil) { _ in
-            reportedAt = Date()
-            onMain = Thread.isMainThread
-            connectedWhenReported = AudioManager.shared.slimClient?.isConnected ?? false
+            connected = true
         }
         defer { NotificationCenter.default.removeObserver(observer) }
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
-        let host = UIHostingController(rootView: ContentView())
+        let host = UIHostingController(rootView: ContentView(pollInterval: pollInterval))
         let window = UIWindow(windowScene: scene)
         window.rootViewController = host
         window.isHidden = false
         self.window = window
 
-        XCTAssertTrue(runMain(upTo: 5) { reportedAt != nil }, "precondition: connected to the local listener")
+        XCTAssertTrue(runMain(upTo: 5) { connected }, "precondition: connected to the local listener")
+        return host
+    }
+
+    /// The poll is off (an hour), so only the server's first frame can show the tabs.
+    func testTheTabsAppearWhenTheServerAnswersWithoutThePoll() throws {
+        var onMain = false
+        var liveWhenReported = false
+        let observer = NotificationCenter.default.addObserver(forName: .slimProtoSessionEstablished, object: nil, queue: nil) { _ in
+            onMain = Thread.isMainThread
+            liveWhenReported = AudioManager.shared.slimClient?.connectionIsLive ?? false
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let host = try showContentView(pollInterval: 3600)
+        XCTAssertTrue(runMain(upTo: 5) { showsTabs(host) }, "the tabs never appeared without the poll")
         XCTAssertTrue(onMain, "the view changes its state from this notification")
-        XCTAssertTrue(connectedWhenReported, "isConnected must be true by the time the connect is reported")
-        XCTAssertTrue(runMain(upTo: 5) { showsTabs(host) }, "the tabs never appeared")
-        return Date().timeIntervalSince(try XCTUnwrap(reportedAt))
+        XCTAssertTrue(liveWhenReported, "the connection must count as live by the time the first frame is reported")
     }
 
-    func testTheTabsAppearWhenTheServerAnswers() throws {
-        XCTAssertLessThan(try timeFromConnectToTabs(), 0.6, "waited for the poll (about 1 s)")
-    }
-
-    func testAServerThatNeverAnswersIsLeftToThePoll() throws {
+    /// Silent server, poll off: nothing may show the tabs (no retry loop, no connect-only switch).
+    func testASilentServerDoesNotShowTheTabsWithoutThePoll() throws {
         serverAnswers = false
-        XCTAssertGreaterThan(try timeFromConnectToTabs(), 0.6)
+        let host = try showContentView(pollInterval: 3600)
+        XCTAssertFalse(runMain(upTo: 1.5) { showsTabs(host) }, "the tabs came without a server frame and without the poll")
+    }
+
+    /// Silent server, fast poll: the poll is still the fallback.
+    func testASilentServerIsLeftToThePoll() throws {
+        serverAnswers = false
+        let host = try showContentView(pollInterval: 0.05)
+        XCTAssertTrue(runMain(upTo: 5) { showsTabs(host) }, "the poll no longer shows the tabs")
     }
 }

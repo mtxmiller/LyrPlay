@@ -11,7 +11,12 @@ struct ContentView: View {
     @State private var remoteCommandsRegistered: Bool = false
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "tvOSContentView")
-    private let pollTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    private let pollTimer: Publishers.Autoconnect<Timer.TimerPublisher>
+
+    /// `pollInterval`: tests set it so one path at a time is under test.
+    init(pollInterval: TimeInterval = 1.0) {
+        pollTimer = Timer.publish(every: pollInterval, on: .main, in: .common).autoconnect()
+    }
 
     var body: some View {
         Group {
@@ -74,7 +79,11 @@ struct ContentView: View {
         }
         .onAppear { startPlayerRegistration() }
         .onReceive(pollTimer) { _ in refreshConnectionStatus() }
-        .onReceive(NotificationCenter.default.publisher(for: .slimProtoDidConnect)) { _ in showTabsOnceServerAnswers() }
+        // LMS's first frame on a new connection: the socket is alive and LMS has
+        // read our HELO, so show the tabs now, not at the next tick of the 1 s
+        // poll. (It does not say JSON-RPC is ready.) A server that drops us or
+        // never sends a frame is left to the poll.
+        .onReceive(NotificationCenter.default.publisher(for: .slimProtoSessionEstablished)) { _ in refreshConnectionStatus() }
     }
 
     // MARK: - Connecting state
@@ -147,19 +156,6 @@ struct ContentView: View {
 
         if nowConnected && !remoteCommandsRegistered {
             registerRemoteCommands(coordinator: coordinator)
-        }
-    }
-
-    /// A connection was just made. LMS's first message on it means it has
-    /// taken our HELO and knows this player, so the tabs' first requests are
-    /// answered: show them then, not at the next tick of the 1 s poll. A
-    /// server that drops us or never answers is left to the poll.
-    private func showTabsOnceServerAnswers() {
-        guard !isConnected, let coordinator, coordinator.isConnected else { return }
-        if coordinator.connectionIsLive {
-            refreshConnectionStatus()
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { showTabsOnceServerAnswers() }
         }
     }
 
