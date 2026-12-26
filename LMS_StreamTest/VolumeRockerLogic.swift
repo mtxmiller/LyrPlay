@@ -26,8 +26,7 @@ import Foundation
 /// Re-center bookkeeping: each `.recenter` the shell performs fires one event
 /// landing ≈baseline. `pendingRecenters` swallows exactly that one event; a
 /// REAL press that lands on the baseline classifies normally once the counter
-/// is drained. The counter never exceeds 1 because a second slider-write to the
-/// same value fires no event.
+/// is drained. The next event always drains it, wherever it lands.
 struct VolumeRockerLogic {
 
     enum Action: Equatable {
@@ -126,17 +125,18 @@ struct VolumeRockerLogic {
                                 target: Float = recenterTarget) -> [Action] {
         guard isEngaged else { return [] }
 
-        // Self-inflicted re-center write lands ≈ the baseline target: swallow
-        // exactly one per outstanding recenter.
-        if pendingRecenters > 0 && abs(new - target) < Self.recenterEpsilon {
-            pendingRecenters -= 1
-            return []
-        }
+        // The shell hides the samples of a re-center and reports once when it is
+        // over: at the baseline target (swallowed), or somewhere else when a press
+        // landed on top of the write. Either way none is outstanding any more, and
+        // in the second case the slider may need another one below.
+        let recenterEnded = pendingRecenters > 0
+        pendingRecenters = 0
+        if recenterEnded && abs(new - target) < Self.recenterEpsilon { return [] }
 
-        guard new != old else { return [] }
+        guard new != old || recenterEnded else { return [] }
 
         var actions: [Action] = []
-        if now - lastPressAt >= Self.coalescingWindow {
+        if new != old && now - lastPressAt >= Self.coalescingWindow {
             actions.append(new > old ? .pressUp : .pressDown)
             lastPressAt = now
         }
@@ -151,9 +151,9 @@ struct VolumeRockerLogic {
         // not care where the slider sits, so leave it alone in the midrange and
         // recenter only once it has drifted to the edge of the detectable band.
         let nearRail = new <= Self.baselineMin || new >= Self.baselineMax
-        if nearRail && pendingRecenters == 0 {
+        if nearRail {
             actions.append(.recenter)
-            pendingRecenters += 1
+            pendingRecenters = 1
         }
         return actions
     }
