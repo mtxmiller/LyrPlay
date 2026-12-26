@@ -9,8 +9,10 @@ import Foundation
 /// shared SettingsManager's server address is changed in memory only and put back.
 final class PauseThenPlayTests: XCTestCase {
 
-    /// Pauses and resumes as LMS does (Commands.pm pauseCommand): only a change
-    /// of mode does anything or reaches the player.
+    /// Pauses and resumes as LMS does (Commands.pm pauseCommand, StreamingController.pm):
+    /// only a change of mode does anything, a pause reaches the player after a
+    /// fade and only if LMS is still paused, and none is taken while a song
+    /// that starts by itself is buffering (until its STMs).
     private final class LMS {
         let slim: SlimServer
         let web: WebServer
@@ -19,6 +21,7 @@ final class PauseThenPlayTests: XCTestCase {
         private var answersStatus = true
         private var pausesToDrop = 0
         private var pauses = 0
+        private var startsBeforeThisSong: Int?   // set while buffering
 
         init() throws {
             slim = try SlimServer()
@@ -30,7 +33,8 @@ final class PauseThenPlayTests: XCTestCase {
             lock.lock(); defer { lock.unlock() }
             if body.contains(#"["pause","1"]"#) {
                 pauses += 1
-                if pausesToDrop > 0 { pausesToDrop -= 1 } else if mode == "play" { mode = "pause"; strm("p") }
+                if let starts = startsBeforeThisSong, slim.count(of: "STMs") > starts { startsBeforeThisSong = nil }
+                if pausesToDrop > 0 { pausesToDrop -= 1 } else if mode == "play", startsBeforeThisSong == nil { pause() }
             } else if body.contains(#"["pause","0"]"#) {
                 if mode == "pause" { mode = "play"; strm("u") }
             } else if body.contains(#"["status","#) {
@@ -38,6 +42,14 @@ final class PauseThenPlayTests: XCTestCase {
                 return (200, #"{"result":{"mode":"\#(mode)","player_connected":1,"time":5,"duration":20,"playlist_cur_index":0,"playlist_tracks":1}}"#)
             }
             return nil
+        }
+
+        private func pause() {
+            mode = "pause"
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3125) { [self] in
+                lock.lock(); defer { lock.unlock() }
+                if mode == "pause" { strm("p") }
+            }
         }
 
         private func strm(_ command: Character) {
@@ -51,12 +63,13 @@ final class PauseThenPlayTests: XCTestCase {
         var pauseCount: Int { lock.lock(); defer { lock.unlock() }; return pauses }
         var currentMode: String { lock.lock(); defer { lock.unlock() }; return mode }
 
+        func startBuffering() { lock.lock(); startsBeforeThisSong = slim.count(of: "STMs"); lock.unlock() }
+
         /// Pause and Play in Material.
         func press(_ newMode: String) {
             lock.lock(); defer { lock.unlock() }
             guard mode != newMode else { return }
-            mode = newMode
-            strm(newMode == "play" ? "u" : "p")
+            if newMode == "pause" { pause() } else { mode = newMode; strm("u") }
         }
     }
 
@@ -145,6 +158,58 @@ final class PauseThenPlayTests: XCTestCase {
         XCTAssertEqual(lms.currentMode, "play")
     }
 
+    /// LMS says "pause" at once, but sends its 'p' only after the fade.
+    func testAPlayFromMaterialDuringTheFadeOfAPauseCounts() {
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertTrue(runMain(upTo: 2) { self.lms.currentMode == "pause" })
+        runMain(upTo: 0.15) { false }
+        lms.press("play")
+        XCTAssertTrue(runMain(upTo: 3) { self.isPlaying }, "Play from Material was held")
+        runMain(upTo: 1) { false }
+        XCTAssertTrue(isPlaying)
+        XCTAssertEqual(lms.pauseCount, 1)
+    }
+
+    /// LMS paused, but the reply to the request is lost: no second pause
+    /// after a Play in Material.
+    func testAPauseWhoseReplyIsLostIsNotSentAgainAfterLMSPaused() {
+        let request = #"["pause","1"]"#
+        lms.web.holdRequests(containing: request)
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertTrue(runMain(upTo: 3) { self.lms.web.heldCount == 1 })
+        lms.press("pause")
+        runMain(upTo: 0.6) { false }   // its 'p' arrives
+        URLSession.lms.getAllTasks { tasks in
+            tasks.filter { $0.originalRequest?.httpBody.map { String(decoding: $0, as: UTF8.self).contains(request) } ?? false }
+                .forEach { $0.cancel() }
+        }
+        lms.web.releaseHeld(with: "{}")
+        lms.press("play")
+        XCTAssertTrue(runMain(upTo: 3) { self.isPlaying })
+        runMain(upTo: 3) { false }
+        XCTAssertEqual(lms.pauseCount, 0, "paused again after the Play")
+        XCTAssertTrue(isPlaying)
+    }
+
+    /// LMS drops a pause while the first song is opening, and the song starts
+    /// without a 'u'.
+    func testAPauseWhileTheSongIsOpeningKeepsItSilent() {
+        coordinator.didStopStream()
+        AudioManager.shared.stopPushStreamPlayback()
+        lms.startBuffering()
+        coordinator.didStartDirectStream(url: "http://127.0.0.1:\(lms.web.port)/stream.wav", format: "WAV", startTime: 0,
+                                         replayGain: 1, autostart: UInt8(ascii: "3"))
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertFalse(AudioManager.shared.hasPushStream(), "precondition: still opening")
+        XCTAssertTrue(runMain(upTo: 3) { self.lms.currentMode == "pause" }, "LMS was not asked again: \(AudioManager.shared.getPlayerState())")
+        runMain(upTo: 1) { false }
+        XCTAssertFalse(isPlaying)
+
+        coordinator.sendLockScreenCommand("play")
+        XCTAssertTrue(runMain(upTo: 5) { self.isPlaying }, "the next Play did not start it")
+        XCTAssertEqual(lms.currentMode, "play")
+    }
+
     /// Leaving the car on a network that answers no status request.
     func testAPlayOnThePhoneEndsThePauseRetries() {
         lms.setAnswersStatus(false)
@@ -163,7 +228,7 @@ final class PauseThenPlayTests: XCTestCase {
         var finished = false
         coordinator.sendPauseWithConfirmation(maxRetries: 3) { _ in finished = true }
         XCTAssertTrue(runMain(upTo: 0.9) { self.lms.currentMode == "pause" })
-        runMain(upTo: 0.2) { false }   // its 'p' arrives
+        runMain(upTo: 0.6) { false }   // its 'p' arrives
         lms.press("play")
         XCTAssertTrue(runMain(upTo: 12) { finished })
         runMain(upTo: 1) { false }
