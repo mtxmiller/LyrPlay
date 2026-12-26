@@ -131,4 +131,13 @@ struct PagedListTests {
         #expect(list.items.map(\.index) == rows.indices.filter { $0 != 10 })
         #expect(list.items.filter { $0.id == "1" }.map(\.index) == [1, 3, 600])
     }
+
+    /// The list shows songs the player's virtual library hides, so the queue
+    /// must be loaded with them: `play_index` counts them.
+    @Test func aSongIsPlayedFromTheWholeAlbumOrPlaylist() {
+        let album = BuiltinTrackListView.Source.album(id: "5", title: "").playCommand(at: 3)
+        #expect(album as NSArray == ["playlistcontrol", "cmd:load", "album_id:5", "play_index:3", "library_id:-1"] as NSArray)
+        let playlist = BuiltinTrackListView.Source.playlist(id: "7", title: "").playCommand(at: 3)
+        #expect(playlist as NSArray == ["playlist", "loadtracks", "playlist.id=7", "", "", 3] as NSArray)
+    }
 }

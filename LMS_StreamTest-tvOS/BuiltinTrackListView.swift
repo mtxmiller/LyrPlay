@@ -6,10 +6,8 @@ import os.log
 /// Renders the tracks of a library album (`["titles", 0, N, "album_id:X",
 /// "tags:daltcj"]` — CarPlay `:2235` pattern) or a saved playlist
 /// (`["playlists", "tracks", 0, N, "playlist_id:X", "tags:dalcj"]` — CarPlay
-/// `:755` pattern). Select on a track plays from that index using the
-/// **atomic** `playlistcontrol cmd:load <kind>_id:X play_index:N` form —
-/// CarPlay `:2404` (album) and `:452` (playlist) both use it successfully.
-/// One JSON-RPC per Select; no two-command race.
+/// `:755` pattern). Select on a track plays from that index with one atomic
+/// JSON-RPC (`Source.playCommand`); no two-command race.
 ///
 /// Reached from three different push mechanisms (the same view, different
 /// hosts):
@@ -43,6 +41,18 @@ struct BuiltinTrackListView: View {
             switch self {
             case .album(let id, _): return "album_id:\(id)"
             case .playlist(let id, _): return "playlist_id:\(id)"
+            }
+        }
+
+        /// Replaces the queue and starts at `index` of the list shown. That
+        /// list is the whole library's, but `playlistcontrol` leaves out what
+        /// the player's virtual library hides, which moves every later song.
+        /// `library_id:-1` (all) turns that off for an album; for a playlist
+        /// only `loadtracks` does.
+        func playCommand(at index: Int) -> [Any] {
+            switch self {
+            case .album: return ["playlistcontrol", "cmd:load", idParam, "play_index:\(index)", "library_id:-1"]
+            case .playlist(let id, _): return ["playlist", "loadtracks", "playlist.id=\(id)", "", "", index]
             }
         }
 
@@ -233,8 +243,6 @@ struct BuiltinTrackListView: View {
     // MARK: - Tap-to-play (play-from-here, atomic)
 
     /// Load the album or playlist and start at the tapped track in one shot.
-    /// `playlistcontrol cmd:load <kind>_id:X play_index:N` — proven atomic in
-    /// CarPlay (`CarPlaySceneDelegate.swift:452` and `:2404`).
     private func playFromHere(track: Track) {
         os_log(.info, log: logger, "▶️ Play from here: %{public}s [%d]", track.title, track.index)
         let cmd: [String: Any] = [
@@ -242,7 +250,7 @@ struct BuiltinTrackListView: View {
             "method": "slim.request",
             "params": [
                 ControlledPlayer.shared.targetID,
-                ["playlistcontrol", "cmd:load", source.idParam, "play_index:\(track.index)"]
+                source.playCommand(at: track.index)
             ]
         ]
         coordinator.sendJSONRPCCommandDirect(cmd) { _ in }
