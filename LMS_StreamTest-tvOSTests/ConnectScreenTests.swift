@@ -28,7 +28,7 @@ final class ConnectScreenTests: XCTestCase {
         savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
         saved = (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort,
                  settings.serverWebUseHTTPS, settings.currentActiveServer)
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try loopbackListener()
         let ready = expectation(description: "listening")
         listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
         listener.newConnectionHandler = { [weak self] connection in

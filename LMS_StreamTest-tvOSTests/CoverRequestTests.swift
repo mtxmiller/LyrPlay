@@ -245,7 +245,7 @@ final class CoverServer {
         let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Error")\r\nContent-Type: image/png\r\n"
             + "Content-Length: \(picture.count)\r\nCache-Control: \(cacheControl)\r\nConnection: close\r\n\r\n"
         reply = Data(head.utf8) + picture
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try loopbackListener()
         listener.newConnectionHandler = { [weak self] connection in
             guard let self = self else { return }
             connection.start(queue: self.queue)

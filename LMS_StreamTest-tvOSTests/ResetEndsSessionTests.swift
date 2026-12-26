@@ -794,7 +794,7 @@ final class SlimServer {
     private var received: [Data] = []
 
     init() throws {
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try loopbackListener()
         listener.newConnectionHandler = { [weak self] connection in
             guard let self = self else { return }
             self.lock.lock()
@@ -881,7 +881,7 @@ final class WebServer {
     }
 
     init() throws {
-        listener = try NWListener(using: .tcp, on: .any)
+        listener = try loopbackListener()
         listener.newConnectionHandler = { [weak self] connection in
             guard let self = self else { return }
             self.lock.lock()
@@ -1033,6 +1033,18 @@ final class WebServer {
         wav += Data("data".utf8) + le(dataSize) + Data(count: Int(dataSize))
         return wav
     }
+}
+
+/// A TCP listener on 127.0.0.1 only, on a port the system picks.
+/// (Not `NWListener(using: .tcp, on: .any)`: that one is an IPv6 listener,
+/// and the system gives it a port another program may hold on IPv4. The
+/// app's connection to 127.0.0.1 then reaches that program, not the test's
+/// server: Tailscale's 49156 answered with a 401 and its 60640 did not
+/// answer at all, bd 92bz.43.)
+func loopbackListener() throws -> NWListener {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    return try NWListener(using: parameters)
 }
 
 func startAndWait(_ listener: NWListener, on queue: DispatchQueue) throws {
