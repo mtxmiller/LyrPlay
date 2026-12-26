@@ -5855,7 +5855,11 @@ extension SlimProtoCoordinator {
             return
         }
         
-        var request = URLRequest(url: URL(string: settings.buildURLString(path: "/jsonrpc.js"))!)
+        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")) else {
+            os_log(.error, log: logger, "Invalid server URL for the metadata request")
+            return
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")

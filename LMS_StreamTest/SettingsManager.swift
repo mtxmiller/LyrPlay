@@ -1021,9 +1021,14 @@ class SettingsManager: ObservableObject {
     ) async -> ConnectionTestResult {
         os_log(.info, log: logger, "Testing connection to %{public}s", host)
 
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else {
+        guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .invalidHost("Host address cannot be empty")
+        }
+        guard let cleanHost = LMSConnections.host(fromTyped: host) else {
+            return .invalidHost(LMSConnections.invalidHostMessage)
+        }
+        guard (1...65535).contains(webPort), (1...65535).contains(slimProtoPort) else {
+            return .invalidHost("Ports must be between 1 and 65535")
         }
 
         // Note: Local network permission is triggered by server discovery UDP broadcasts
