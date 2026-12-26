@@ -14,8 +14,10 @@ Config: ~/.config/lyrplay/testflight.env (KEY=VALUE lines) or the environment:
 """
 import argparse
 import base64
+import http.client
 import json
 import os
+import shlex
 import ssl
 import sys
 import time
@@ -84,12 +86,33 @@ def make_token(cfg):
 
 class APIError(Exception):
     def __init__(self, status, body):
-        super().__init__(f"HTTP {status}: {body}")
-        self.status = status
+        super().__init__(f"HTTP {status}: {body}" if status else f"no answer: {body}")
+        self.status = status   # 0: no answer at all
         self.body = body
+
+    @property
+    def temporary(self):
+        """404 too: App Store Connect answers "no resource 'builds'" for a
+        build it has just called VALID."""
+        return self.status in (0, 404, 429) or self.status >= 500
+
+
+RETRY_DELAYS = (5, 15, 30, 60, 60)
 
 
 def api(cfg, method, path, body=None):
+    for delay in RETRY_DELAYS:
+        try:
+            return api_once(cfg, method, path, body)
+        except APIError as e:
+            if not e.temporary:
+                raise
+            print(f"App Store Connect: {e}\nTrying again in {delay}s", flush=True)
+            time.sleep(delay)
+    return api_once(cfg, method, path, body)
+
+
+def api_once(cfg, method, path, body):
     url = path if path.startswith("http") else BASE + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -102,6 +125,8 @@ def api(cfg, method, path, body=None):
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
         raise APIError(e.code, e.read().decode(errors="replace")) from None
+    except (OSError, http.client.HTTPException) as e:   # URLError and timeouts are OSErrors
+        raise APIError(0, repr(e)) from None
 
 
 def app_id(cfg):
@@ -214,6 +239,8 @@ def cmd_distribute(cfg, args):
                 "relationships": {"build": {"data": {"type": "builds", "id": build_id}}}}})
             print("Submitted for TestFlight beta review")
         except APIError as e:
+            if e.temporary:
+                raise
             # 409 when already submitted or approved; report, don't fail.
             print(f"Beta review submission not accepted: {e}")
 
@@ -238,7 +265,10 @@ def main():
     try:
         {"groups": cmd_groups, "check-build": cmd_check_build, "distribute": cmd_distribute}[args.cmd](cfg, args)
     except APIError as e:
-        sys.exit(f"App Store Connect API error: {e}")
+        hint = ""
+        if args.cmd == "distribute":
+            hint = f"\nThe build is uploaded; don't upload it again. To finish, run: {shlex.join(['python3', *sys.argv])}"
+        sys.exit(f"App Store Connect API error: {e}{hint}")
 
 
 if __name__ == "__main__":

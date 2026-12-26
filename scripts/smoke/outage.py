@@ -40,7 +40,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O11 | no outage: paused, app frozen 40s (like iOS suspending it), lock-screen Play as it wakes | LMS playing again (the button reached LMS, not just the phone's old buffer) |
 | O12 | phase 2: 120s offline, Next; then the web side is back while SlimProto still refuses (20s) | LMS on the next track at the time played there (±6s): a save during the refusals must not put back LMS's old track |
 | O10 | phase 2: paused, app quit, relaunched with the server unreachable (150s), "Play Saved Music" | LMS lands where the saved music got to (±8s), playing |
-| O13 | phase 2: last track of the playlist, 150s offline, its copy ends (repeat off) | LMS never behind what was heard, on the last track or stopped; 25s later not wrapped to track 0 |
+| O13 | phase 2: last track of the playlist, 150s offline, its copy ends (repeat off) | the last track never plays again; 25s later LMS stopped, not wrapped to track 0 |
 | O14 | phase 2: as O13 with repeat all | LMS playing: the wrap (track 0) or the end of the last track, never replaying what was heard |
 | O15 | phase 2: shuffle on, 240s offline across a boundary | LMS on the track (by id) and time continuous playback in SHUFFLED order would give (±6s) |
 | O42 | shuffle on, 330s offline (LMS forgets the player and loads the queue again in a new shuffle order) — slow, run only when named | LMS on the song the copies reached (by id, wherever it is in the new order) at the continuous time (±6s), then on in the new order |
@@ -537,23 +537,38 @@ def o13_end_of_playlist_offline(oracle, album_id):
     deadline = time.time() + 45
     while time.time() < deadline and not connected(oracle):
         time.sleep(1)
-    time.sleep(12)
+    watch_for_replay(oracle, last, 12)
     s = oracle.status()
     print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s (last track {last}, {durations[last]:.0f}s)")
     if s["mode"] == "play":
         if s["index"] != last:
             raise CheckFailed(f"playing track {s['index']} after the playlist ended offline (expected {last} or stop)")
-        if s["time"] < durations[last] - 50:
-            raise CheckFailed(f"playing the last track from {s['time']:.1f}s: behind what was already heard")
     elif s["mode"] != "stop":
         raise CheckFailed(f"mode {s['mode']} after the playlist ended offline")
     settle_after_playlist_end(oracle, last)
 
 
+def watch_for_replay(oracle, last, seconds):
+    """The last track was heard to its end offline: LMS may show it for a
+    moment, but not play it. Watched all the time, because a replay from LMS's
+    frozen time is over in half a minute. A jump forward is not playing."""
+    prev, w_prev, played = oracle.status(), time.time(), 0
+    deadline = w_prev + seconds
+    while time.time() < deadline:
+        time.sleep(1)
+        s, w = oracle.status(), time.time()
+        step = s["time"] - prev["time"]
+        if s["mode"] == "play" and s["index"] == prev["index"] == last and 0 < step < w - w_prev + 1:
+            played += step
+        if played > 5:
+            raise CheckFailed(f"replaying the last track, now at {s['time']:.1f}s: already heard to its end")
+        prev, w_prev = s, w
+
+
 def settle_after_playlist_end(oracle, last):
     """25s later LMS must have stopped (repeat off): a jump to the end of the
     last track is a "next track" to LMS, which wraps to track 0 and plays."""
-    time.sleep(25)
+    watch_for_replay(oracle, last, 25)
     s = oracle.status()
     print(f"   … 25s later: LMS {s['mode']} at track {s['index']} {s['time']:.1f}s")
     if s["mode"] == "play" and s["index"] != last:
@@ -579,13 +594,11 @@ def o14_repeat_all_offline(oracle, album_id):
         fault("/kill?scope=http")
         outage(150, "drop")
         wait_back(oracle, timeout=45)
-        time.sleep(8)
+        watch_for_replay(oracle, last, 8)
         s = watch_monotonic(oracle, 6)
         print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s (last track {last})")
         if s["mode"] != "play":
             raise CheckFailed(f"mode {s['mode']}, expected play (repeat all)")
-        if s["index"] == last and s["time"] < durations[last] - 50:
-            raise CheckFailed(f"replaying the last track from {s['time']:.1f}s: already heard")
         if s["index"] not in (0, last):
             raise CheckFailed(f"on track {s['index']}, expected the wrap (0) or the end of {last}")
     finally:
@@ -808,14 +821,12 @@ def o21_copies_ran_out_forgotten(oracle, album_id):
     deadline = time.time() + 45
     while time.time() < deadline and not connected(oracle):
         time.sleep(1)
-    time.sleep(15)
+    watch_for_replay(oracle, last, 15)
     s = oracle.status()
     print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s (last track {last}, {durations[last]:.0f}s)")
     if s["mode"] == "play":
         if s["index"] != last:
             raise CheckFailed(f"playing track {s['index']} after the playlist ended offline (expected {last} or stop)")
-        if s["time"] < durations[last] - 50:
-            raise CheckFailed(f"playing the last track from {s['time']:.1f}s: behind what was already heard")
     elif s["mode"] != "stop":
         raise CheckFailed(f"mode {s['mode']} after the playlist ended offline")
     settle_after_playlist_end(oracle, last)
