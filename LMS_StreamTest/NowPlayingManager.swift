@@ -490,6 +490,8 @@ class NowPlayingManager: ObservableObject {
 
         #if os(tvOS)
         reportPlaybackStateForIdleTimer(isPlaying)
+        #else
+        PlaybackSessionController.shared.applyIdleTimerSetting()
         #endif
     }
 

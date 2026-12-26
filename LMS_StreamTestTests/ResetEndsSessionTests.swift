@@ -375,14 +375,14 @@ final class ResetEndsSessionTests: XCTestCase {
         coordinator.sendLockScreenCommand("pause")
         XCTAssertTrue(coordinator.holdUnpauseForPendingUserPause(),
                       "precondition: an unpause now is held and answered with a pause")
-        // That pause belongs to the old session: let it arrive before the reset.
-        XCTAssertTrue(runMain(upTo: 5) { self.web.requests(since: 0).contains { $0.contains(#""pause""#) } })
+        // Both pauses belong to the old session: let them arrive before the reset.
+        XCTAssertTrue(runMain(upTo: 5) { self.web.requests(since: 0).filter { $0.contains(#""pause""#) }.count == 2 })
 
         coordinator.endSessionForReset()
         try connect(coordinator, expectedConnections: 2)
         let mark = web.requestCount
         XCTAssertFalse(coordinator.holdUnpauseForPendingUserPause(), "the new server's unpause was held for the old pause")
-        // The delayed sends of the old pause (0.5 s) and its retries would be out by now.
+        // Another send of the old pause would be out by now.
         let wait = Date().addingTimeInterval(0.8)
         runMain(upTo: 1) { Date() >= wait }
         XCTAssertEqual(web.requests(since: mark).filter { $0.contains(#""pause""#) }, [], "a pause was sent to the new server")
@@ -751,6 +751,45 @@ final class ResetEndsSessionTests: XCTestCase {
         XCTAssertEqual(coordinator.copyOwnership.bufferedOwner, a)
     }
 
+    /// Back online after playing offline, LMS is asked where its queue is
+    /// before it is moved to the phone. Leaving the car meanwhile: the move
+    /// must not start the music again.
+    func testAPauseWhileLMSIsAskedWhereToMoveIsNotUndoneByTheMove() throws {
+        let a = try XCTUnwrap(ServerIdentity(uuid: Self.serverA))
+        let coordinator = try sessionWithASavedCopy(of: a)
+        defer { endPlayback(coordinator) }
+        strm(coordinator)
+        RecoveryStore.shared.setIndex(0)
+        let at5 = Self.statusForStrm.replacingOccurrences(of: #""time":0"#, with: #""player_connected":1,"time":5"#)
+        XCTAssertTrue(runMain(upTo: 10) {
+            self.web.release(containing: #""status""#, with: at5)   // the clock's polls
+            return coordinator.getCurrentTimeForSaving() > 5
+        }, "precondition: a position to move LMS to")
+        coordinator.disconnect()
+        XCTAssertTrue(runMain(upTo: 5) { !coordinator.isConnected })
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertTrue(coordinator.lifeboatPausedLocally, "precondition: paused offline")
+        runMain(upTo: 15) { false }   // no move is sent within 15 s of a stream LMS started
+        coordinator.sendLockScreenCommand("play")
+        XCTAssertTrue(runMain(upTo: 5) { AudioManager.shared.getPlayerState() == "Playing" }, "precondition: plays offline")
+
+        // Not `connect(_:expectedConnections:)`: the app reconnects by itself too.
+        coordinator.connect()
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.isConnected && self.slim.helo(ofConnection: self.slim.connectionCount - 1) != nil })
+        slim.send(Self.frame("vers", payload: Array("9.0.0".utf8)), thenClose: false)
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.connectionIsLive }, "precondition: back online")
+        web.release(containing: "serverstatus", with: serverStatus(uuid: a.uuid, listsUs: true))
+        let lookup = #""status",0,500"#
+        XCTAssertTrue(runMain(upTo: 10) { self.web.heldCount(containing: lookup) == 1 }, "precondition: LMS is asked where to move")
+        let mark = web.requestCount
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertTrue(runMain(upTo: 5) { self.web.requests(since: mark).contains { $0.contains(#"["pause","1"]"#) } })
+        web.release(containing: lookup, with: Self.statusForStrm)
+        web.releaseHeld(with: Self.statusForStrm)
+        XCTAssertTrue(runMain(upTo: 10) { self.web.requests(since: mark).contains { $0.contains(#""jump""#) } }, "LMS was not moved")
+        XCTAssertTrue(AudioManager.shared.isSilentRecoveryMuted, "the move starts audible playback")
+    }
+
     /// Paused, the connection is lost and both servers are unreachable:
     /// automatic failover moves Settings to the backup without connecting.
     /// The copies stay those of the server of the session (Play must still
@@ -820,6 +859,18 @@ final class SlimServer {
         lock.lock(); defer { lock.unlock() }
         guard index < received.count, received[index].count >= 34 else { return nil }
         return Array(received[index].prefix(34))
+    }
+
+    /// How often the newest connection sent `code` (a STAT's event).
+    func count(of code: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard var rest = received.last else { return 0 }
+        var found = 0
+        while let range = rest.range(of: Data(code.utf8)) {
+            found += 1
+            rest = rest[range.upperBound...]
+        }
+        return found
     }
 
     /// To the newest connection.

@@ -475,7 +475,7 @@ class SettingsManager: ObservableObject {
         serverWebUseHTTPS = UserDefaults.standard.object(forKey: Keys.serverWebUseHTTPS) as? Bool ?? false
         serverAllowSelfSignedCert = UserDefaults.standard.object(forKey: Keys.serverAllowSelfSignedCert) as? Bool ?? false
         serverSlimProtoPort = UserDefaults.standard.object(forKey: Keys.serverSlimProtoPort) as? Int ?? 3483
-        playerName = UserDefaults.standard.string(forKey: Keys.playerName) ?? ""
+        playerName = Self.cleanPlayerName(UserDefaults.standard.string(forKey: Keys.playerName) ?? "")
         playerMACAddress = UserDefaults.standard.string(forKey: Keys.playerMACAddress) ?? ""
         connectionTimeout = UserDefaults.standard.object(forKey: Keys.connectionTimeout) as? TimeInterval ?? 10.0
         // Load CBass-specific buffer settings
@@ -1374,6 +1374,11 @@ class SettingsManager: ObservableObject {
     }
     
     // REMOVED: Legacy capabilities string building - now hardcoded in SlimProtoClient
+
+    /// LMS ends the names it sends with a NUL; older versions stored it.
+    static func cleanPlayerName(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
+    }
 
     var effectivePlayerName: String {
         if !playerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
