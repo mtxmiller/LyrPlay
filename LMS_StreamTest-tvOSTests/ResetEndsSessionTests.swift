@@ -793,8 +793,8 @@ final class SlimServer {
     private var connections: [NWConnection] = []
     private var received: [Data] = []
 
-    init() throws {
-        listener = try loopbackListener()
+    init(port: Int = 0) throws {
+        listener = try loopbackListener(port: port)
         listener.newConnectionHandler = { [weak self] connection in
             guard let self = self else { return }
             self.lock.lock()
@@ -1055,9 +1055,11 @@ final class WebServer {
 /// app's connection to 127.0.0.1 then reaches that program, not the test's
 /// server: Tailscale's 49156 answered with a 401 and its 60640 did not
 /// answer at all, bd 92bz.43.)
-func loopbackListener() throws -> NWListener {
+/// `port` 0: any free one.
+func loopbackListener(port: Int = 0) throws -> NWListener {
     let parameters = NWParameters.tcp
-    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    parameters.allowLocalEndpointReuse = port != 0   // the listener before it has just closed
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: UInt16(port)) ?? .any)
     return try NWListener(using: parameters)
 }
 
