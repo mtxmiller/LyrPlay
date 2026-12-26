@@ -670,12 +670,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         let playerID = SettingsManager.shared.playerMACAddress
 
-        // Use playlistcontrol with play_index to load and start at specific track
+        // Not playlistcontrol: that leaves out what the player's virtual library
+        // hides, and trackIndex is a place in the whole playlist.
         if let numericId = playlist.originalNumericId {
             let loadCommand: [String: Any] = [
                 "id": 1,
                 "method": "slim.request",
-                "params": [playerID, ["playlistcontrol", "cmd:load", "playlist_id:\(numericId)", "play_index:\(trackIndex)"]]
+                "params": [playerID, ["playlist", "loadtracks", "playlist.id=\(numericId)", "", "", trackIndex]]
             ]
 
             coordinator.sendJSONRPCCommandDirect(loadCommand) { [weak self] loadResponse in
@@ -3513,11 +3514,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         let playerID = SettingsManager.shared.playerMACAddress
 
-        // Use playlistcontrol with play_index to load album and start at specific track
+        // Use playlistcontrol with play_index to load album and start at specific track.
+        // library_id:-1 (all): the player's virtual library would leave songs out,
+        // and trackIndex is a place in the whole album.
         let loadCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": [playerID, ["playlistcontrol", "cmd:load", "album_id:\(album.id)", "play_index:\(trackIndex)"]]
+            "params": [playerID, ["playlistcontrol", "cmd:load", "album_id:\(album.id)", "play_index:\(trackIndex)", "library_id:-1"]]
         ]
 
         coordinator.sendJSONRPCCommandDirect(loadCommand) { [weak self] loadResponse in

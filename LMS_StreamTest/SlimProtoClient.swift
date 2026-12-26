@@ -302,7 +302,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         socketConnectedAt = nil
         socketStale = false
         socketHost = ""
-        os_log(.info, log: logger, "🔌 Connection attempt to another address abandoned")
+        os_log(.info, log: logger, "🔌 Connection attempt abandoned")
     }
     
     /// The network path changed: the next connect() replaces the socket even if it
@@ -351,6 +351,8 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     func disconnect() {
         if socket.isConnected {
             socket.disconnect()
+        } else if !socket.isDisconnected {
+            abandonAttempt()   // it would connect while the caller waits
         }
         isConnected = false
         hasRequestedInitialStatus = false

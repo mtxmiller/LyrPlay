@@ -42,7 +42,7 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Components
     private let client: SlimProtoClient
     private let commandHandler: SlimProtoCommandHandler
-    private let connectionManager: SlimProtoConnectionManager
+    let connectionManager: SlimProtoConnectionManager
     private let audioManager: AudioManager
     private let simpleTimeTracker: SimpleTimeTracker // NEW: Material-style time tracking
     #if os(iOS)
@@ -99,10 +99,11 @@ class SlimProtoCoordinator: ObservableObject {
     private var wasPlayingBeforeDisconnect: Bool = false
 
     // Slow link (bd jbbf, tes3; policies in LinkStarvationPolicy.swift)
-    /// When the user's pause was applied on the phone and LMS has yet to confirm it (strm 'p').
+    /// When the user's pause was applied on the phone; nil once LMS has carried it out
+    /// (strm 'p', or its status says so): what plays after that is a new wish.
     private var userPausePendingSince: Date?
     /// The user's latest pause press; a later play, next, previous or stop clears it.
-    /// A pause whose send was delayed (reconnect wait, the 0.5 s wait, a retry) is
+    /// A pause whose send was delayed (reconnect wait, a retry) is
     /// dropped when it no longer matches: it would land on top of the newer command
     /// (bd th5j, car log 2026-12-04: pause then play 0.9 s apart on a dead connection).
     private var userPauseIntent: UUID?
@@ -1201,16 +1202,7 @@ class SlimProtoCoordinator: ObservableObject {
         streamConnectionEpoch += 1
         streamRerequest.void()
         audioManager.forgetSupersededStreamOpen()
-        // A playlist recovery under way stands down (as when a user play
-        // takes a silent one over): its server wait, its pause and its
-        // re-sends are for the old session. Nothing stays muted for the next.
-        recoveryGeneration += 1
-        isRecoveryInProgress = false
-        currentRecoveryIsSilent = false
-        silentRecoveryPauseGeneration = nil
-        silentRecoveryWaiting = false
-        awaitingSilentRecoveryUnmute = false
-        audioManager.disableSilentRecoveryMode()
+        standDownRecovery()
         lifeboatRestartMuted = false
         // Nothing the user asked for is still wanted: a pause LMS never
         // confirmed would hold the next server's unpause and be sent again.
@@ -1265,6 +1257,20 @@ class SlimProtoCoordinator: ObservableObject {
         client.abandonConnection()
     }
 
+    /// A playlist recovery under way stands down (as when a user play
+    /// takes a silent one over): its server wait, its pause and its
+    /// re-sends are for the old session. Nothing stays muted for the next.
+    /// Stop the audio first.
+    private func standDownRecovery() {
+        recoveryGeneration += 1
+        isRecoveryInProgress = false
+        currentRecoveryIsSilent = false
+        silentRecoveryPauseGeneration = nil
+        silentRecoveryWaiting = false
+        awaitingSilentRecoveryUnmute = false
+        audioManager.disableSilentRecoveryMode()
+    }
+
     func disconnect() {
         os_log(.info, log: logger, "🔌 Disconnecting from server with position save")
         DispatchQueue.main.async { [weak self] in
@@ -1297,8 +1303,10 @@ class SlimProtoCoordinator: ObservableObject {
         os_log(.info, log: logger, "🔄 Restarting connection to apply new capabilities...")
         
         // Quick disconnect without position saving (just a reconnect)
-        await MainActor.run { beginConnectionTeardown() }
-        client.disconnect()
+        await MainActor.run {
+            beginConnectionTeardown()
+            client.disconnect()
+        }
         
         // Wait briefly for clean disconnect
         try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
@@ -1321,6 +1329,23 @@ class SlimProtoCoordinator: ObservableObject {
         client.updateServerSettings(host: host, port: port)
 
         os_log(.info, log: logger, "Server settings updated and tracked - Host: %{public}s, Port: %d", host, port)
+    }
+
+    /// Settings › Switch: the user's own change of server. (An automatic
+    /// failover connects by itself, see connectionManagerShouldReconnect.)
+    func switchToOtherServer() {
+        if silentRecoveryOwnsMute {
+            // Its muted stream is the old server's: freed before the mute
+            // lifts, even while it is still opening.
+            audioManager.stop()
+            audioManager.stopPushStreamPlayback()
+            copyOwnership.bufferReleased()
+            standDownRecovery()
+        }
+        connectionManager.resetAllReconnectionTracking()
+        settings.switchToOtherServer()
+        updateServerSettings(host: settings.activeServerHost, port: UInt16(settings.activeServerSlimProtoPort))
+        Task { await restartConnection() }
     }
 
     func resetConnectionManager() {
@@ -1467,6 +1492,8 @@ class SlimProtoCoordinator: ObservableObject {
         // This is when we should send STMs (track started playing)
         // Only after RESP and STMc have been sent
         sendPlaybackEvent("STMs")
+        // As in handleDecoderDidStartPlayback.
+        if holdUnpauseForPendingUserPause() { audioManager.pause() }
     }
     
     deinit {
@@ -1706,7 +1733,7 @@ class SlimProtoCoordinator: ObservableObject {
             guard let self = self, self.awaitingSilentRecoveryUnmute, attemptsLeft > 0,
                   self.recoveryGeneration == generation, !self.silentPauseResendCancelled else { return }
             os_log(.info, log: self.logger, "⏸️ Silent recovery: pause not confirmed - sending again")
-            self.sendNormalJSONRPCCommand("pause")
+            self.sendJSONRPCCommand("pause")
             self.resendSilentRecoveryPauseIfUnconfirmed(generation: generation, attemptsLeft: attemptsLeft - 1)
         }
     }
@@ -1729,9 +1756,7 @@ class SlimProtoCoordinator: ObservableObject {
         // is what leaked the intermittent (~10%) blip.
         awaitingSilentRecoveryUnmute = true
 
-        // Straight to the server: sendJSONRPCCommand("pause") waits 0.5s first,
-        // and every 1/10s here is played (muted) past the saved position.
-        sendNormalJSONRPCCommand("pause")
+        sendJSONRPCCommand("pause")
         resendSilentRecoveryPauseIfUnconfirmed(generation: generation, attemptsLeft: 6)
 
         // Fallback ceiling: if the pause confirmation never arrives, unmute anyway
@@ -2969,7 +2994,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
             followSavedCopiesServer()
 
             // Update client with backup server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
@@ -2993,7 +3018,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
             followSavedCopiesServer()
 
             // Update client with primary server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
@@ -3713,8 +3738,11 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     func didPauseStream() {
         os_log(.info, log: logger, "⏸️ Server pause command")
         if userPausePendingSince != nil {
-            os_log(.default, log: logger, "⏸️ LMS confirmed the user's pause")
-            userPausePendingSince = nil
+            // Right after our STMo this may be LMS's rebuffer, which resumes by itself.
+            if !OutputUnderrunPolicy.pauseIsRebuffer(reportedAt: outputUnderrunReportedAt, now: Date()) {
+                os_log(.default, log: logger, "⏸️ LMS confirmed the user's pause")
+                userPausePendingSince = nil
+            }
             rebufferPausedByServer = false
         } else {
             rebufferPausedByServer = OutputUnderrunPolicy.pauseIsRebuffer(reportedAt: outputUnderrunReportedAt, now: Date())
@@ -4766,7 +4794,7 @@ extension SlimProtoCoordinator {
                 userPausePollResends += 1
                 os_log(.default, log: logger, "⏸️ User pause: LMS still playing - sending the pause again (%d/%d)",
                        userPausePollResends, Self.maxUserPauseResends)
-                sendNormalJSONRPCCommand("pause")
+                sendJSONRPCCommand("pause")
             }
             if userPausePendingSince != nil {
                 // The phone is paused where the user pressed; LMS's running clock is not ours yet.
@@ -4915,17 +4943,27 @@ extension SlimProtoCoordinator {
 
     /// Toggle play/pause for SwiftUI HW handlers (.onPlayPauseCommand on tvOS).
     ///
-    /// Uses the synchronous `commandHandler.isPausedByLockScreen` flag rather than
-    /// `getCurrentInterpolatedTime().playing`. The latter is driven by server STAT
-    /// updates and lags the user's last action by one server roundtrip — fast HW
-    /// presses see stale state and send the wrong command, producing the
-    /// "press-twice-to-resume" bug on tvOS Search/Queue views (hardware-verified
-    /// 2026-05-07). The flag flips the moment we send pause/play locally.
     func toggleLockScreenPlayPause() {
-        if commandHandler.isPausedByLockScreen {
-            sendLockScreenCommand("play")
-        } else {
-            sendLockScreenCommand("pause")
+        sendLockScreenCommand(isPlayingOrAboutTo ? "pause" : "play")
+    }
+
+    /// Follows the audio engine: every pause stops it at once, whether it came
+    /// from here, from LMS or while offline. `commandHandler.isPausedByLockScreen`
+    /// only knows pauses sent from here, so it decides only while no song has
+    /// started.
+    private var isPlayingOrAboutTo: Bool {
+        // Our own Play is on its way: to LMS, or not yet carried out by it.
+        if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil { return true }
+        // A strm 's' whose audio has not begun. The engine may still say
+        // "Paused" (the song before) and the clock "stopped".
+        let songIsStarting = copyDecisionPending || (pendingUnpauseSTMs && commandHandler.isStreamActive)
+        if songIsStarting { return !commandHandler.isPausedByLockScreen }
+
+        switch audioManager.getPlayerState() {
+        case "Playing", "Buffering": return true
+        // Pauses that end by themselves: LMS refilling the buffer, a drift correction.
+        case "Paused": return rebufferPausedByServer || audioManager.isPausedForDriftCorrection
+        default: return !commandHandler.isPausedByLockScreen && getCurrentInterpolatedTime().playing
         }
     }
     
@@ -5004,6 +5042,7 @@ extension SlimProtoCoordinator {
             resumeInPlaceCheck = nil
             remotePlayIntent = nil
             copyFallbackForPlay = nil
+            sendJSONRPCPlayGeneration += 1   // no late retry of a failed Play
         }
 
         if command.lowercased() != "pause" {
@@ -5137,7 +5176,7 @@ extension SlimProtoCoordinator {
             audibleRecoveryTarget = Self.savedRecoveryTarget(
                 hasTimestamp: unit.hasTimestamp, index: unit.index, position: unit.position)
         }
-        sendNormalJSONRPCCommand("play")
+        sendJSONRPCCommand("play")
         return true
     }
 
@@ -5214,28 +5253,6 @@ extension SlimProtoCoordinator {
         }
     }
 
-    private func sendJSONRPCCommand(_ command: String, retryCount: Int = 0) {
-        // CRITICAL FIX: For pause commands, get current server position FIRST
-        if command.lowercased() == "pause" {
-            os_log(.info, log: logger, "🔒 Pause command - getting current server position first")
-            
-            // Wait a moment for sync to complete, then continue with normal pause logic
-            let pauseIntent = userPauseIntent
-            let epoch = currentSessionEpoch
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard self.currentSessionEpoch == epoch else { return }
-                guard self.delayedPauseStillWanted("pause", intent: pauseIntent) else { return }
-                // Now do the normal pause command processing
-                self.sendNormalJSONRPCCommand("pause", retryCount: retryCount)
-            }
-            return
-        }
-        
-        // For non-pause commands, process normally
-        sendNormalJSONRPCCommand(command, retryCount: retryCount)
-    }
-
-    // ADD this new method right after the sendJSONRPCCommand method:
     /// False for a pause that was waiting to be sent when a newer command replaced it.
     private func delayedPauseStillWanted(_ command: String, intent: UUID?) -> Bool {
         guard UserPausePolicy.sendsDelayedPause(command: command, intentAtPress: intent, intentNow: userPauseIntent) else {
@@ -5245,7 +5262,7 @@ extension SlimProtoCoordinator {
         return true
     }
 
-    private func sendNormalJSONRPCCommand(_ command: String, retryCount: Int = 0) {
+    private func sendJSONRPCCommand(_ command: String, retryCount: Int = 0) {
         let playerID = settings.playerMACAddress
         
         var jsonRPCCommand: [String: Any]
@@ -5337,6 +5354,8 @@ extension SlimProtoCoordinator {
                             // Saved copies took over the Play: a late plain play would restart LMS's stream over them.
                             guard command.lowercased() != "play" || playGeneration == self.sendJSONRPCPlayGeneration else { return }
                             guard self.delayedPauseStillWanted(command, intent: pauseIntent) else { return }
+                            // LMS paused, only its reply was lost.
+                            guard command.lowercased() != "pause" || pauseIntent == nil || self.userPausePendingSince != nil else { return }
                             self.sendJSONRPCCommand(command, retryCount: retryCount + 1)
                         }
                     }
@@ -5346,6 +5365,7 @@ extension SlimProtoCoordinator {
                     let status = (response as? HTTPURLResponse)?.statusCode
                     if Self.jsonRPCReplyAccepted(statusCode: status, data: data) {
                         os_log(.info, log: self.logger, "✅ JSON-RPC %{public}s command sent successfully", command)
+                        if command.lowercased() == "pause" { self.settlePauseLMSNeedNotAnswer(intent: pauseIntent) }
                     } else {
                         os_log(.error, log: self.logger, "❌ JSON-RPC %{public}s was answered but not accepted (HTTP %d)", command, status ?? 0)
                     }
@@ -5766,9 +5786,20 @@ extension SlimProtoCoordinator {
         sendJSONRPCCommandDirect(seekCommand) { _ in }
     }
 
-    /// Verifies server is in paused state, retries pause command if not
+    /// The user's last command is a pause that LMS has not carried out, or
+    /// was not told (offline). False after any newer play.
+    private var pauseStillOwed: Bool {
+        userPausePendingSince != nil || lifeboatPausedLocally
+    }
+
+    /// Verifies server is in paused state, retries pause command if not. On main.
     private func verifyServerPaused(retriesRemaining: Int, completion: ((Bool) -> Void)?) {
+        guard pauseStillOwed else {
+            completion?(true)
+            return
+        }
         let playerID = settings.playerMACAddress
+        let intent = userPauseIntent
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
@@ -5776,37 +5807,46 @@ extension SlimProtoCoordinator {
         ]
 
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
-            guard let self = self else { return }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
 
-            if let result = response["result"] as? [String: Any],
-               let mode = result["mode"] as? String {
+                if let result = response["result"] as? [String: Any],
+                   let mode = result["mode"] as? String {
 
-                if mode == "pause" || mode == "stop" {
-                    os_log(.info, log: self.logger, "✅ Server confirmed paused (mode: %{public}s)", mode)
+                    if mode == "pause" || mode == "stop" {
+                        os_log(.info, log: self.logger, "✅ Server confirmed paused (mode: %{public}s)", mode)
+                        self.userPauseConfirmed(byMode: mode, intent: intent)
+                        completion?(true)
+                        return
+                    }
+
+                    os_log(.info, log: self.logger, "⚠️ Server mode is '%{public}s', not paused", mode)
+                } else {
+                    os_log(.info, log: self.logger, "⚠️ Could not read server status")
+                }
+
+                guard self.pauseStillOwed else {
+                    os_log(.default, log: self.logger, "⏸️ Playing again since the pause - no more retries")
                     completion?(true)
                     return
                 }
 
-                os_log(.info, log: self.logger, "⚠️ Server mode is '%{public}s', not paused", mode)
-            } else {
-                os_log(.info, log: self.logger, "⚠️ Could not read server status")
-            }
+                // Server not paused - retry if we have attempts left
+                if retriesRemaining > 0 {
+                    os_log(.info, log: self.logger, "🔄 Retrying pause command (%d attempts left)", retriesRemaining)
 
-            // Server not paused - retry if we have attempts left
-            if retriesRemaining > 0 {
-                os_log(.info, log: self.logger, "🔄 Retrying pause command (%d attempts left)", retriesRemaining)
+                    // Send pause command again
+                    self.sendLockScreenCommand("pause")
 
-                // Send pause command again
-                self.sendLockScreenCommand("pause")
-
-                // Wait and verify again with exponential backoff
-                let delay = 1.5 + Double(3 - retriesRemaining) * 0.5  // 1.5s, 2.0s, 2.5s
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    self.verifyServerPaused(retriesRemaining: retriesRemaining - 1, completion: completion)
+                    // Wait and verify again with exponential backoff
+                    let delay = 1.5 + Double(3 - retriesRemaining) * 0.5  // 1.5s, 2.0s, 2.5s
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        self.verifyServerPaused(retriesRemaining: retriesRemaining - 1, completion: completion)
+                    }
+                } else {
+                    os_log(.error, log: self.logger, "❌ Failed to confirm server pause after all retries")
+                    completion?(false)
                 }
-            } else {
-                os_log(.error, log: self.logger, "❌ Failed to confirm server pause after all retries")
-                completion?(false)
             }
         }
     }
@@ -6431,7 +6471,9 @@ extension SlimProtoCoordinator {
         liftLifeboatRestartMute(after: 8)  // ceiling, should the correction never run
         os_log(.info, log: logger, "🛟 LMS restarted a forgotten player over our downloaded copies - muted until we move it")
         // A pause offline ended the outage hold, so no recovery trigger will call it.
-        if lifeboatPausedLocally { correctForgottenRestart() }
+        if lifeboatPausedLocally {
+            correctForgottenRestart()
+        }
     }
 
     private func liftLifeboatRestartMute(after delay: TimeInterval = 0) {
@@ -6455,6 +6497,7 @@ extension SlimProtoCoordinator {
         let played = reconnectTargetTrack
         let anyTrack = reconnectTargetFromLifeboat
         let pausedOffline = lifeboatPausedLocally
+        let pauseBefore = userPauseIntent
         if pausedOffline { lifeboatJumpConnection = lastConnectedAt }  // the one move on this connection
         // Muted: no need to let the restart run long (it only has to be playing).
         // Paused offline: nothing to wait for, the silent recovery lands paused.
@@ -6468,6 +6511,8 @@ extension SlimProtoCoordinator {
             self.lookUpQueue(track: played?.id, near: saved.index) { [weak self] result, place in
                 guard let self = self, self.currentSessionEpoch == epoch else { return }
                 guard self.stillOnItsConnection(operation) else { self.liftLifeboatRestartMute(); return }
+                // A pause pressed since the correction started wins.
+                let pausedOffline = pausedOffline || (self.userPauseIntent != nil && self.userPauseIntent != pauseBefore)
                 if result == nil && !pausedOffline { self.liftLifeboatRestartMute(); return }
                 let time = (result?["time"] as? Double) ?? 0
                 let mode = result?["mode"] as? String
@@ -7530,6 +7575,8 @@ extension SlimProtoCoordinator {
     /// Play on the phone from the paused buffer, then the copies: LMS isn't
     /// asked (it can't be reached).
     private func resumeOfflineFromPause() {
+        userPausePendingSince = nil
+        userPauseIntent = nil
         lifeboatPausedLocally = false
         // LMS never hears this Play: the reconnect moves it to us, over its older pause.
         lifeboatUsed = true
@@ -7802,6 +7849,8 @@ extension SlimProtoCoordinator {
     private func playLifeboatTrackNow(index: Int, from position: Double = 0) -> Bool {
         guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
               claimCopy() != nil else { return false }
+        userPausePendingSince = nil
+        userPauseIntent = nil
         clearHeldTrackEnd()
         copyDecodeEndHeld = false  // the song it was for is flushed
         streamRerequest.void()  // our own copy plays now: LMS's stream is not wanted
@@ -7845,6 +7894,7 @@ extension SlimProtoCoordinator {
         reconnectTarget = nil
         let shouldPlay = !lifeboatPausedLocally && audioManager.getPlayerState() != "Paused"
         let userActedOffline = savedMusicStartedOffline
+        let pauseBefore = userPauseIntent
         let position = getCurrentTimeForSaving()
         let index = RecoveryStore.shared.index().value
         let played = index.flatMap { lifeboat.track(at: $0) }
@@ -7859,6 +7909,8 @@ extension SlimProtoCoordinator {
         // played by its id, near the index we think it has.
         lookUpQueue(track: playedID, near: index ?? 0) { [weak self] result, place in
             guard let self = self, self.lifeboatUsed || self.lifeboatPausedLocally else { return }
+            // A pause pressed since the lookup started wins.
+            let shouldPlay = shouldPlay && (self.userPauseIntent == nil || self.userPauseIntent == pauseBefore)
             guard self.streamConnectionEpoch == askedOn, self.lifeboat.server == owner, self.isCurrent(operation) else {
                 os_log(.default, log: self.logger, "🛟 The answer for the move to the saved copies is for another server or connection than now - ignored")
                 return
@@ -8363,6 +8415,8 @@ extension SlimProtoCoordinator {
             pendingUnpauseSTMs = false
             DispatchQueue.main.async { [weak self] in self?.releaseHeldCopyDecodeEnd() }  // a handback's
         }
+        // Paused while the song was opening: LMS dropped that, and takes it from the STMs on.
+        if holdUnpauseForPendingUserPause() { audioManager.pause() }
     }
 
     // MARK: - Sync Drift Corrections
@@ -8496,6 +8550,7 @@ extension SlimProtoCoordinator {
         rebufferPausedByServer = false
         let state = audioManager.getPlayerState()
         guard UserPausePolicy.pausesLocally(playerState: state) else {
+            audioManager.cancelPendingResumeAll()   // a drift correction would start it again
             os_log(.default, log: logger, "⏸️ User pause: engine already %{public}s - telling LMS", state)
             return
         }
@@ -8505,7 +8560,38 @@ extension SlimProtoCoordinator {
         os_log(.default, log: logger, "⏸️ User pause: paused on the phone at %.1fs (was %{public}s) - telling LMS", time, state)
     }
 
-    /// strm 'u' while the user's pause awaits LMS: keep the engine paused and
+    /// LMS took the pause request. It answers with a 'p' only if it was playing;
+    /// already paused, it stays silent, and a pause left pending would undo the
+    /// next Play from Material. "play" means it dropped the pause (buffering):
+    /// still pending.
+    private func settlePauseLMSNeedNotAnswer(intent: UUID?) {
+        guard intent != nil, userPausePendingSince != nil, userPauseIntent == intent else { return }
+        // At once: LMS says "pause" before the fade that its 'p' waits for, and a
+        // Play during that fade must count.
+        let statusCommand: [String: Any] = [
+            "id": 1,
+            "method": "slim.request",
+            "params": [settings.playerMACAddress, ["status", "-", 1, "tags:"]]
+        ]
+        sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
+            DispatchQueue.main.async {
+                guard let mode = (response["result"] as? [String: Any])?["mode"] as? String,
+                      mode == "pause" || mode == "stop" else { return }
+                self?.userPauseConfirmed(byMode: mode, intent: intent)
+            }
+        }
+    }
+
+    /// LMS's status, asked under the pause `intent`, says it is not playing.
+    private func userPauseConfirmed(byMode mode: String, intent: UUID?) {
+        // A recovery's jump may still start playback under this pause.
+        guard !isRecoveryInProgress, userPausePendingSince != nil, userPauseIntent == intent else { return }
+        os_log(.default, log: logger, "⏸️ LMS confirmed the user's pause (mode %{public}s)", mode)
+        userPausePendingSince = nil
+        outputUnderrunReportedAt = nil
+    }
+
+    /// strm 'u', or a song that starts by itself, while the user's pause awaits LMS: keep the engine paused and
     /// send the pause again (LMS is PLAYING now, so this one lands). Returns
     /// true when the unpause was held.
     func holdUnpauseForPendingUserPause() -> Bool {
@@ -8521,7 +8607,7 @@ extension SlimProtoCoordinator {
         userPauseHolds += 1
         os_log(.default, log: logger, "⏸️ User pause: LMS resumed before confirming it (a pause while buffering is dropped) - staying paused, sending it again (%d/%d)",
                userPauseHolds, Self.maxUserPauseResends)
-        sendNormalJSONRPCCommand("pause")
+        sendJSONRPCCommand("pause")
         return true
     }
 

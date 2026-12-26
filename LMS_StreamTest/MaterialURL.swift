@@ -23,6 +23,14 @@ enum MaterialURL {
         return "\(scheme)://\((url.host ?? "").lowercased()):\(port.map(String.init) ?? "")"
     }
 
+    static func withoutLogin(_ url: URL) -> URL {
+        guard url.user != nil || url.password != nil,
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
+        components.user = nil
+        components.password = nil
+        return components.url ?? url
+    }
+
     /// What a Material load is for: the server, and its login as a number
     /// that changes when the login does (hashed with Swift's per-launch
     /// seed). The login itself is not kept here and must not be logged.

@@ -158,6 +158,14 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         settings.serverWebPort = server.web.port
     }
 
+    /// `b` is the backup server in Settings.
+    private func useBackup() {
+        settings.backupServerHost = "127.0.0.1"
+        settings.backupServerSlimProtoPort = b.slim.port
+        settings.backupServerWebPort = b.web.port
+        settings.isBackupServerEnabled = true
+    }
+
     private var coordinator: SlimProtoCoordinator {
         if let existing = AudioManager.shared.slimClient { return existing }
         let made = SlimProtoCoordinator(audioManager: AudioManager.shared)
@@ -472,6 +480,88 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "the primary's resume point was not used after the fail-back")
         assertJump(a.jumps().first, index: 2, seconds: 30)
         XCTAssertEqual(b.jumps(), [])
+    }
+
+    /// The user's own switch (Settings › Switch) and back.
+    func testTheUsersSwitchAndBackKeepsEachServersPositionAndCopies() {
+        useBackup()
+        connect(to: a)
+        savePosition()
+
+        for (server, identity) in [(b!, Self.uuidB), (a!, Self.uuidA)] {
+            let before = server.slim.connectionCount
+            coordinator.switchToOtherServer()
+            XCTAssertTrue(runMain(upTo: 5) { server.slim.helo(ofConnection: before) != nil && self.coordinator.isConnected })
+            speak(server)
+            XCTAssertTrue(runMain(upTo: 8) { self.coordinator.serverVerification == .verified(identity) },
+                          "not verified (\(coordinator.serverVerification.logDescription))")
+            XCTAssertEqual(coordinator.savedCopiesServer, identity)
+            if server === b {
+                XCTAssertFalse(store.resumeUnit().hasTimestamp, "the primary's position is exposed on the backup")
+                savePosition(index: 5, position: 50)
+            }
+        }
+        assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
+        assertSet(of: Self.uuidB, index: 5, position: 50, timestamp: true)
+        XCTAssertEqual(a.jumps() + b.jumps(), [])
+    }
+
+    /// Tapped just before the retry that would count as the server's second failure.
+    func testTheUsersSwitchIsNotUndoneByARetryForTheServerLeft() {
+        useBackup()
+        settings.automaticFailoverEnabled = true
+        connect(to: a)
+        a.slim.stop()
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionManager.getReconnectionAttempts() == 1
+                                            && self.coordinator.connectionState == "Failed" }, "precondition: one retry failed")
+        pass(1.7)   // the next one is due after 2 s, the switch connects after 0.5 s
+        XCTAssertEqual(settings.currentActiveServer, .primary, "precondition: no failover yet")
+
+        coordinator.switchToOtherServer()
+        XCTAssertTrue(runMain(upTo: 2) { self.b.slim.connectionCount == 1 && self.coordinator.isConnected },
+                      "the server chosen was not tried")
+        XCTAssertEqual(settings.currentActiveServer, .backup)
+    }
+
+    /// `disconnect()` during the wait before a restart connects again.
+    func testAnAttemptUnderWayDoesNotConnectAfterADisconnect() {
+        let client = SlimProtoClient()
+        client.connect()
+        client.disconnect()
+        XCTAssertFalse(runMain(upTo: 1) { self.a.slim.helo(ofConnection: 0) != nil }, "the server left got a HELO")
+    }
+
+    /// The silent recovery's jump is out and its stream is still opening.
+    func testTheUsersSwitchEndsASilentRecovery() {
+        useBackup()
+        connect(to: a)
+        savePosition()
+        recoverSilently()
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: the jump was sent")
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the pause is armed")
+        coordinator.didStartDirectStream(url: a.streamURL, format: "WAV", startTime: 0, replayGain: 1,
+                                         autostart: UInt8(ascii: "1"))
+
+        let audio = AudioManager.shared
+        coordinator.switchToOtherServer()
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "left muted")
+        var oldStreamPlayed = false
+        XCTAssertTrue(runMain(upTo: 5) {
+            oldStreamPlayed = oldStreamPlayed || audio.getPlayerState() == "Playing"
+            return self.b.slim.helo(ofConnection: 0) != nil
+        }, "not connected to the new server")
+        XCTAssertFalse(oldStreamPlayed, "the old server's stream became audible")
+        speak(b)
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionIsLive })
+
+        coordinator.didStartDirectStream(url: b.streamURL, format: "WAV", startTime: 0, replayGain: 1,
+                                         autostart: UInt8(ascii: "1"))
+        XCTAssertTrue(runMain(upTo: 10) { audio.getPlayerState() == "Playing" }, "the new server's stream did not play")
+        pass(1)   // past the pause on playback start and its 0.5 s fallback
+        XCTAssertEqual(b.pauses(), [], "the old recovery paused the new server")
+        XCTAssertEqual(audio.getPlayerState(), "Playing")
+        coordinator.didStopStream()
     }
 
     // MARK: - The reconnect HELO and the session's server
@@ -1135,6 +1225,19 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         coordinator.correctForgottenRestart()
         XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition of the next test: this reply makes it jump")
         assertJump(a.jumps().first, index: 2, seconds: 30)
+    }
+
+    /// Leaving the car while the server is asked: the correction must land paused.
+    func testAPauseDuringTheForgottenRestartCorrectionIsKept() {
+        connect(to: a)
+        coordinator.reconnectTarget = .init(index: 2, position: 30)
+        a.web.holdRequests(containing: #"["status",0"#)
+        coordinator.correctForgottenRestart()
+        XCTAssertTrue(runMain(upTo: 8) { self.a.web.heldCount(containing: #"["status",0"#) == 1 }, "precondition: the status is at A")
+        coordinator.sendLockScreenCommand("pause")
+        a.web.releaseHeld(with: Self.restartedAtZero)
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: LMS is moved")
+        XCTAssertTrue(AudioManager.shared.isSilentRecoveryMuted, "the correction starts audible playback")
     }
 
     func testAForgottenRestartReplyAfterSettingsMovedSendsNoJump() {

@@ -6,10 +6,8 @@ import os.log
 /// Renders the tracks of a library album (`["titles", 0, N, "album_id:X",
 /// "tags:daltcj"]` — CarPlay `:2235` pattern) or a saved playlist
 /// (`["playlists", "tracks", 0, N, "playlist_id:X", "tags:dalcj"]` — CarPlay
-/// `:755` pattern). Select on a track plays from that index using the
-/// **atomic** `playlistcontrol cmd:load <kind>_id:X play_index:N` form —
-/// CarPlay `:2404` (album) and `:452` (playlist) both use it successfully.
-/// One JSON-RPC per Select; no two-command race.
+/// `:755` pattern). Select on a track plays from that index with one atomic
+/// JSON-RPC (`Source.playCommand`); no two-command race.
 ///
 /// Reached from three different push mechanisms (the same view, different
 /// hosts):
@@ -46,6 +44,18 @@ struct BuiltinTrackListView: View {
             }
         }
 
+        /// Replaces the queue and starts at `index` of the list shown. That
+        /// list is the whole library's, but `playlistcontrol` leaves out what
+        /// the player's virtual library hides, which moves every later song.
+        /// `library_id:-1` (all) turns that off for an album; for a playlist
+        /// only `loadtracks` does.
+        func playCommand(at index: Int) -> [Any] {
+            switch self {
+            case .album: return ["playlistcontrol", "cmd:load", idParam, "play_index:\(index)", "library_id:-1"]
+            case .playlist(let id, _): return ["playlist", "loadtracks", "playlist.id=\(id)", "", "", index]
+            }
+        }
+
         /// Identifiable conformance — required for `.fullScreenCover(item:)`
         /// presentation in SearchView. Synthesized from kind + id.
         var id: String {
@@ -63,7 +73,10 @@ struct BuiltinTrackListView: View {
     /// in isolation). Manual dict reads are simpler, bypass whatever the
     /// decoder didn't like, and we only need a handful of fields for display
     /// and play-from-here.
-    struct Track: Identifiable {
+    struct Track {
+        /// Position in the album or playlist: the row's identity (a playlist
+        /// can hold the same song twice) and the `play_index` it plays from.
+        let index: Int
         let id: String
         let title: String
         let artist: String?
@@ -75,27 +88,23 @@ struct BuiltinTrackListView: View {
     let coordinator: SlimProtoCoordinator
     @ObservedObject var settings: SettingsManager
 
-    @State private var tracks: [Track] = []
-    @State private var isLoading: Bool = true
-    @State private var loadFailed: Bool = false
-    @State private var fetchToken: Int = 0
+    @StateObject private var list: PagedList<Track>
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "BuiltinTrackListView")
 
+    init(source: Source, coordinator: SlimProtoCoordinator, settings: SettingsManager) {
+        self.source = source
+        self.coordinator = coordinator
+        self.settings = settings
+        _list = StateObject(wrappedValue: Self.trackList(source: source, runner: coordinator))
+    }
+
     var body: some View {
         TVScreen {
-            Group {
-                if isLoading {
-                    ProgressView()
-                        .scaleEffect(2.0)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if loadFailed {
-                    errorState
-                } else if tracks.isEmpty {
-                    emptyState
-                } else {
-                    listView
-                }
+            PagedListContent(list: list) {
+                emptyState
+            } rows: {
+                listView
             }
         }
         // No navigationTitle — on a tvOS List root it renders as a large
@@ -103,23 +112,9 @@ struct BuiltinTrackListView: View {
         // same pattern from Settings; the user reported the same
         // overlap-with-track-name issue here in build 12 QA). The user
         // just drilled into this album/playlist and knows where they are.
-        .task(id: fetchToken) { await fetch() }
     }
 
     // MARK: - States
-
-    private var errorState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 96))
-                .foregroundStyle(.secondary)
-            Text("Couldn't load")
-                .font(.largeTitle)
-            Button("Retry") { fetchToken += 1 }
-                .padding(.top, 8)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
 
     private var emptyState: some View {
         VStack(spacing: 16) {
@@ -134,9 +129,9 @@ struct BuiltinTrackListView: View {
 
     private var listView: some View {
         TVList {
-            ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+            ForEach(Array(list.items.enumerated()), id: \.element.index) { row, track in
                 Button {
-                    playFromHere(track: track, index: index)
+                    playFromHere(track: track)
                 } label: {
                     MediaRow(
                         primary: track.title,
@@ -152,7 +147,9 @@ struct BuiltinTrackListView: View {
                 .buttonStyle(.plain)
                 .contextMenu { trackContextMenu(for: track) }
                 .tvListRow()
+                .onAppear { list.loadMoreIfNeeded(at: row) }
             }
+            PagedListMoreRow(list: list)
         }
     }
 
@@ -190,59 +187,41 @@ struct BuiltinTrackListView: View {
     static let albumTags = "tags:daltcj"
     static let playlistTags = "tags:dalcj"
 
-    @MainActor
-    private func fetch() async {
-        isLoading = true
-        loadFailed = false
-        let request: [String: Any]
+    static func trackList(source: Source, runner: any SlimProtoJSONRPCRunner) -> PagedList<Track> {
+        let command: [Any]
+        let filters: [String]
+        let loopKey: String
         switch source {
-        case .album(let id, _):
+        case .album:
             // `titles album_id:X tags:daltcj sort:tracknum` — CarPlay :2235
             // shape plus the explicit sort. Tags d=duration, a=artist,
             // l=album, t=trackNumber, c=coverid (one id for all tracks that
             // share a cover; uppercase C is compilation), j=coverart.
             //
-            // `sort:tracknum` is critical: our row index drives the
+            // `sort:tracknum` is critical: the row's position drives the
             // `play_index:` we send on tap (play-from-here), and the server's
             // `playlistcontrol cmd:load album_id:X play_index:N` loads the
             // album in canonical tracknum order. If our display order
             // differed from the load order (e.g. server returning alphabetical
             // by default on some albums), the wrong track played — verified
             // on hardware 2026-05-23 with "Ultrasonic Studios 1972".
-            request = [
-                "id": 1,
-                "method": "slim.request",
-                "params": ["", ["titles", 0, 500, "album_id:\(id)", Self.albumTags, "sort:tracknum"]]
-            ]
-        case .playlist(let id, _):
+            command = ["titles"]
+            filters = [source.idParam, albumTags, "sort:tracknum"]
+            loopKey = "titles_loop"
+        case .playlist:
             // `playlists tracks playlist_id:X tags:dalcj` — CarPlay :755.
-            request = [
-                "id": 1,
-                "method": "slim.request",
-                "params": ["", ["playlists", "tracks", 0, 500, "playlist_id:\(id)", Self.playlistTags]]
-            ]
+            command = ["playlists", "tracks"]
+            filters = [source.idParam, playlistTags]
+            loopKey = "playlisttracks_loop"
         }
-        let response = await coordinator.sendJSONRPCCommand(request)
-        guard let result = response["result"] as? [String: Any] else {
-            os_log(.error, log: logger, "❌ Tracks fetch failed for %{public}s", source.title)
-            tracks = []
-            isLoading = false
-            loadFailed = true
-            return
+        return PagedList(runner: runner, command: command, filters: filters, loopKey: loopKey, pageSize: 500) { rows, start in
+            rows.enumerated().compactMap { parseTrack($1, index: start + $0) }
         }
-        // Album tracks come back under `titles_loop`; playlist tracks under
-        // `playlisttracks_loop`.
-        let loop = (result["titles_loop"] as? [[String: Any]])
-            ?? (result["playlisttracks_loop"] as? [[String: Any]])
-            ?? []
-        tracks = loop.compactMap(Self.parseTrack)
-        isLoading = false
-        os_log(.info, log: logger, "✅ Loaded %d tracks for %{public}s", tracks.count, source.title)
     }
 
     /// Manual dict → `Track` parse. Handles LMS's mixed Int/String id form.
     /// Drops items missing `id` or `title`.
-    static func parseTrack(_ raw: [String: Any]) -> Track? {
+    static func parseTrack(_ raw: [String: Any], index: Int) -> Track? {
         let id: String
         if let s = raw["id"] as? String { id = s }
         else if let n = raw["id"] as? Int { id = String(n) }
@@ -252,6 +231,7 @@ struct BuiltinTrackListView: View {
         guard let title = raw["title"] as? String, !title.isEmpty else { return nil }
 
         return Track(
+            index: index,
             id: id,
             title: title,
             artist: (raw["artist"] as? String).flatMap { $0.isEmpty ? nil : $0 },
@@ -263,16 +243,14 @@ struct BuiltinTrackListView: View {
     // MARK: - Tap-to-play (play-from-here, atomic)
 
     /// Load the album or playlist and start at the tapped track in one shot.
-    /// `playlistcontrol cmd:load <kind>_id:X play_index:N` — proven atomic in
-    /// CarPlay (`CarPlaySceneDelegate.swift:452` and `:2404`).
-    private func playFromHere(track: Track, index: Int) {
-        os_log(.info, log: logger, "▶️ Play from here: %{public}s [%d]", track.title, index)
+    private func playFromHere(track: Track) {
+        os_log(.info, log: logger, "▶️ Play from here: %{public}s [%d]", track.title, track.index)
         let cmd: [String: Any] = [
             "id": 1,
             "method": "slim.request",
             "params": [
                 ControlledPlayer.shared.targetID,
-                ["playlistcontrol", "cmd:load", source.idParam, "play_index:\(index)"]
+                source.playCommand(at: track.index)
             ]
         ]
         coordinator.sendJSONRPCCommandDirect(cmd) { _ in }

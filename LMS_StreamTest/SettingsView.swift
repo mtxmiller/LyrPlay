@@ -42,6 +42,10 @@ struct SettingsView: View {
     @ObservedObject private var appIconManager = AppIconManager.shared
     @State private var showingPurchaseError = false
     @State private var purchaseErrorMessage = ""
+    @State private var isRestoringPurchases = false
+    @State private var showRestoreAlert = false
+    @State private var restoreAlertTitle = ""
+    @State private var restoreAlertMessage = ""
     private var appVersionDisplay: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
@@ -183,11 +187,8 @@ struct SettingsView: View {
                     }
                     .disabled(diagnosticLogStatus == "Collecting…")
 
-                    Button("Restore Purchases") {
-                        Task {
-                            await purchaseManager.restorePurchases()
-                        }
-                    }
+                    Button(isRestoringPurchases ? "Restoring…" : "Restore Purchases", action: restorePurchases)
+                        .disabled(isRestoringPurchases)
 
                     NavigationLink(destination: AdvancedConfigView()) {
                         valueRow("Advanced", "Ports, Timeouts")
@@ -261,6 +262,32 @@ struct SettingsView: View {
             Button("OK", role: .cancel) { }
         } message: {
             Text(purchaseErrorMessage)
+        }
+        .alert(restoreAlertTitle, isPresented: $showRestoreAlert) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(restoreAlertMessage)
+        }
+    }
+
+    private func restorePurchases() {
+        isRestoringPurchases = true
+        Task {
+            defer { isRestoringPurchases = false }
+            switch await purchaseManager.restorePurchases() {
+            case .restored:
+                restoreAlertTitle = "Restore Complete"
+                restoreAlertMessage = "Your previous purchases have been restored."
+            case .nothingToRestore:
+                restoreAlertTitle = "Nothing to Restore"
+                restoreAlertMessage = "No purchases were found for this Apple Account."
+            case .failed(let error):
+                restoreAlertTitle = "Restore Failed"
+                restoreAlertMessage = error.localizedDescription
+            case .cancelled:
+                return
+            }
+            showRestoreAlert = true
         }
     }
 
@@ -631,6 +658,7 @@ private struct OfflineDownloadRing: View {
 }
 
 struct ServerSettingsView: View {
+    @EnvironmentObject private var coordinator: SlimProtoCoordinator
     @StateObject private var settings = SettingsManager.shared
     @State private var showingConnectionTest = false
     @State private var showingMACInfo = false
@@ -678,7 +706,7 @@ struct ServerSettingsView: View {
                         Text(settings.currentActiveServer.displayName)
                             .foregroundColor(.secondary)
                         Button("Switch") {
-                            settings.switchToOtherServer()
+                            coordinator.switchToOtherServer()
                         }
                         .buttonStyle(.bordered)
                         .disabled(settings.backupServerHost.isEmpty)
@@ -736,6 +764,7 @@ struct ServerSettingsView: View {
                     return (settings.backupServerHost, settings.backupServerWebPort, settings.backupServerSlimProtoPort, r)
                 } : nil,
                 primaryIsActive: settings.currentActiveServer == .primary,
+                automaticFailover: settings.automaticFailoverEnabled,
                 backupLabel: settings.shouldTestBackup ? settings.backupServerHost
                            : settings.isBackupConfiguredButEmpty ? "Not configured" : nil
             )
@@ -1328,6 +1357,7 @@ struct ConnectionTestSheet: View {
     let testPrimary: () async -> TestOutcome
     let testBackup: (() async -> TestOutcome)?
     let primaryIsActive: Bool
+    var automaticFailover = false
     let backupLabel: String?  // nil = no backup card; "Not configured" = empty-placeholder
     var primaryTitle: String = "Primary"  // Card label for the primary slot (e.g. "Backup" when invoked from BackupServerConfigView)
 
@@ -1442,9 +1472,9 @@ struct ConnectionTestSheet: View {
         case .allGreen:
             return hasBackup ? "Both servers reachable" : "Connection Successful"
         case .mixed:
-            return isPrimaryFail ? "Failover ready" : "Backup unreachable"
+            return isPrimaryFail ? "Primary failed" : "Backup failed"
         case .allRed:
-            return hasBackup ? "Neither reachable" : "Connection Failed"
+            return hasBackup ? "Both servers failed" : "Connection Failed"
         }
     }
 
@@ -1566,18 +1596,18 @@ struct ConnectionTestSheet: View {
         switch (kind, result) {
         case (_, .success):
             return .init(name: label, status: .success, message: "Connected")
-        case (.web, .webPortFailure(let e)):
+        case (.web, .webPortFailure):
+            return .init(name: label, status: .failure, message: "Failed")
+        case (.web, .unreachable(let e)):
             return .init(name: label, status: .failure, message: e)
-        case (.slim, .webPortFailure):
-            return .init(name: label, status: .testing, message: "Skipped")
+        case (.slim, .webPortFailure), (.slim, .unreachable):
+            return .init(name: label, status: .skipped, message: "Skipped")
         case (.web, .slimProtoPortFailure):
             return .init(name: label, status: .success, message: "Connected")
         case (.slim, .slimProtoPortFailure(let e)):
             return .init(name: label, status: .failure, message: e)
         case (_, .invalidHost(let e)):
             return .init(name: label, status: .failure, message: e)
-        case (_, .timeout):
-            return .init(name: label, status: .failure, message: "Timed out")
         case (_, .networkError(let e)):
             return .init(name: label, status: .failure, message: e)
         }
@@ -1594,6 +1624,7 @@ struct ConnectionTestSheet: View {
     private func statusWord(_ s: ConnectionTestView.TestDetail.Status) -> String {
         switch s {
         case .testing: return "testing"
+        case .skipped: return "skipped"
         case .success: return "connected"
         case .failure: return "failed"
         }
@@ -1608,19 +1639,40 @@ struct ConnectionTestSheet: View {
         case .allGreen where !hasBackup:
             return "Connection successful. Your LMS server is reachable and ready for streaming."
         case .allGreen:
-            return "Both servers reachable. Failover is ready if your primary becomes unavailable."
+            return Self.bothReachable(automaticFailover: automaticFailover)
         case .mixed where isPrimaryFail:
-            return "Failover active — audio is playing from your backup server. Primary will resume automatically when reachable."
+            return "Primary: \(fallbackErrorMessage(primary?.result))\n\n\(Self.backupStatus(primaryIsActive: primaryIsActive, automaticFailover: automaticFailover))"
         case .mixed:
-            return "Your primary is working, but backup is unreachable. Check the backup address or network to restore failover coverage."
+            return "Your primary is working. Backup: \(fallbackErrorMessage(backup?.result))"
         case .allRed where !hasBackup:
             return fallbackErrorMessage(primary?.result)
         case .allRed:
-            if case .networkError = primary?.result {
-                return "iPhone is offline. Reconnect to Wi-Fi or cellular to test."
+            if case .networkError(let message) = primary?.result {
+                return message
             }
-            return "Neither server is reachable. Check your network, VPN, or server addresses. If using a 10.x network, verify Local Network permission in iOS Settings."
+            if case .unreachable = primary?.result, case .unreachable = backup?.result {
+                return "Neither server is reachable. Check your network, VPN, or server addresses. If using a 10.x network, verify Local Network permission in iOS Settings."
+            }
+            return "Primary: \(fallbackErrorMessage(primary?.result))\n\nBackup: \(fallbackErrorMessage(backup?.result))"
         }
+    }
+
+    static func bothReachable(automaticFailover: Bool) -> String {
+        automaticFailover
+            ? "Both servers reachable. LyrPlay switches to the other one if yours becomes unavailable."
+            : "Both servers reachable. Automatic Failover is off: use Switch to change servers."
+    }
+
+    /// What the app does now that the primary failed the test and the backup
+    /// passed it. The test itself switches nothing.
+    static func backupStatus(primaryIsActive: Bool, automaticFailover: Bool) -> String {
+        if !primaryIsActive {
+            return "The backup works, and LyrPlay is set to it. Tap Switch to go back to the primary."
+        }
+        if automaticFailover {
+            return "The backup works. LyrPlay still uses the primary, and switches to the backup if it cannot connect."
+        }
+        return "The backup works, but LyrPlay still uses the primary and Automatic Failover is off. Tap Switch to use the backup."
     }
 
     private func fallbackErrorMessage(_ result: SettingsManager.ConnectionTestResult?) -> String {
@@ -1628,14 +1680,14 @@ struct ConnectionTestSheet: View {
         switch result {
         case .success:
             return ""
-        case .webPortFailure:
-            return "Cannot connect to LMS web interface. Check if LMS is running and the address is correct."
+        case .webPortFailure(let failure):
+            return failure.message
         case .slimProtoPortFailure:
             return "Web interface is accessible but streaming protocol failed. Check if SlimProto is enabled in LMS."
         case .invalidHost:
             return "Check the address and ports."
-        case .timeout:
-            return "Connection timed out. Check your network connection and server address."
+        case .unreachable:
+            return "The server could not be reached. Check that it is running and that the address and web port are right."
         case .networkError(let msg):
             return msg
         }
@@ -2383,6 +2435,10 @@ struct IconPreviewView: View {
             }
             .padding(.bottom)
             .background(Color(UIColor.systemGroupedBackground))
+        }
+        .task {
+            // The first load failed (offline): the price is only a guess until this one.
+            if purchaseManager.iconPackProduct == nil { await purchaseManager.loadProducts() }
         }
         .navigationTitle("Premium Icons")
         .navigationBarTitleDisplayMode(.inline)

@@ -81,41 +81,34 @@ struct AlbumListView: View {
     @ObservedObject var settings: SettingsManager
     let sort: Sort
 
-    @State private var albums: [Album] = []
-    @State private var isLoading: Bool = false
-    @State private var hasFetched: Bool = false
+    @StateObject private var list: PagedList<Album>
     /// Drives the drill-into-tracks push on the host's `NavigationStack`
     /// (E1 revised: Select drills, not plays). The host doesn't need to
     /// declare anything — this view owns its own `.navigationDestination(item:)`.
     /// Stored as `BuiltinTrackListView.Source` (Hashable) — Album itself is
     /// not Hashable (carries a UIImage), and the .playlist case is unused here.
     @State private var selectedDrill: BuiltinTrackListView.Source? = nil
-    /// Server-reported total (`count`) for paged sorts. nil until the first
-    /// page lands.
-    @State private var total: Int? = nil
-    @State private var isLoadingMore: Bool = false
-
-    /// Page size. 100 for paged sorts (artwork per row — keeps each page's
-    /// image burst modest); 50 for the single-page "latest" lists.
-    private var pageSize: Int { sort.isPaged ? 100 : 50 }
-    /// Start the next page this many rows before the end.
-    private static let prefetchMargin = 30
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "AlbumListView")
 
+    init(coordinator: SlimProtoCoordinator, settings: SettingsManager, sort: Sort) {
+        self.coordinator = coordinator
+        self.settings = settings
+        self.sort = sort
+        // System-scoped query. 100 per page for paged sorts (artwork per row — keeps
+        // each page's image burst modest); 50 for the single-page "latest" lists.
+        _list = StateObject(wrappedValue: PagedList(
+            runner: coordinator, command: ["albums"], filters: [sort.paramValue, "tags:ajly"],
+            loopKey: "albums_loop", pageSize: sort.isPaged ? 100 : 50, pages: sort.isPaged
+        ) { rows, _ in Album.parseLoop(rows) })
+    }
+
     var body: some View {
-        Group {
-            if isLoading && !hasFetched {
-                ProgressView()
-                    .scaleEffect(2.0)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if albums.isEmpty && hasFetched {
-                emptyState
-            } else {
-                listView
-            }
+        PagedListContent(list: list) {
+            emptyState
+        } rows: {
+            listView
         }
-        .onAppear { if !hasFetched { fetch(start: 0) } }
         .navigationDestination(item: $selectedDrill) { source in
             BuiltinTrackListView(
                 source: source,
@@ -148,7 +141,7 @@ struct AlbumListView: View {
         // Identity by album.id: stable across re-fetches so SwiftUI diffs rows correctly
         // when the server reorders RP. Avoids row remount + AsyncImage refetch on every refresh.
         TVList {
-            ForEach(Array(albums.enumerated()), id: \.element.id) { index, album in
+            ForEach(Array(list.items.enumerated()), id: \.element.id) { index, album in
                 Button {
                     // E1 revised: Select drills into the album's tracks so the
                     // user can start from a song. "Play all" lives in the
@@ -168,8 +161,9 @@ struct AlbumListView: View {
                 .buttonStyle(.plain)
                 .contextMenu { albumContextMenu(for: album) }
                 .tvListRow()
-                .onAppear { loadMoreIfNeeded(at: index) }
+                .onAppear { list.loadMoreIfNeeded(at: index) }
             }
+            PagedListMoreRow(list: list)
         }
     }
 
@@ -198,48 +192,6 @@ struct AlbumListView: View {
         case let (a?, nil): return a
         case let (nil, y?): return y
         case (nil, nil): return nil
-        }
-    }
-
-    // MARK: - Fetch
-
-    private func loadMoreIfNeeded(at index: Int) {
-        guard sort.isPaged, let total, albums.count < total, !isLoadingMore,
-              index >= albums.count - Self.prefetchMargin else { return }
-        fetch(start: albums.count)
-    }
-
-    private func fetch(start: Int) {
-        if start == 0 { isLoading = true } else { isLoadingMore = true }
-        // System-scoped query. Unpaged sorts cap at 50 — per learning ppz-deferred, AsyncImage
-        // has no shared cache so long lists re-download artwork on tab toggle. Paged sorts
-        // load 100 at a time as the user scrolls (bd zxy7).
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": ["", ["albums", start, pageSize, sort.paramValue, "tags:ajly"]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { response in
-            DispatchQueue.main.async {
-                isLoading = false
-                isLoadingMore = false
-                hasFetched = true
-                guard let result = response["result"] as? [String: Any] else {
-                    // A failed later page leaves `total` as-is, so scrolling
-                    // near the end again retries it.
-                    os_log(.error, log: logger, "❌ Albums fetch (%{public}s, start %d): invalid response", sort.paramValue, start)
-                    return
-                }
-                // Drop a page that no longer lines up (a retry raced it).
-                guard start == albums.count || start == 0 else { return }
-                let page = (result["albums_loop"] as? [[String: Any]]).map(Album.parseLoop) ?? []
-                albums = start == 0 ? page : albums + page
-                // Stop paging on a short page even if `count` says more.
-                total = page.count < pageSize
-                    ? albums.count
-                    : ((result["count"] as? Int) ?? Int(result["count"] as? String ?? "") ?? albums.count)
-                os_log(.info, log: logger, "✅ Albums (%{public}s): %d of %d", sort.paramValue, albums.count, total ?? 0)
-            }
         }
     }
 

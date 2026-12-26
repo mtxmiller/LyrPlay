@@ -906,11 +906,8 @@ struct JiveItem: Identifiable {
     /// Used by `hasLeafHint` as a corroborating play signal.
     let style: String?
     /// Item-root `presetParams` — the server's "this item can be assigned to a
-    /// numeric preset" bag. Its presence (specifically `favorites_url` +
-    /// `favorites_type:audio`) is a strong leaf-playable signal: only items
-    /// the server considers streamable favorites carry it. Verified live on
-    /// Bandcamp Weekly tracks (goAction:"playControl") and Bandcamp Daily
-    /// tracks (goAction:"play"). Used by `hasLeafHint`.
+    /// numeric preset" bag. Songs, stations and playable containers carry it.
+    /// Used by `hasLeafHint` together with `goAction`.
     let presetParams: [String: Any]?
 
     /// The action name fired on Select/OK — `goAction`, default "go".
@@ -939,9 +936,10 @@ struct JiveItem: Identifiable {
         if let t = type, t == "audio" || t == "track" { return true }
         // Bandcamp Weekly pattern: leaf tracks have goAction:"playControl"
         // (which resolves to a browse cmd, no other leaf hints) but DO carry
-        // presetParams with a streamable favorites_url. That's the server's
-        // "this is a playable favorite" tell.
-        if let preset = presetParams, preset["favorites_url"] != nil { return true }
+        // presetParams with a streamable favorites_url. Playable albums and
+        // playlists carry one too; LMS sets a goAction only on what plays when
+        // touched (XMLBrowser.pm touchToPlay).
+        if goAction != nil, presetParams?["favorites_url"] != nil { return true }
         return false
     }
 

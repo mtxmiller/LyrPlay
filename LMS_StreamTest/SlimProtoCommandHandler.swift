@@ -34,7 +34,7 @@ class SlimProtoCommandHandler: ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "SlimProtoCommands")
     
     // MARK: - State
-    private var isStreamActive = false
+    private(set) var isStreamActive = false
     var isPausedByLockScreen = false
     private var lastKnownPosition: Double = 0.0
     private var isManualSkipInProgress = false
@@ -104,7 +104,7 @@ class SlimProtoCommandHandler: ObservableObject {
                 // Server is setting our player name
                 let nameData = payload.subdata(in: 1..<payload.count)
                 if let newName = String(data: nameData, encoding: .utf8) {
-                    let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedName = SettingsManager.cleanPlayerName(newName)
                     os_log(.info, log: logger, "📛 Server setting player name to: '%{public}s'", trimmedName)
                     
                     // Update our settings with the server-provided name
