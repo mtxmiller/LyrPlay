@@ -1204,6 +1204,9 @@ class SlimProtoCoordinator: ObservableObject {
         resumeInPlaceCheck = nil
         playIdentityWaitUntil = nil   // its waiting callback is void
         recoveryStartsBy = nil
+        // The stream was freed above: it is not a restart still opening, and
+        // the next session's resume is not skipped for it (bd 92bz.43).
+        lastServerStreamStartAt = nil
         userPauseIntent = nil
         userPausePendingSince = nil
         commandHandler.isPausedByLockScreen = false

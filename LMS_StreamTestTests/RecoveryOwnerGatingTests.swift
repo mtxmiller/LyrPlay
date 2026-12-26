@@ -1600,4 +1600,25 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 4) { !self.b.plainPlays(since: mark).isEmpty || !self.b.jumps(since: mark).isEmpty },
                       "the new session's Play did nothing: it joined a wait that no longer exists")
     }
+
+    /// bd 92bz.43: a stream the server started in a session that Reset All
+    /// Settings ended is not a restart still opening in the next session,
+    /// and the resume there is not held back for it. (The app the tests run
+    /// in is started by its own server at launch, so the first resume of the
+    /// class was skipped as "server started a stream recently".)
+    func testAStreamStartedBeforeAResetDoesNotHoldBackTheNextSessionsResume() {
+        connect(to: a)
+        coordinator.didStartDirectStream(url: a.streamURL, format: "WAV", startTime: 0, replayGain: 1,
+                                         autostart: UInt8(ascii: "1"))
+        coordinator.endSessionForReset()
+        pass(0.3)
+        connect(to: a)
+        savePosition()
+        disconnect()
+        connect(to: a)
+
+        coordinator.performPlaylistRecovery(shouldPlay: true)
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "the resume was held back for a stream of the session before the reset")
+        assertJump(a.jumps().first, index: 2, seconds: 30)
+    }
 }
