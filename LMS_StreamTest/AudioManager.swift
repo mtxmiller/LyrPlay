@@ -195,7 +195,9 @@ class AudioManager: NSObject, ObservableObject {
         }
 
         // Check if we need to initialize push stream (first time or after cleanup)
-        let hasValidStream = streamDecoder.hasValidStream()
+        // A stream stopped before it ever played is not valid but still holds that
+        // song's audio: like a skip, a new song has to flush and start it.
+        let hasValidStream = streamDecoder.hasValidStream() || (!isGapless && streamDecoder.hasStream)
 
         if !hasValidStream {
             // First track (or post-cleanup): DON'T create the push stream here.
