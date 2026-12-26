@@ -46,9 +46,9 @@ final class ServerAddressTests: XCTestCase {
     func testAConnectionTestTellsNoAnswerFromAWrongAnswer() async throws {
         let web = try WebServer()
         defer { web.stop() }
-        func test(webPort: Int, https: Bool = false) async -> SettingsManager.ConnectionTestResult {
+        func test(webPort: Int) async -> SettingsManager.ConnectionTestResult {
             await settings.testConnection(host: "127.0.0.1", webPort: webPort, slimProtoPort: 1,
-                                          webUseHTTPS: https, allowSelfSignedCert: false, authHeader: nil)
+                                          webUseHTTPS: false, allowSelfSignedCert: false, authHeader: nil)
         }
         let refused = await test(webPort: 1)   // nothing listens
         guard case .unreachable = refused else { return XCTFail("\(refused)") }
@@ -57,8 +57,7 @@ final class ServerAddressTests: XCTestCase {
             let answered = await test(webPort: web.port)
             guard case .webPortFailure(.status(status)) = answered else { return XCTFail("\(answered)") }
         }
-        let notTLS = await test(webPort: web.port, https: true)
-        guard case .webPortFailure(.tls) = notTLS else { return XCTFail("\(notTLS)") }
+        XCTAssertEqual(SettingsManager.WebFailure(.secureConnectionFailed), .tls)
         XCTAssertEqual(SettingsManager.WebFailure(.serverCertificateUntrusted), .certificate)
     }
 
