@@ -4,6 +4,7 @@
 //  answer, once each, and stop/restart leave nothing of the old search.
 //
 
+import Combine
 import Foundation
 import Testing
 @testable import LMS_StreamTest
@@ -146,12 +147,26 @@ struct ServerDiscoveryTests {
         ] }
         let discovery = search(responder)
         discovery.startDiscovery()
-        #expect(await wait(2) { discovery.discoveredServers.count == 1 } != nil)
-        let first = discovery.discoveredServers.first
+        // Every published list, so the state with one row cannot be missed.
+        var lists: [[DiscoveredServer]] = []
+        let watch = discovery.$discoveredServers.sink { lists.append($0) }
+        defer { watch.cancel() }
         #expect(await wait(2) { discovery.discoveredServers.count == 2 } != nil)
-        #expect(discovery.discoveredServers.map(\.name) == ["B", "A"])
-        #expect(discovery.discoveredServers.first == first)
+        #expect(lists.map { $0.map(\.name) } == [[], ["B"], ["B", "A"]])
+        #expect(lists.last?.first == lists.dropLast().last?.first)
         discovery.stopDiscovery()
+    }
+
+    /// The first server answers at once; the second hears only the last request.
+    @Test func aServerThatOnlyHearsTheLastRequestIsListed() async {
+        let responder = Responder { request in
+            [.init(data: Self.answer("A", 9010))] + (request == 4 ? [.init(data: Self.answer("B", 9020))] : [])
+        }
+        let discovery = search(responder)
+        discovery.startDiscovery()
+        #expect(await wait(9) { !discovery.isDiscovering } != nil)
+        #expect(responder.requests == 5)
+        #expect(discovery.discoveredServers.map(\.name) == ["A", "B"])
     }
 
     @Test func junkRepliesAreIgnored() async {
@@ -196,23 +211,36 @@ struct ServerDiscoveryTests {
     }
 
     @Test func aRestartDoesNotMixWithTheOldSearch() async {
-        let responder = Responder { request in
-            request == 0 ? [.init(delay: 0.3, data: Self.answer("Old", 9010))]
-                         : [.init(data: Self.answer("New", 9020))]
+        final class Flag { var restarted = false }
+        let flag = Flag()
+        // The old search is answered at once, and again 3 s later: after the restart.
+        let responder = Responder { _ in
+            flag.restarted ? [.init(data: Self.answer("New", 9020))]
+                           : [.init(data: Self.answer("Old", 9010)), .init(delay: 3, data: Self.answer("Late", 9030))]
         }
         let discovery = search(responder)
+        let started = Date()
         discovery.startDiscovery()
-        #expect(await wait(2) { responder.requests == 1 } != nil)
-        await pause(0.1)
+        // The old search has an answer, so its end time is set.
+        #expect(await wait(2) { discovery.discoveredServers.map(\.name) == ["Old"] } != nil)
+        await pause(2 - Date().timeIntervalSince(started))
         discovery.stopDiscovery()
+        flag.restarted = true
+        let restarted = Date()
         discovery.startDiscovery()
         #expect(discovery.isDiscovering)
-        await pause(1)
+        #expect(discovery.discoveredServers.isEmpty)
+        #expect(await wait(2) { !discovery.discoveredServers.isEmpty } != nil)
+
+        // Past the old search's end time: this one still runs, with only its own server.
+        await pause(ServerDiscoveryManager.listenTime + 0.5 - Date().timeIntervalSince(started))
+        #expect(discovery.isDiscovering)
         #expect(discovery.discoveredServers.map(\.name) == ["New"])
-        #expect(responder.requests == 3)   // old: 1, new: 0 s and 0.5 s
-        // The old search's end time (5 s after its start) must not end this one early.
-        #expect(discovery.isDiscovering)
-        discovery.stopDiscovery()
+
+        // It ends at its own time.
+        #expect(await wait(ServerDiscoveryManager.listenTime) { !discovery.isDiscovering } != nil)
+        #expect(Date().timeIntervalSince(restarted) > ServerDiscoveryManager.listenTime - 0.3)
+        #expect(discovery.discoveredServers.map(\.name) == ["New"])
     }
 
     @Test func aSearchWhoseScreenIsGoneSendsNoMore() async {

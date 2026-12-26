@@ -173,7 +173,8 @@ struct ServerConnectView: View {
                 } label: {
                     Label("Search again", systemImage: "arrow.clockwise")
                 }
-                .disabled(discovery.isDiscovering)
+                // A new search empties the list: not while a row of it is being checked.
+                .disabled(discovery.isDiscovering || checkingServerID != nil)
                 .focused($focusedField, equals: .retry)
             }
             .padding(.top, 8)

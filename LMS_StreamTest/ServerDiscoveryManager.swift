@@ -33,8 +33,9 @@ class ServerDiscoveryManager: ObservableObject {
 
     /// When requests go out, in seconds from the start. Wi-Fi drops UDP, so ask more than once.
     private static let sendTimes: [TimeInterval] = [0, 0.5, 1.5, 3, 5]
-    /// A search that found something listens this long, for slower servers.
-    static let listenTime: TimeInterval = 5
+    /// A search that found something listens this long, for slower servers:
+    /// a second past the last request, so a server that hears only that one is still listed.
+    static let listenTime: TimeInterval = 6
     /// A search that found nothing gives up after this long.
     static let maxListenTime: TimeInterval = 10
 
