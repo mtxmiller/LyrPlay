@@ -1220,12 +1220,6 @@ struct ContentView: View {
 
         audioManager.setSlimClient(slimProtoCoordinator)
 
-        // Update coordinator with current settings
-        slimProtoCoordinator.updateServerSettings(
-            host: settings.activeServerHost,
-            port: UInt16(settings.activeServerSlimProtoPort)
-        )
-
         // Only connect if not already connected (e.g., when reusing coordinator from CarPlay)
         if !slimProtoCoordinator.isConnected {
             os_log(.info, log: logger, "📡 Initiating new connection to LMS")

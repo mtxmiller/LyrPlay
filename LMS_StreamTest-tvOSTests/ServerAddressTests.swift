@@ -16,7 +16,7 @@ final class ServerAddressTests: XCTestCase {
 
     func testAnAddressNoURLCanBeBuiltWithIsRefused() {
         for typed in ["192.168.1.8:9000", "my server", "http://192.168.1.8", "192.168.1.8/", "192.168.1.8/material",
-                      "user@192.168.1.8", "host?x", "host:", " ", ""] {
+                      "user@192.168.1.8", "host?x", "host:", "[music.local]", "[192.168.1.8]", " ", ""] {
             XCTAssertNil(LMSConnections.host(fromTyped: typed), typed)
         }
     }
@@ -51,7 +51,9 @@ final class ServerAddressTests: XCTestCase {
         settings.currentActiveServer = .primary
         settings.serverHost = "192.168.1.8:9000"
         let coordinator = AudioManager.shared.slimClient ?? SlimProtoCoordinator(audioManager: AudioManager.shared)
+        let before = coordinator.metadataFetchSeq
         coordinator.sendTrackStarted()
-        try await Task.sleep(nanoseconds: 1_000_000_000)   // the request goes out half a second later
+        for _ in 0..<50 where coordinator.metadataFetchSeq == before { try await Task.sleep(nanoseconds: 100_000_000) }
+        XCTAssertGreaterThan(coordinator.metadataFetchSeq, before, "the request code did not run")
     }
 }

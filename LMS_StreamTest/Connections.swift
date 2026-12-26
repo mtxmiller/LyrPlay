@@ -19,10 +19,10 @@ enum LMSConnections {
     /// can be built with it. An IPv6 address loses its brackets: the socket to
     /// the player port takes it without them.
     static func host(fromTyped typed: String) -> String? {
-        var host = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
-        if IPv6Address(host) != nil { return host }
-        guard !host.isEmpty, !host.contains(":"),
+        let host = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unbracketed = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        if IPv6Address(unbracketed) != nil { return unbracketed }
+        guard !host.isEmpty, !host.contains(where: { ":[]".contains($0) }),
               let url = URL(string: buildURLString(useHTTPS: false, host: host, port: 9000, path: "/")),
               url.host?.isEmpty == false, url.port == 9000, url.path == "/", url.user == nil else { return nil }
         return host

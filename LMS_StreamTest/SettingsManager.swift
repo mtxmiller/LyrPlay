@@ -602,11 +602,12 @@ class SettingsManager: ObservableObject {
 
     enum LoginCarry: Equatable { case keep, forget }
 
-    /// One LMS server as the login sees it: host (case and surrounding
-    /// spaces ignored) and web port. Two servers can share one host (lms +
+    /// One LMS server as the login sees it: host (case, surrounding spaces
+    /// and IPv6 brackets ignored) and web port. Two servers can share one host (lms +
     /// lms-demo on one machine), so the port counts.
     static func loginEndpoint(host: String, webPort: Int) -> String {
-        "\(host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()):\(webPort)"
+        let host = LMSConnections.host(fromTyped: host) ?? host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(host.lowercased()):\(webPort)"
     }
 
     static func isSameServer(host: String, webPort: Int, asHost otherHost: String, webPort otherWebPort: Int) -> Bool {
