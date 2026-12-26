@@ -17,6 +17,10 @@ extension Notification.Name {
     /// (Up Next follows the queue from it instead of polling itself).
     static let lmsPlayerStatusPolled = Notification.Name("LMSPlayerStatusPolled")
     #endif
+    /// The server sent its first frame on the current connection (main
+    /// thread). The socket is alive and LMS has read our HELO; it does not
+    /// say JSON-RPC is ready.
+    static let slimProtoSessionEstablished = Notification.Name("SlimProtoSessionEstablished")
     /// Settings changed the player's ReplayGain mode; `userInfo["mode"]` is the
     /// raw value. The offline copies' gain follows (bd i1qs).
     static let replayGainModeChanged = Notification.Name("LyrPlayReplayGainModeChanged")
@@ -2803,6 +2807,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         followSavedCopiesServer()  // the saved copies exposed are this socket's server's from here on
         dropRecoveryTargetsOfAnotherServer()
         serverIdentityProbe.start()
+        NotificationCenter.default.post(name: .slimProtoSessionEstablished, object: nil)
     }
 
     func slimProtoDidDisconnect(error: Error?) {

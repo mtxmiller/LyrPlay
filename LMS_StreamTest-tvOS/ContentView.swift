@@ -11,7 +11,12 @@ struct ContentView: View {
     @State private var remoteCommandsRegistered: Bool = false
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "tvOSContentView")
-    private let pollTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    private let pollTimer: Publishers.Autoconnect<Timer.TimerPublisher>
+
+    /// `pollInterval`: tests set it so one path at a time is under test.
+    init(pollInterval: TimeInterval = 1.0) {
+        pollTimer = Timer.publish(every: pollInterval, on: .main, in: .common).autoconnect()
+    }
 
     var body: some View {
         Group {
@@ -74,6 +79,11 @@ struct ContentView: View {
         }
         .onAppear { startPlayerRegistration() }
         .onReceive(pollTimer) { _ in refreshConnectionStatus() }
+        // LMS's first frame on a new connection: the socket is alive and LMS has
+        // read our HELO, so show the tabs now, not at the next tick of the 1 s
+        // poll. (It does not say JSON-RPC is ready.) A server that drops us or
+        // never sends a frame is left to the poll.
+        .onReceive(NotificationCenter.default.publisher(for: .slimProtoSessionEstablished)) { _ in refreshConnectionStatus() }
     }
 
     // MARK: - Connecting state
