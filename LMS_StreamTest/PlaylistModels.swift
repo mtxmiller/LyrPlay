@@ -34,6 +34,7 @@ struct Playlist: Identifiable, Codable {
         var tempOriginalNumericId: Int?
         if let idString = try? container.decode(String.self, forKey: .id) {
             id = idString
+            tempOriginalNumericId = Int(idString)
         } else if let idInt = try? container.decode(Int.self, forKey: .id) {
             id = String(idInt)
             tempOriginalNumericId = idInt  // Preserve original numeric ID

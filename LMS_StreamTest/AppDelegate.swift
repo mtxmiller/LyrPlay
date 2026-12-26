@@ -106,7 +106,7 @@ class SiriMediaHandler: NSObject, INPlayMediaIntentHandling {
             self?.searchLMS(query: searchTerm, type: "albums", resultKey: "albums_loop", idKey: "id", nameKey: "album", prefix: "album_id") { result in
                 if let item = result { completion([.success(with: item)]); return }
 
-                self?.searchLMS(query: searchTerm, type: "tracks", resultKey: "tracks_loop", idKey: "id", nameKey: "title", prefix: "track_id") { result in
+                self?.searchLMS(query: searchTerm, type: "tracks", resultKey: "titles_loop", idKey: "id", nameKey: "title", prefix: "track_id") { result in
                     if let item = result { completion([.success(with: item)]); return }
 
                     os_log(.info, log: self?.logger ?? OSLog.default, "🎤 No results found for: %{public}s", searchTerm)
