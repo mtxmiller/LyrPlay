@@ -6472,7 +6472,6 @@ extension SlimProtoCoordinator {
         os_log(.info, log: logger, "🛟 LMS restarted a forgotten player over our downloaded copies - muted until we move it")
         // A pause offline ended the outage hold, so no recovery trigger will call it.
         if lifeboatPausedLocally {
-            userPausePendingSince = Date()  // LMS never got that pause: hold its restart's 'u'
             correctForgottenRestart()
         }
     }
@@ -6482,7 +6481,10 @@ extension SlimProtoCoordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, self.lifeboatRestartMuted else { return }
             self.lifeboatRestartMuted = false
-            if self.lifeboatPausedLocally { self.audioManager.pause() }  // paused here: LMS's restart is not to be heard
+            if self.lifeboatPausedLocally {  // paused here: LMS's restart is not to be heard
+                self.audioManager.pause()
+                self.userPausePendingSince = Date()  // LMS never got that pause: its 'u' may still come
+            }
             self.audioManager.disableSilentRecoveryMode()
         }
     }
@@ -6525,6 +6527,7 @@ extension SlimProtoCoordinator {
                            result == nil ? "could not be looked up" : "is no longer in its queue")
                     if pausedOffline {
                         self.audioManager.pause()
+                        self.userPausePendingSince = Date()
                         self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
                                                        "params": [self.settings.playerMACAddress, ["pause", 1]]]) { _ in }
                     }
@@ -6543,6 +6546,7 @@ extension SlimProtoCoordinator {
                     os_log(.info, log: self.logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
                            target.index, target.position)
                     self.lifeboatRestartMuted = false
+                    self.userPausePendingSince = nil  // the silent recovery needs its own 'u'
                     RecoveryStore.shared.save(index: target.index, position: target.position, at: Date())
                     // LMS's restart says "play": still land paused (review H5).
                     self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)

@@ -302,14 +302,15 @@ final class OfflineRecoveryTests: XCTestCase {
     }
 
     /// The same; answers whether that was heard.
-    private func pausedOfflineThenForgotten(listenFor seconds: TimeInterval) throws -> Bool {
-        let first = try pauseOfflineThenLMSForgets()
+    private func pausedOfflineThenForgotten(autostart: Character = "1", listenFor seconds: TimeInterval) throws -> Bool {
+        let first = try pauseOfflineThenLMSForgets(autostart: autostart)
         defer { first.stop() }
         return runMain(upTo: seconds) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
     }
 
     /// However long the search through LMS's queue takes, its restart stays
-    /// silent and it is moved to the song paused on the phone.
+    /// silent and it is moved to the song paused on the phone. The song there
+    /// has to play, muted, before LMS takes the pause that keeps its place.
     func testAForgottenPlayerPausedOfflineStaysSilentDuringALongSearch() throws {
         queueHolds(queueOf3000(song1600At: 2600))
         let whole = queueReply
@@ -319,6 +320,12 @@ final class OfflineRecoveryTests: XCTestCase {
         }
         XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 11), "a paused listener heard music")
         assertOneJump(to: 2600, at: 3)
+        let restored = try lmsStartsTheQueueAgain(autostart: "0")
+        defer { restored.stop() }
+        pass(1)
+        strm("u")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "LMS loses the paused place")
+        XCTAssertTrue(audio.isSilentRecoveryMuted, "a paused listener heard music")
     }
 
     /// The song is not at its old place, and a later page got no answer.
@@ -326,7 +333,9 @@ final class OfflineRecoveryTests: XCTestCase {
         queueHolds(queueOf3000(song1600At: 2600))
         let whole = queueReply
         queueReply = { $0.contains(#""status",1500,"#) ? "no answer" : whole?($0) }
-        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 6), "a paused listener heard music")
+        XCTAssertFalse(try pausedOfflineThenForgotten(autostart: "0", listenFor: 6), "a paused listener heard music")
+        strm("u")
+        XCTAssertFalse(runMain(upTo: 2) { self.audio.getPlayerState() == "Playing" }, "a paused listener heard music")
         XCTAssertEqual(jumps(), [], "moved to whatever is at the old place now")
         XCTAssertNotEqual(audio.getPlayerState(), "Playing")
         XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause",1]"#) }, "LMS was not paused")
