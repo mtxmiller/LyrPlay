@@ -158,6 +158,14 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         settings.serverWebPort = server.web.port
     }
 
+    /// `b` is the backup server in Settings.
+    private func useBackup() {
+        settings.backupServerHost = "127.0.0.1"
+        settings.backupServerSlimProtoPort = b.slim.port
+        settings.backupServerWebPort = b.web.port
+        settings.isBackupServerEnabled = true
+    }
+
     private var coordinator: SlimProtoCoordinator {
         if let existing = AudioManager.shared.slimClient { return existing }
         let made = SlimProtoCoordinator(audioManager: AudioManager.shared)
@@ -476,10 +484,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// The user's own switch (Settings › Switch) and back.
     func testTheUsersSwitchAndBackKeepsEachServersPositionAndCopies() {
-        settings.backupServerHost = "127.0.0.1"
-        settings.backupServerSlimProtoPort = b.slim.port
-        settings.backupServerWebPort = b.web.port
-        settings.isBackupServerEnabled = true
+        useBackup()
         connect(to: a)
         savePosition()
 
@@ -499,6 +504,64 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
         assertSet(of: Self.uuidB, index: 5, position: 50, timestamp: true)
         XCTAssertEqual(a.jumps() + b.jumps(), [])
+    }
+
+    /// Tapped just before the retry that would count as the server's second failure.
+    func testTheUsersSwitchIsNotUndoneByARetryForTheServerLeft() {
+        useBackup()
+        settings.automaticFailoverEnabled = true
+        connect(to: a)
+        a.slim.stop()
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionManager.getReconnectionAttempts() == 1
+                                            && self.coordinator.connectionState == "Failed" }, "precondition: one retry failed")
+        pass(1.7)   // the next one is due after 2 s, the switch connects after 0.5 s
+        XCTAssertEqual(settings.currentActiveServer, .primary, "precondition: no failover yet")
+
+        coordinator.switchToOtherServer()
+        XCTAssertTrue(runMain(upTo: 2) { self.b.slim.connectionCount == 1 && self.coordinator.isConnected },
+                      "the server chosen was not tried")
+        XCTAssertEqual(settings.currentActiveServer, .backup)
+    }
+
+    /// `disconnect()` during the wait before a restart connects again.
+    func testAnAttemptUnderWayDoesNotConnectAfterADisconnect() {
+        let client = SlimProtoClient()
+        client.connect()
+        client.disconnect()
+        XCTAssertFalse(runMain(upTo: 1) { self.a.slim.helo(ofConnection: 0) != nil }, "the server left got a HELO")
+    }
+
+    /// The silent recovery's jump is out and its stream is still opening.
+    func testTheUsersSwitchEndsASilentRecovery() {
+        useBackup()
+        connect(to: a)
+        savePosition()
+        recoverSilently()
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: the jump was sent")
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the pause is armed")
+        coordinator.didStartDirectStream(url: a.streamURL, format: "WAV", startTime: 0, replayGain: 1,
+                                         autostart: UInt8(ascii: "1"))
+
+        let audio = AudioManager.shared
+        coordinator.switchToOtherServer()
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "left muted")
+        var oldStreamPlayed = false
+        XCTAssertTrue(runMain(upTo: 5) {
+            oldStreamPlayed = oldStreamPlayed || audio.getPlayerState() == "Playing"
+            return self.b.slim.helo(ofConnection: 0) != nil
+        }, "not connected to the new server")
+        XCTAssertFalse(oldStreamPlayed, "the old server's stream became audible")
+        speak(b)
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionIsLive })
+
+        coordinator.didStartDirectStream(url: b.streamURL, format: "WAV", startTime: 0, replayGain: 1,
+                                         autostart: UInt8(ascii: "1"))
+        XCTAssertTrue(runMain(upTo: 10) { audio.getPlayerState() == "Playing" }, "the new server's stream did not play")
+        pass(1)   // past the pause on playback start and its 0.5 s fallback
+        XCTAssertEqual(b.pauses(), [], "the old recovery paused the new server")
+        XCTAssertEqual(audio.getPlayerState(), "Playing")
+        coordinator.didStopStream()
     }
 
     // MARK: - The reconnect HELO and the session's server

@@ -42,7 +42,7 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Components
     private let client: SlimProtoClient
     private let commandHandler: SlimProtoCommandHandler
-    private let connectionManager: SlimProtoConnectionManager
+    let connectionManager: SlimProtoConnectionManager
     private let audioManager: AudioManager
     private let simpleTimeTracker: SimpleTimeTracker // NEW: Material-style time tracking
     #if os(iOS)
@@ -1192,16 +1192,7 @@ class SlimProtoCoordinator: ObservableObject {
         streamConnectionEpoch += 1
         streamRerequest.void()
         audioManager.forgetSupersededStreamOpen()
-        // A playlist recovery under way stands down (as when a user play
-        // takes a silent one over): its server wait, its pause and its
-        // re-sends are for the old session. Nothing stays muted for the next.
-        recoveryGeneration += 1
-        isRecoveryInProgress = false
-        currentRecoveryIsSilent = false
-        silentRecoveryPauseGeneration = nil
-        silentRecoveryWaiting = false
-        awaitingSilentRecoveryUnmute = false
-        audioManager.disableSilentRecoveryMode()
+        standDownRecovery()
         lifeboatRestartMuted = false
         // Nothing the user asked for is still wanted: a pause LMS never
         // confirmed would hold the next server's unpause and be sent again.
@@ -1256,6 +1247,20 @@ class SlimProtoCoordinator: ObservableObject {
         client.abandonConnection()
     }
 
+    /// A playlist recovery under way stands down (as when a user play
+    /// takes a silent one over): its server wait, its pause and its
+    /// re-sends are for the old session. Nothing stays muted for the next.
+    /// Stop the audio first.
+    private func standDownRecovery() {
+        recoveryGeneration += 1
+        isRecoveryInProgress = false
+        currentRecoveryIsSilent = false
+        silentRecoveryPauseGeneration = nil
+        silentRecoveryWaiting = false
+        awaitingSilentRecoveryUnmute = false
+        audioManager.disableSilentRecoveryMode()
+    }
+
     func disconnect() {
         os_log(.info, log: logger, "🔌 Disconnecting from server with position save")
         DispatchQueue.main.async { [weak self] in
@@ -1288,8 +1293,10 @@ class SlimProtoCoordinator: ObservableObject {
         os_log(.info, log: logger, "🔄 Restarting connection to apply new capabilities...")
         
         // Quick disconnect without position saving (just a reconnect)
-        await MainActor.run { beginConnectionTeardown() }
-        client.disconnect()
+        await MainActor.run {
+            beginConnectionTeardown()
+            client.disconnect()
+        }
         
         // Wait briefly for clean disconnect
         try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
@@ -1317,6 +1324,15 @@ class SlimProtoCoordinator: ObservableObject {
     /// Settings › Switch: the user's own change of server. (An automatic
     /// failover connects by itself, see connectionManagerShouldReconnect.)
     func switchToOtherServer() {
+        if silentRecoveryOwnsMute {
+            // Its muted stream is the old server's: freed before the mute
+            // lifts, even while it is still opening.
+            audioManager.stop()
+            audioManager.stopPushStreamPlayback()
+            copyOwnership.bufferReleased()
+            standDownRecovery()
+        }
+        connectionManager.resetAllReconnectionTracking()
         settings.switchToOtherServer()
         updateServerSettings(host: settings.activeServerHost, port: UInt16(settings.activeServerSlimProtoPort))
         Task { await restartConnection() }
