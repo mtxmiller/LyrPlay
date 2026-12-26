@@ -139,6 +139,7 @@ struct BuiltinTrackListView: View {
                 .tvListRow()
                 .onAppear { list.loadMoreIfNeeded(at: row) }
             }
+            PagedListMoreRow(list: list)
         }
     }
 

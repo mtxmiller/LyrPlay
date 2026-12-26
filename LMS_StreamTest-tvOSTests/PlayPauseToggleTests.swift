@@ -81,6 +81,80 @@ final class PlayPauseToggleTests: XCTestCase {
         XCTAssertFalse(web.requests(since: mark).contains { $0.contains(#"["pause","1"]"#) }, "a pause was sent", file: file, line: line)
     }
 
+    private func assertThePressPauses(file: StaticString = #filePath, line: UInt = #line) {
+        let mark = web.requestCount
+        coordinator.toggleLockScreenPlayPause()
+        XCTAssertTrue(runMain(upTo: 5) { self.web.requests(since: mark).contains { $0.contains(#"["pause","1"]"#) } },
+                      "the press did not ask LMS to pause", file: file, line: line)
+        XCTAssertFalse(web.requests(since: mark).contains { $0.contains(#"["pause","0"]"#) }, "a play was sent", file: file, line: line)
+    }
+
+    /// LMS's strm `command`; `interval` is a timed pause's length in ms.
+    private func strm(_ command: Character, autostart: Character = "0", interval: UInt32 = 0, request: String = "") {
+        var frame = Data([command.asciiValue!, autostart.asciiValue!, UInt8(ascii: "w")] + [UInt8](repeating: 0, count: 11))
+        frame += withUnsafeBytes(of: interval.bigEndian) { Data($0) } + Data(count: 6) + Data(request.utf8)
+        slim.send(Data([0, UInt8(frame.count + 4)]) + Data("strm".utf8) + frame, thenClose: false)
+    }
+
+    /// LMS stops the player, then starts a song that waits for its 'u'.
+    private func startASongThatWaits() {
+        strm("q")
+        XCTAssertTrue(waitForState("Paused"), "precondition: stopped, the old stream is kept")
+        XCTAssertTrue(runMain(upTo: 5) { !self.coordinator.getCurrentInterpolatedTime().playing }, "precondition: the clock says stopped")
+        let streams = web.streamRequests
+        strm("s", request: "GET /stream.wav HTTP/1.0\r\nHost: 127.0.0.1:\(web.port)\r\n\r\n")
+        XCTAssertTrue(runMain(upTo: 5) { self.web.streamRequests > streams }, "precondition: the song is starting")
+    }
+
+    func testAPressWhileASongIsStartingPausesAndTheNextOnePlays() {
+        startASongThatWaits()
+        assertThePressPauses()
+        assertThePressPlays()
+    }
+
+    /// The first song of a session: the engine has no stream yet.
+    func testAPressWhileTheFirstSongIsStartingPauses() {
+        AudioManager.shared.stopPushStreamPlayback()
+        XCTAssertFalse(AudioManager.shared.hasPushStream(), "precondition: no stream")
+        strm("q")
+        XCTAssertTrue(runMain(upTo: 5) { !self.coordinator.getCurrentInterpolatedTime().playing }, "precondition: the clock says stopped")
+        strm("s", request: "GET /stream.wav HTTP/1.0\r\nHost: 127.0.0.1:\(web.port)\r\n\r\n")
+        XCTAssertTrue(waitForState("Stopped"), "precondition: waiting to start (\(AudioManager.shared.getPlayerState()))")
+        assertThePressPauses()
+    }
+
+    func testASecondPressCancelsAPlayThatWaitsForLMS() {
+        coordinator.didPauseStream()
+        XCTAssertTrue(waitForState("Paused"))
+        web.holdRequests(containing: #""status""#)
+        coordinator.toggleLockScreenPlayPause()
+        XCTAssertTrue(coordinator.remotePlayPending, "precondition: the play is unanswered")
+        assertThePressPauses()
+        web.releaseHeld(with: #"{"result":{"mode":"pause","player_connected":1}}"#)
+    }
+
+    func testASecondPressCancelsAPlayThatLMSHasNotCarriedOut() {
+        coordinator.didPauseStream()
+        XCTAssertTrue(waitForState("Paused"))
+        assertThePressPlays()   // no strm 'u' comes
+        assertThePressPauses()
+    }
+
+    func testAPressDuringADriftCorrectionPauses() {
+        strm("p", interval: 3000)
+        XCTAssertTrue(waitForState("Paused"), "precondition: the timed pause")
+        assertThePressPauses()
+    }
+
+    func testAPauseAfterADriftCorrectionIsUndoneByTheFirstPress() {
+        strm("p", interval: 200)
+        XCTAssertTrue(waitForState("Paused"), "precondition: the timed pause")
+        XCTAssertTrue(waitForState("Playing"), "precondition: it ended by itself")
+        coordinator.didPauseStream()
+        XCTAssertTrue(waitForState("Paused"))
+        assertThePressPlays()
+    }
+
     func testAPauseFromAnotherControllerIsUndoneByTheFirstPress() {
         coordinator.didPauseStream()   // LMS's strm 'p'
         XCTAssertTrue(waitForState("Paused"))

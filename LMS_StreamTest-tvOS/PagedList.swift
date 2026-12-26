@@ -10,7 +10,8 @@ final class PagedList<Item>: ObservableObject {
     @Published private(set) var items: [Item] = []
     /// A reply has arrived: an empty `items` is an empty list.
     @Published private(set) var hasFetched = false
-    /// The first page could not be loaded.
+    /// The last request could not be loaded: the whole screen's before the
+    /// first reply, the last row's after it.
     @Published private(set) var failed = false
 
     /// Rows the server has sent. Not `items.count`: `parse` may skip a row.
@@ -41,16 +42,25 @@ final class PagedList<Item>: ObservableObject {
         self.parse = parse
     }
 
+    /// More rows exist than are shown.
+    var hasMore: Bool { pages && hasFetched && loaded < total }
+
     func loadFirstPage() {
         guard !hasFetched else { return }
+        fetch()
+    }
+
+    /// The last row's Retry.
+    func loadNextPage() {
+        guard hasMore else { return }
         fetch()
     }
 
     /// Called as row `index` appears: starts the next page before focus
     /// reaches the last row. A page that failed is asked for again here.
     func loadMoreIfNeeded(at index: Int) {
-        guard pages, hasFetched, loaded < total, index >= items.count - 40 else { return }
-        fetch()
+        guard index >= items.count - 40 else { return }
+        loadNextPage()
     }
 
     private func fetch() {
@@ -72,14 +82,16 @@ final class PagedList<Item>: ObservableObject {
         isLoading = false
         guard let result else {
             os_log(.error, log: logger, "❌ %{public}s (start %d): invalid response", loopKey, start)
-            failed = !hasFetched
+            failed = true
             return
         }
-        let rows = result[loopKey] as? [[String: Any]] ?? []
+        var rows = result[loopKey] as? [[String: Any]] ?? []
+        let count = (result["count"] as? Int) ?? Int(result["count"] as? String ?? "") ?? start + rows.count
+        // The list got shorter: LMS answers a start past its end with the first row.
+        if start >= count { rows = [] }
         items += parse(rows, start)
         loaded += rows.count
         // Stop paging on a short page even if `count` says more.
-        let count = (result["count"] as? Int) ?? Int(result["count"] as? String ?? "") ?? loaded
         total = rows.count < pageSize ? loaded : count
         hasFetched = true
         os_log(.info, log: logger, "✅ %{public}s: %d of %d", loopKey, loaded, total)
@@ -94,7 +106,7 @@ struct PagedListContent<Item, Empty: View, Rows: View>: View {
 
     var body: some View {
         Group {
-            if list.failed {
+            if !list.hasFetched, list.failed {
                 errorState
             } else if !list.hasFetched {
                 ProgressView()
@@ -120,5 +132,31 @@ struct PagedListContent<Item, Empty: View, Rows: View>: View {
                 .padding(.top, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The last row of a `PagedList` that has more: loading, or Retry after a failure.
+struct PagedListMoreRow<Item>: View {
+    @ObservedObject var list: PagedList<Item>
+
+    var body: some View {
+        if list.hasMore {
+            Group {
+                if list.failed {
+                    Button { list.loadNextPage() } label: {
+                        HStack(spacing: 24) {
+                            Text("Couldn't load")
+                                .foregroundStyle(.secondary)
+                            Text("Retry")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .tvListRow()
+        }
     }
 }

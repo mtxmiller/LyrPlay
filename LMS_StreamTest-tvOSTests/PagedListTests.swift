@@ -10,7 +10,7 @@ struct PagedListTests {
     /// An LMS with `rows` in its list; `failing` drops every request.
     private final class ListServer: SlimProtoJSONRPCRunner {
         let loopKey: String
-        let rows: [[String: Any]]
+        var rows: [[String: Any]]
         var failing = false
         private(set) var starts: [Int] = []
 
@@ -24,7 +24,7 @@ struct PagedListTests {
             let numbers = command.compactMap { $0 as? Int }
             starts.append(numbers[0])
             guard !failing else { return completion([:]) }
-            let page = Array(rows.dropFirst(numbers[0]).prefix(numbers[1]))
+            let page = numbers[0] < rows.count ? Array(rows.dropFirst(numbers[0]).prefix(numbers[1])) : Array(rows.prefix(1))
             completion(["result": ["count": rows.count, loopKey: page]])
         }
     }
@@ -82,17 +82,38 @@ struct PagedListTests {
         #expect(list.items.map(\.id) == rows.indices.filter { $0 != 5 }.map(String.init))
     }
 
-    @Test func aFailedLaterPageKeepsTheRowsAndIsAskedForAgain() async {
+    /// The user may already be at the end: no row appears any more, so only
+    /// the last row can tell that songs are missing and ask for them.
+    @Test func aFailedLaterPageKeepsTheRowsAndOffersRetry() async {
         let server = ListServer(loopKey: "genres_loop", rows: (0..<250).map { ["id": $0, "genre": "Genre \($0)"] })
         let list = genres(server)
         list.loadFirstPage()
         await drainMainQueue()
+        #expect(list.hasMore && !list.failed, "the last row shows loading")
         server.failing = true
-        await scrollToEnd(list)
-        #expect(list.items.count == 200 && !list.failed)
+        list.loadMoreIfNeeded(at: 199)
+        await drainMainQueue()
+        #expect(list.items.count == 200)
+        #expect(list.hasMore && list.failed, "the last row does not offer Retry")
+
         server.failing = false
-        await scrollToEnd(list)
+        list.loadNextPage()
+        await drainMainQueue()
         #expect(list.items.count == 250)
+        #expect(!list.hasMore && !list.failed)
+    }
+
+    /// LMS answers a start past the end with the list's first row.
+    @Test func aPlaylistThatGotShorterEndsWhereItWas() async {
+        let song: [String: Any] = ["id": 1, "title": "Song"]
+        let server = ListServer(loopKey: "playlisttracks_loop", rows: Array(repeating: song, count: 700))
+        let list = BuiltinTrackListView.trackList(source: .playlist(id: "7", title: "Mix"), runner: server)
+        list.loadFirstPage()
+        await drainMainQueue()
+        server.rows = Array(repeating: song, count: 400)
+        await scrollToEnd(list)
+        #expect(list.items.count == 500)
+        #expect(!list.hasMore)
     }
 
     /// The row's identity is its place in the playlist, which is also what

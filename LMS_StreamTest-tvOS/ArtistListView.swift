@@ -79,6 +79,7 @@ struct ArtistListView: View {
                 .tvListRow()
                 .onAppear { list.loadMoreIfNeeded(at: index) }
             }
+            PagedListMoreRow(list: list)
         }
     }
 }

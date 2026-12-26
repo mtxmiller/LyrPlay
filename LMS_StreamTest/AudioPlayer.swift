@@ -152,6 +152,7 @@ class AudioPlayer: NSObject, ObservableObject {
 
     // PauseForInterval for sync correction (Fix 2 in sync drift plan)
     private var pendingResumeWorkItem: DispatchWorkItem?
+    var hasPendingResume: Bool { pendingResumeWorkItem != nil }
     private var pauseGeneration: Int = 0
     
     // MARK: - Delegation
@@ -761,6 +762,7 @@ class AudioPlayer: NSObject, ObservableObject {
                 os_log(.info, log: self.logger, "⏸️→▶️ Resume skipped — generation mismatch (cancelled)")
                 return
             }
+            self.pendingResumeWorkItem = nil
             // Stream identity guard: handle may have been freed and reused.
             guard self.currentStream != 0, self.currentStream == myStream else {
                 os_log(.info, log: self.logger, "⏸️→▶️ Resume skipped — stream handle changed")

@@ -147,9 +147,9 @@ struct ControlledPlayerTests {
         #expect(published == 1)
     }
 
-    /// The previous song's cover must not stay under the new title, and one
-    /// failed download must not leave the song without a cover for good.
-    @MainActor @Test func aFailedCoverIsClearedAndAskedForAgain() async throws {
+    /// The previous song's cover must not stay under the new title. A failed
+    /// download is tried three times, and only while its player is selected.
+    @MainActor @Test func aFailedCoverIsClearedAndTriedThreeTimes() async throws {
         func until(_ condition: () -> Bool) async -> Bool {
             for _ in 0..<5000 where !condition() { try? await Task.sleep(nanoseconds: 1_000_000) }
             return condition()
@@ -170,7 +170,14 @@ struct ControlledPlayerTests {
         player.apply(next)
         #expect(await until { player.artwork == nil }, "the previous song's cover is still shown")
         #expect(await until { broken.requestCount >= 3 }, "the cover was not asked for again")
-        player.apply(status(cover: covers.port))
-        #expect(await until { player.artwork != nil })
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(broken.requestCount == 3, "a cover that never loads is asked for without end")
+
+        player.artworkRetryDelay = 300_000_000
+        player.apply(status(cover: broken.port))
+        #expect(await until { broken.requestCount == 4 })
+        player.selectThisDevice()
+        try await Task.sleep(nanoseconds: 600_000_000)
+        #expect(broken.requestCount == 4, "the cover of a player no longer selected was asked for")
     }
 }

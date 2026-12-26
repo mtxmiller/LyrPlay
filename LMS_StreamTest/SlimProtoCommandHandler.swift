@@ -34,7 +34,7 @@ class SlimProtoCommandHandler: ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "SlimProtoCommands")
     
     // MARK: - State
-    private var isStreamActive = false
+    private(set) var isStreamActive = false
     var isPausedByLockScreen = false
     private var lastKnownPosition: Double = 0.0
     private var isManualSkipInProgress = false

@@ -4882,18 +4882,28 @@ extension SlimProtoCoordinator {
 
     /// Toggle play/pause for SwiftUI HW handlers (.onPlayPauseCommand on tvOS).
     ///
+    func toggleLockScreenPlayPause() {
+        sendLockScreenCommand(isPlayingOrAboutTo ? "pause" : "play")
+    }
+
     /// Follows the audio engine: every pause stops it at once, whether it came
     /// from here, from LMS or while offline. `commandHandler.isPausedByLockScreen`
-    /// only knows pauses sent from here, so it decides only while the engine
-    /// holds no song (a pause pressed before the song has started).
-    func toggleLockScreenPlayPause() {
-        let playing: Bool
+    /// only knows pauses sent from here, so it decides only while no song has
+    /// started.
+    private var isPlayingOrAboutTo: Bool {
+        // Our own Play is on its way: to LMS, or not yet carried out by it.
+        if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil { return true }
+        // A strm 's' whose audio has not begun. The engine may still say
+        // "Paused" (the song before) and the clock "stopped".
+        let songIsStarting = copyDecisionPending || (pendingUnpauseSTMs && commandHandler.isStreamActive)
+        if songIsStarting { return !commandHandler.isPausedByLockScreen }
+
         switch audioManager.getPlayerState() {
-        case "Playing", "Buffering": playing = true
-        case "Paused": playing = rebufferPausedByServer   // LMS refilling the buffer, not a pause
-        default: playing = !commandHandler.isPausedByLockScreen && getCurrentInterpolatedTime().playing
+        case "Playing", "Buffering": return true
+        // Pauses that end by themselves: LMS refilling the buffer, a drift correction.
+        case "Paused": return rebufferPausedByServer || audioManager.isPausedForDriftCorrection
+        default: return !commandHandler.isPausedByLockScreen && getCurrentInterpolatedTime().playing
         }
-        sendLockScreenCommand(playing ? "pause" : "play")
     }
     
     /// Get current time for position saving

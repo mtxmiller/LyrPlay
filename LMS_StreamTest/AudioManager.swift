@@ -345,6 +345,11 @@ class AudioManager: NSObject, ObservableObject {
         }
     }
 
+    /// Inside a `playSilence` pause: playback resumes by itself.
+    var isPausedForDriftCorrection: Bool {
+        streamDecoder.hasPendingResume || audioPlayer.hasPendingResume
+    }
+
     /// Skip ahead by consuming buffer (sync drift correction)
     func skipAhead(duration: TimeInterval) {
         os_log(.info, log: logger, "⏩ AudioManager routing skip ahead")

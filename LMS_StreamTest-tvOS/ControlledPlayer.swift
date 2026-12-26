@@ -86,6 +86,7 @@ final class ControlledPlayer: ObservableObject {
         selectedID = choice.id
         selectedName = choice.name
         status = nil
+        artworkTask?.cancel()
         artwork = nil
         artworkKey = nil
         statusFailed = false
@@ -101,6 +102,7 @@ final class ControlledPlayer: ObservableObject {
         selectedID = nil
         selectedName = ""
         status = nil
+        artworkTask?.cancel()
         artwork = nil
         artworkKey = nil
         statusFailed = false
@@ -225,14 +227,14 @@ final class ControlledPlayer: ObservableObject {
             return
         }
         artworkTask = Task { [weak self] in
-            while true {
+            for attempt in 1...3 {
                 let request = ArtworkRequest(url: url, timeout: 15)
                 let data = try? await request.session.data(for: request.request, delegate: request.redirectGuard).0
                 guard let self, !Task.isCancelled, self.artworkKey == key else { return }
                 // nil after a failure: the previous song's cover must not stay.
                 self.artwork = data.flatMap(UIImage.init(data:))
-                guard self.artwork == nil else { return }
-                try? await Task.sleep(nanoseconds: self.artworkRetryDelay)
+                guard self.artwork == nil, attempt < 3 else { return }
+                guard (try? await Task.sleep(nanoseconds: self.artworkRetryDelay)) != nil else { return }
             }
         }
     }

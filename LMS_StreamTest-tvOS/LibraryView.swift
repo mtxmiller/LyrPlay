@@ -70,9 +70,7 @@ struct LibraryView: View {
         TVScreen(artwork: nowPlaying.currentArtwork) {
             content
         }
-        .onAppear {
-            Task { await refresh() }
-        }
+        .task { await refresh() }
         .task(id: failedFetches) {
             // Bounded: LMS without Material does not answer home-extra at all,
             // so there every fetch fails.
@@ -222,8 +220,9 @@ struct LibraryView: View {
         // the fallback until the next refetch (GH #104).
         if result == nil, token == settings.serverToken {
             os_log(.info, log: logger, "🔁 home-extra: no response — retrying once before fallback")
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            result = await fetchHomeExtra()
+            // Cancelled when the screen was left: coming back refreshes.
+            guard (try? await Task.sleep(nanoseconds: 2_000_000_000)) != nil else { return }
+            if token == settings.serverToken { result = await fetchHomeExtra() }
         }
 
         guard token == settings.serverToken else {
