@@ -10,14 +10,19 @@ final class PurchaseManagerTests: XCTestCase {
     private var store: SKTestSession!
     private let manager = PurchaseManager.shared
 
+    private let config = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("Products.storekit")
+
     override func setUp() async throws {
-        let config = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Products.storekit")
-        store = try SKTestSession(contentsOf: config)
-        store.resetToDefaultState()
+        try open(config)
         store.clearTransactions()
-        store.disableDialogs = true
         manager.resetPurchases()   // Debug builds own the pack from launch
+    }
+
+    private func open(_ url: URL) throws {
+        store = try SKTestSession(contentsOf: url)
+        store.resetToDefaultState()
+        store.disableDialogs = true
     }
 
     override func tearDown() async throws {
@@ -27,16 +32,23 @@ final class PurchaseManagerTests: XCTestCase {
     }
 
     func testBuyingLoadsTheProductAgainAndSaysWhyWhenItCannot() async throws {
-        guard #available(iOS 17.0, *) else { return }
-        try XCTSkipIf(manager.iconPackProduct != nil, "the product is already loaded in this process")
-        try await store.setSimulatedError(.generic(.networkError(URLError(.notConnectedToInternet))), forAPI: .loadProducts)
-        let offline = await manager.purchase(.iconPack)
-        XCTAssertFalse(offline)
+        // A store without products: what a failed first load leaves behind.
+        var empty = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any])
+        empty["products"] = []
+        let emptyConfig = FileManager.default.temporaryDirectory.appendingPathComponent("Empty.storekit")
+        try JSONSerialization.data(withJSONObject: empty).write(to: emptyConfig)
+        defer { try? FileManager.default.removeItem(at: emptyConfig) }
+        try open(emptyConfig)
+        await manager.loadProducts()
+        XCTAssertNil(manager.iconPackProduct, "precondition: no product")
+
+        let unavailable = await manager.purchase(.iconPack)
+        XCTAssertFalse(unavailable)
         XCTAssertNotNil(manager.purchaseError, "the button did nothing")
 
-        try await store.setSimulatedError(nil, forAPI: .loadProducts)
-        let online = await manager.purchase(.iconPack)
-        XCTAssertTrue(online)
+        try open(config)
+        let bought = await manager.purchase(.iconPack)
+        XCTAssertTrue(bought)
         XCTAssertTrue(manager.hasIconPack)
     }
 
