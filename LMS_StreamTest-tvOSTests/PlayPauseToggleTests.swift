@@ -140,10 +140,12 @@ final class PlayPauseToggleTests: XCTestCase {
         assertThePressPauses()
     }
 
-    func testAPressDuringADriftCorrectionPauses() {
+    func testAPressDuringADriftCorrectionPausesAndStaysPaused() {
         strm("p", interval: 3000)
         XCTAssertTrue(waitForState("Paused"), "precondition: the timed pause")
         assertThePressPauses()
+        XCTAssertFalse(runMain(upTo: 4) { AudioManager.shared.getPlayerState() == "Playing" },
+                       "the end of the timed pause undid the user's pause")
     }
 
     func testAPauseAfterADriftCorrectionIsUndoneByTheFirstPress() {

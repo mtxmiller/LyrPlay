@@ -8427,6 +8427,7 @@ extension SlimProtoCoordinator {
         rebufferPausedByServer = false
         let state = audioManager.getPlayerState()
         guard UserPausePolicy.pausesLocally(playerState: state) else {
+            audioManager.cancelPendingResumeAll()   // a drift correction would start it again
             os_log(.default, log: logger, "⏸️ User pause: engine already %{public}s - telling LMS", state)
             return
         }

@@ -225,8 +225,8 @@ struct LibraryView: View {
             if token == settings.serverToken { result = await fetchHomeExtra() }
         }
 
-        guard token == settings.serverToken else {
-            os_log(.info, log: logger, "🚫 Library: server changed during home-extra fetch — dropping")
+        guard token == settings.serverToken, !Task.isCancelled else {
+            os_log(.info, log: logger, "🚫 Library: server changed or screen left during home-extra fetch — dropping")
             return
         }
 
