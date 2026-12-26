@@ -787,6 +787,8 @@ class SettingsManager: ObservableObject {
             os_log(.default, log: logger, "🔓 Settings readable now - loading them again")
             loadAtLaunch()
             shouldReloadWebView = true
+            // A login may be there now: whoever waited for one asks the server again.
+            NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             return
         }
         if primaryCredentialsUnreadable && serverUsername.isEmpty {
@@ -797,6 +799,7 @@ class SettingsManager: ObservableObject {
                 primaryCredentialsUnreadable = false
                 os_log(.default, log: logger, "🔓 Primary server credentials read after unlock (username: %{public}s)", username)
                 shouldReloadWebView = true   // Material may have loaded without them
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             case .notFound:
                 primaryCredentialsUnreadable = false
             case .unavailable:
@@ -811,6 +814,7 @@ class SettingsManager: ObservableObject {
                 backupCredentialsUnreadable = false
                 os_log(.default, log: logger, "🔓 Backup server credentials read after unlock (username: %{public}s)", username)
                 shouldReloadWebView = true   // Material may have loaded without them
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             case .notFound:
                 backupCredentialsUnreadable = false
             case .unavailable:
@@ -880,6 +884,7 @@ class SettingsManager: ObservableObject {
                              endpoint: currentLoginEndpoint(for: .primary)) {
                 primaryCredentialsUnreadable = false
                 setDiscardPending(false, for: .primary)
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             }
         case .delete:
             let deleted = keychain.delete(for: .primary)
@@ -899,6 +904,7 @@ class SettingsManager: ObservableObject {
                              endpoint: currentLoginEndpoint(for: .backup)) {
                 backupCredentialsUnreadable = false
                 setDiscardPending(false, for: .backup)
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             }
         case .delete:
             let deleted = keychain.delete(for: .backup)
@@ -1201,8 +1207,9 @@ class SettingsManager: ObservableObject {
         // Offline playback ("Keep Playing Offline"); the view also drops the saved copies
         "Lifeboat", "LifeboatMinutes", "LifeboatFlacVariants",
         // What the app remembers about the old server's queue and sync group
-        Keys.syncGroupID, ServerIdentityStore.defaultsKey,
-    ]).union(RecoveryStore.allDefaultsKeys)   // the saved position and the server it was saved for
+        Keys.syncGroupID,
+    ]).union(ServerIdentityStore.allDefaultsKeys)   // which LMS answers at which address
+     .union(RecoveryStore.allDefaultsKeys)       // the saved positions and the servers they were saved for
 
     /// Left as they are by Reset All Settings.
     static let keysKeptByResetAll: Set<String> = [
