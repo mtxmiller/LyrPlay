@@ -582,6 +582,30 @@ final class ResetEndsSessionTests: XCTestCase {
         coordinator.endSessionForReset()
     }
 
+    /// A song LMS starts with a 'u' is stopped before that came, and another
+    /// one follows: it plays, or waits for its own 'u'.
+    func testASongAfterOneThatNeverStartedPlays() throws {
+        _ = try openSession()
+        let audio = AudioManager.shared
+        let url = "http://127.0.0.1:\(web.port)/stream.wav"
+        for waits in [false, true] {
+            audio.stopPushStreamPlayback()
+            audio.startPushStreamPlayback(url: url, format: "wav", waitForUnpause: true)
+            XCTAssertTrue(runMain(upTo: 10) { audio.hasPushStream() }, "precondition: the first song has opened")
+            runMain(upTo: 1) { false }   // its audio is in
+            XCTAssertNotEqual(audio.getPlayerState(), "Playing", "precondition: it waits for its 'u'")
+            audio.stop()
+
+            audio.startPushStreamPlayback(url: url, format: "wav", waitForUnpause: waits)
+            if waits {
+                XCTAssertFalse(runMain(upTo: 1) { audio.getPlayerState() == "Playing" }, "did not wait for its 'u'")
+                XCTAssertTrue(audio.hasPushStream(), "its 'u' would not find it")
+                audio.play()
+            }
+            XCTAssertTrue(runMain(upTo: 5) { audio.getPlayerState() == "Playing" }, "silent (waits: \(waits))")
+        }
+    }
+
     // MARK: - A saved copy and the connection it may start on (bd 92bz.3, review 2)
 
     /// LMS's answer to the `status - 2` a strm 's' is decided with: track 0

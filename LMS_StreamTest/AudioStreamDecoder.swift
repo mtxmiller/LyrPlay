@@ -2820,6 +2820,9 @@ class AudioStreamDecoder {
         }
     }
 
+    /// A push stream exists, in whatever state.
+    var hasStream: Bool { pushStream != 0 }
+
     /// Check if we have a valid push stream (playing OR paused)
     func hasValidStream() -> Bool {
         guard pushStream != 0 else { return false }

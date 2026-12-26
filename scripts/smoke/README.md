@@ -143,7 +143,7 @@ at, or changes, the whole server and not one player:
 | A third player with a lane's name or MAC on `lms-test` (a device, a second simulator seeded as `SmokeTest Player`) | discovery is by name: the oracle would drive the wrong player | `lane.py` refuses the other lane's name; do not seed it by hand |
 
 Safe side by side, each on its own player and proxy: S1–S6, O1–O43, P1–P8,
-C1–C4, T1–T7. P8's fake sync player has a MAC, a name and a script file per
+C1–C5, T1–T7. P8's fake sync player has a MAC, a name and a script file per
 lane, and its cleanup kills only its own. What two lanes still share is the
 LMS process itself (one Perl event loop) and the LMS host: a scenario that
 measures LMS's own timing is as exposed to the other lane's load as it is to
@@ -230,7 +230,7 @@ test_rig.py — self-test: gzip replies from a fake server, deadlines, arguments
 
 Python 3 stdlib only; no new dependencies.
 
-## Outage scenarios (O1–O43, P1–P9, C1–C4)
+## Outage scenarios (O1–O43, P1–P9, C1–C5)
 
 Network drops and offline playback (saved copies). `faultproxy.py` runs on
 the host next to the test LMS and sits between the app and LMS: it freezes,

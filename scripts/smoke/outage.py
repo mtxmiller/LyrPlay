@@ -81,6 +81,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | C1 | slow link (bd tes3): the stream capped at half the song's bitrate from the start, 75s | the output runs dry and the app reports it (STMo in the app log), LMS pauses to rebuffer and resumes at least once; LMS still in play, time advancing once the cap is lifted |
 | C2 | slow link (bd jbbf): a song loaded at an eighth of its bitrate, lock-screen Pause right away (LMS still BUFFERING, where it drops a Pause) | LMS paused within 60s, time not moving; the app paused on the phone at the press (app log) and LMS confirmed; Play resumes |
 | C3 | slow link (bd jbbf): the 2026-10-24 car log — a starved stream, lock-screen Pause mid-rebuffering | the phone pauses at once (app log), LMS paused within 45s, time not moving; Play resumes |
+| C5 | app started again, then a jump with a fade-in (LMS starts it with an unpause) on a slow link, lock-screen Pause while it buffers, then the album loaded over JSON-RPC | LMS in play and time advancing within 15s |
 | C4 | slow link (bd xrvg), `-Lifeboat 2`, saved copies cleared first (app quit, files deleted, app started again): three times the song's bitrate until a copy download starts (held until the queue is 25s ahead), then half of it for 40s, then uncapped | the app holds the downloads once the queue drains (app log), no new download starts meanwhile; released within 30s of the cap lifting and the suspended copy completes within 60s |
 """
 import glob
@@ -891,6 +892,8 @@ def o26_failed_match_restarts_copy(oracle, album_id):
     donor_len, donor = max(donors)   # the longest other copy: it must outlast the outage
     if donor_len < target + 120:
         raise CheckFailed(f"longest other copy ({donor_len:.0f}s) too short to play through the outage")
+    with open(mine[0], "rb") as f:
+        original = f.read()
     fault("/shape?kbps=400")
     try:
         oracle.player_rpc(["time", f"{target:.1f}"])
@@ -903,19 +906,25 @@ def o26_failed_match_restarts_copy(oracle, album_id):
         fault("/kill?scope=http")
     finally:
         fault("/shape?kbps=0")
-    outage(60, "drop")
-    wait_back(oracle, timeout=45)
-    time.sleep(6)
-    s = watch_monotonic(oracle)
-    idx, t = expected_position(durations, cur, s1["time"], time.time() - w0)
-    restarts = app_log_count("Restarting the copy of track", since=w0)
-    print(f"   … LMS at track {s['index']} {s['time']:.1f}s; continuous playback would be track {idx} {t:.1f}s; "
-          f"restarts logged: {restarts}")
-    if restarts < 1:
-        raise CheckFailed("the copy was not restarted after the failed match")
-    if s["index"] != idx or abs(s["time"] - t) > 10:
-        raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected track {idx} {t:.1f}±10s "
-                          "(the rest of the track was skipped or replayed)")
+    try:
+        outage(60, "drop")
+        wait_back(oracle, timeout=45)
+        time.sleep(6)
+        s = watch_monotonic(oracle)
+        idx, t = expected_position(durations, cur, s1["time"], time.time() - w0)
+        restarts = app_log_count("Restarting the copy of track", since=w0)
+        print(f"   … LMS at track {s['index']} {s['time']:.1f}s; continuous playback would be track {idx} {t:.1f}s; "
+              f"restarts logged: {restarts}")
+        if restarts < 1:
+            raise CheckFailed("the copy was not restarted after the failed match")
+        if s["index"] != idx or abs(s["time"] - t) > 10:
+            raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected track {idx} {t:.1f}±10s "
+                              "(the rest of the track was skipped or replayed)")
+    finally:
+        # The next scenarios play this copy too, and it has another length.
+        with open(mine[0] + ".new", "wb") as f:
+            f.write(original)
+        os.replace(mine[0] + ".new", mine[0])
 
 
 def o27_jump_lost_then_lands_late(oracle, album_id):
@@ -1746,6 +1755,33 @@ def c3_pause_while_starved(oracle, album_id):
     play_resumes(oracle)
 
 
+def c5_song_after_a_pause_while_buffering(oracle, album_id):
+    # A song LMS starts with a 'u' (a jump with a fade-in) is paused while it
+    # buffers, so the app holds the 'u' and the stream never plays. The next
+    # song, picked in Material, must play. Needs an app without a push stream.
+    kbps = slow_kbps(oracle, album_id, 8)
+    smoke.fresh_app(oracle)
+    fault(f"/shape?kbps={kbps}")
+    t0 = time.time()
+    try:
+        oracle.player_rpc(["playlist", "jump", 0, 1])
+        time.sleep(1.5)
+        press("pause")
+        deadline = time.time() + 60
+        while time.time() < deadline and not app_log_count("staying paused, sending it again", since=t0):
+            time.sleep(1)
+        if not app_log_count("staying paused, sending it again", since=t0):
+            raise CheckFailed("precondition: the app never held LMS's unpause")
+        wait_for_mode(oracle, "pause", 20)
+        time.sleep(1)
+    finally:
+        fault("/shape?kbps=0")
+    smoke.load_album(oracle, album_id)
+    print("   … another song started over JSON-RPC", flush=True)
+    oracle.wait_until_advancing(timeout=15)
+    oracle.assert_time_advancing()
+
+
 def c4_downloads_wait_for_the_stream(oracle, album_id):
     # The copies download over the stream's link at the stream's bitrate (bd
     # xrvg). Needs -Lifeboat 2. A link of three times the song's bitrate: the
@@ -2122,6 +2158,7 @@ SCENARIOS = [
     ("C1", "starved stream rebuffers", c1_starved_stream_rebuffers),
     ("C2", "pause while LMS buffers", c2_pause_while_buffering),
     ("C3", "pause on a starved stream", c3_pause_while_starved),
+    ("C5", "song after a held unpause", c5_song_after_a_pause_while_buffering),
     ("C4", "downloads wait for the stream", c4_downloads_wait_for_the_stream),   # -Lifeboat 2
 ]
 DEFAULT = {"O1", "O2", "O3", "O4"}
