@@ -160,6 +160,59 @@ struct ServerIdentityTests {
         #expect(store.endpoints(for: Self.lmsTest) == [Self.lan, Self.vpn])
     }
 
+    // MARK: - An address that answers as another LMS (bd 92bz.3, part 4)
+
+    @Test func anAnswerFromAnotherLMSPutsTheAddressInConflictUntilOneIsVerifiedThere() {
+        let scratch = Scratch()
+        let store = ServerIdentityStore(defaults: scratch.defaults)
+        // Nothing recorded: any answer is fine.
+        #expect(!store.noteAnswer(Self.lmsTest, at: Self.lan))
+        #expect(!store.inConflict(Self.lan))
+        store.record(Self.lmsTest, for: Self.lan)
+        #expect(!store.noteAnswer(Self.lmsTest, at: Self.lan))
+        #expect(store.trustedIdentity(for: Self.lan) == Self.lmsTest)
+
+        // Another LMS answers there: the record stays, but is trusted for nobody.
+        #expect(store.noteAnswer(Self.lmsTest2, at: Self.lan))
+        #expect(store.inConflict(Self.lan))
+        #expect(store.identity(for: Self.lan) == Self.lmsTest)
+        #expect(store.trustedIdentity(for: Self.lan) == nil)
+        // It is kept across launches, and the recorded LMS answering again does not end it by itself.
+        let later = ServerIdentityStore(defaults: scratch.defaults)
+        #expect(later.inConflict(Self.lan))
+        #expect(!later.noteAnswer(Self.lmsTest, at: Self.lan))
+        #expect(later.inConflict(Self.lan))
+
+        // Verified there again (either one): the conflict is over.
+        #expect(later.record(Self.lmsTest2, for: Self.lan) == .changed(from: Self.lmsTest))
+        #expect(!later.inConflict(Self.lan))
+        #expect(later.trustedIdentity(for: Self.lan) == Self.lmsTest2)
+    }
+
+    @Test func theMapOfTheBuildsBeforeIsNotReadAndIsRemoved() {
+        let scratch = Scratch()
+        scratch.defaults.set([Self.lan.key: Self.lmsTest.uuid], forKey: ServerIdentityStore.legacyDefaultsKey)
+        let store = ServerIdentityStore(defaults: scratch.defaults)
+        #expect(store.identity(for: Self.lan) == nil, "an address recorded on one listing by an older build is taken as verified")
+        #expect(store.record(Self.lmsTest, for: Self.vpn) == .new)
+        #expect(scratch.defaults.object(forKey: ServerIdentityStore.legacyDefaultsKey) == nil)
+        #expect(ServerIdentityStore.allDefaultsKeys.contains(ServerIdentityStore.legacyDefaultsKey))
+    }
+
+    @Test func aFullBookKeepsTheServersInSettings() {
+        let scratch = Scratch()
+        let store = ServerIdentityStore(defaults: scratch.defaults)
+        store.record(Self.lmsTest, for: Self.lan)
+        for number in 0..<(ServerIdentityStore.maxEntries - 1) {
+            store.record(Self.lmsTest2, for: ServerEndpoint(host: "host\(number).example", webPort: 9000))
+        }
+        #expect(scratch.defaults.dictionary(forKey: ServerIdentityStore.defaultsKey)?.count == ServerIdentityStore.maxEntries)
+        #expect(store.record(Self.lmsTest, for: Self.vpn, keeping: [Self.lan, Self.vpn]) == .new)
+        #expect(store.identity(for: Self.lan) == Self.lmsTest)
+        #expect(store.identity(for: Self.vpn) == Self.lmsTest)
+        #expect(scratch.defaults.dictionary(forKey: ServerIdentityStore.defaultsKey)?.count == 2)
+    }
+
     // MARK: - Reading the reply
 
     private func json(_ text: String) -> [String: Any]? {

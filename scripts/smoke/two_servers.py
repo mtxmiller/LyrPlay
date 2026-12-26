@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Two LMS servers with the same track ids: saved copies stay with their server.
+"""Two LMS servers with the same track ids: saved copies and the saved
+position stay with their server.
 
-bd LMS_StreamTest-92bz.3 (part 3 of 4). The rig has two servers on one host
+bd LMS_StreamTest-92bz.3 (parts 3 and 4 of 4). The rig has two servers on one host
 whose track ids overlap with different songs:
 
     lms-test   web 9010  SlimProto 3490   fault proxy 9011 / 3491, control 9099
@@ -20,6 +21,9 @@ persisted log says which server's copies it exposed and what it played.
 | D | copies saved on lms-test; Settings changed to lms-test2; the same track ids played there; 40 s cut | lms-test's folder deleted at the switch; lms-test2 plays ITS song (title "S2…", its duration) from a stream or from a copy that is proven its own (see `prove_copy_is_servers`); after the cut lms-test2 is where its own queue would be |
 | F | primary lms-test, backup lms-test2 (another LMS); copies saved on the primary; primary cut while stopped → failover; same ids on the backup; cut; fail back | on the backup its own song plays (stream, or a copy proven its own), the primary's folder is kept and never exposed; back on the primary its copies play |
 | L | LYRPLAY_BASE_APP (a build before per-server folders) saves copies; this build installed over it and first launched with no network | the old files are deleted (none moved into a server's folder), nothing of them plays, and the queue is downloaded again from the verified server |
+| R | paused mid-song on lms-test (track 2) and on lms-test2 (track 0), the app pointed at one, then the other, then back; on lms-test: background and foreground with the connection alive, then frozen 40 s (SIGSTOP: LMS drops the player) and opened, then Play | each server stays paused at ITS place through every launch and recovery (the other's saved position is logged as not used and kept); after the freeze the launch's jump goes to lms-test's own track and second, and no jump anywhere else; Play continues there; back on lms-test2 its place is its own |
+| B | primary lms-test paused at track 2, backup lms-test2 (another LMS) paused at track 0; primary cut → failover; frozen 40 s, Play on the backup; fail back; frozen 40 s, Play on the primary | the backup plays ITS track 0 from its own second, never the primary's track 2; back on the primary Play continues the primary's track 2 where it was paused: the resume point survived the failover and back |
+| X | one address (a local forwarder on this Mac) that leads to lms-test, then to lms-test2, then to lms-test again: the same address, another uuid | on lms-test2 behind lms-test's address nothing is jumped to lms-test's place (app log: the address answers as another server), lms-test2 stays where it was; lms-test behind the address again is still paused at its place |
 
     LYRPLAY_BASE_APP=<base .app> LYRPLAY_APP_PATH=<this build's .app> \\
         python3 scripts/smoke/two_servers.py [H D F L]
@@ -95,9 +99,24 @@ def terminate():
     time.sleep(1.5)
 
 
-def configure(primary, backup=None):
+RECOVERY_KEYS = ["lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp",
+                 "lyrplay_recovery_index_bumped_at", "lyrplay_recovery_sets",
+                 # written by earlier builds of this branch:
+                 "lyrplay_recovery_owner", "lyrplay_recovery_parked"]
+
+
+def forget_positions():
+    """No saved position for any server (the app must not be running). The
+    copies scenarios start playback right after a launch: a position saved
+    for that server by a scenario before would be restored, paused, over it."""
+    plist = os.path.join(container(), "Library", "Preferences", BUNDLE)
+    for key in RECOVERY_KEYS:
+        run(["xcrun", "simctl", "spawn", SIM, "defaults", "delete", plist, key])
+
+
+def configure(primary, backup=None, host=None):
     """The app's servers (web port, SlimProto port), the primary active."""
-    seed("ServerHost", "-string", HOST)
+    seed("ServerHost", "-string", host or HOST)
     seed("ServerWebPort", "-int", primary[0])
     seed("ServerSlimProtoPort", "-int", primary[1])
     seed("CurrentActiveServer", "-int", 0)
@@ -573,12 +592,476 @@ def p_paused_failover_reaches_nothing(a, b):
     terminate()
 
 
+# MARK: the saved position (part 4)
+
+def park(server, index, seconds):
+    """Pause `server` on track `index` near `seconds`: the app saves that place for it."""
+    o = server.oracle
+    load(server)
+    o.player_rpc(["playlist", "index", index])
+    o.wait_until_advancing(timeout=25)
+    o.player_rpc(["time", seconds])
+    time.sleep(4)
+    # The lock-screen Pause: the app saves track, second and when (a pause
+    # LMS sends saves no "when", and nothing is resumed without it).
+    run(["xcrun", "simctl", "spawn", SIM, "notifyutil", "-p", "com.lmsstream.debug.remote.pause"], check=True)
+    time.sleep(5)
+    s = o.status()
+    note(f"{server.name} paused at track {s['index']} {s['time']:.1f}s")
+    if s["mode"] != "pause" or s["index"] != index:
+        raise CheckFailed(f"{server.name} is {s['mode']} at track {s['index']}, expected paused at track {index}")
+    return s
+
+
+def still_at(server, place, what, tolerance=4.0, mode="pause"):
+    """`server` is where `place` says (its own paused spot), not anywhere else."""
+    s = server.oracle.status()
+    note(f"{what}: {server.name} {s['mode']} at track {s['index']} {s['time']:.1f}s (its place: track {place['index']} {place['time']:.1f}s)")
+    if s["mode"] != mode or s["index"] != place["index"] or abs(s["time"] - place["time"]) > tolerance:
+        raise CheckFailed(f"{what}: {server.name} is {s['mode']} at track {s['index']} {s['time']:.1f}s, "
+                          f"expected {mode} at track {place['index']} {place['time']:.1f}s")
+    return s
+
+
+def plays_from(server, place, what, pressed):
+    """Play continued `server`'s own paused song: its track, and no further on than the time since the press."""
+    server.oracle.wait_until_advancing(timeout=30)
+    s = server.oracle.status()
+    since = time.time() - pressed
+    note(f"{what}: {server.name} {s['mode']} at track {s['index']} {s['time']:.1f}s, {since:.0f}s after Play "
+         f"(paused at track {place['index']} {place['time']:.1f}s)")
+    if s["index"] != place["index"] or not (place["time"] - 4 <= s["time"] <= place["time"] + since + 4):
+        raise CheckFailed(f"{what}: Play did not continue {server.name}'s own song from where it was paused")
+    server.oracle.assert_time_advancing()
+
+
+def jumps_logged(since):
+    """(track, seconds) of every jump the app logged since `since`: the
+    recovery's, and the two a reconnect sends by itself (the correction
+    after LMS forgot the player, and the next track when LMS never heard
+    that one ended)."""
+    found = []
+    for line in log_lines(since, " track "):   # one read of the log for all three
+        if "Performing playlist recovery: jump to track" in line:
+            words = line.split("jump to track", 1)[1].split()
+            found.append((int(words[0]), float(words[2])))
+        elif "jumping to where the audio stopped: track" in line:
+            words = line.split("audio stopped: track", 1)[1].split()
+            found.append((int(words[0]), float(words[2])))
+        elif "(still in play, time not moving) - starting track" in line:
+            found.append((int(line.rsplit("starting track", 1)[1].split()[0]), 0.0))
+    return found
+
+
+def no_jump_to(place, since, what):
+    """No recovery jump since `since` went to `place` (another server's saved spot)."""
+    wrong = [j for j in jumps_logged(since) if j[0] == place["index"] and abs(j[1] - place["time"]) < 3]
+    if wrong:
+        raise CheckFailed(f"{what}: the app jumped to the other server's saved place: {wrong}")
+
+
+def jumped_to_own(server, place, since, what):
+    """A recovery jump since `since` went to `server`'s own saved place."""
+    jumps = jumps_logged(since)
+    note(f"{what}: recovery jumps {jumps}")
+    if not any(j[0] == place["index"] and abs(j[1] - place["time"]) < 4 for j in jumps):
+        raise CheckFailed(f"{what}: the app did not jump to {server.name}'s own saved place: {jumps}")
+
+
+def no_jumps(since, what):
+    """No recovery jump at all since `since`: nothing needed restoring."""
+    jumps = jumps_logged(since)
+    note(f"{what}: recovery jumps {jumps}")
+    if jumps:
+        raise CheckFailed(f"{what}: the app jumped though nothing needed restoring: {jumps}")
+
+
+NO_RECOVERY_NEEDED = "paused stream still on the server - no recovery needed"
+
+
+def only_own_jumps(server, place, since, what):
+    """What the app did about its saved place since `since`, and that it did
+    something: either it jumped, once, to `server`'s own place, or it found
+    LMS still holding its paused stream (a reconnect keeps LMS's session)
+    and said so. No jump and no such decision is a failure: the check would
+    otherwise pass on an app that never looked."""
+    jumps = jumps_logged(since)
+    note(f"{what}: recovery jumps {jumps}")
+    if any(j[0] != place["index"] or abs(j[1] - place["time"]) > 4 for j in jumps):
+        raise CheckFailed(f"{what}: a jump went somewhere else than {server.name}'s own place: {jumps}")
+    if len(jumps) > 1:
+        raise CheckFailed(f"{what}: more than one recovery jump: {jumps}")
+    if not jumps:
+        decided = log_lines(since, NO_RECOVERY_NEEDED)
+        if not decided:
+            raise CheckFailed(f"{what}: no recovery jump, and the app never decided that none was needed")
+        note(f"{what}: no jump needed ({len(decided)}x '{NO_RECOVERY_NEEDED}')")
+
+
+def freeze_and_open(server, seconds=40):
+    """The app suspended long enough for LMS to drop the player (15 s), then opened: reconnect and jump recovery."""
+    import outage
+    run(["xcrun", "simctl", "launch", SIM, "com.apple.Preferences"])
+    time.sleep(2)
+    outage.app_signal("STOP")
+    note(f"app in the background and frozen {seconds}s")
+    try:
+        time.sleep(seconds)
+    finally:
+        outage.app_signal("CONT")
+    opened = time.time()
+    run(["xcrun", "simctl", "launch", SIM, BUNDLE])
+    wait_connected(server, timeout=60)
+    time.sleep(10)
+    return opened
+
+
+def press_play():
+    run(["xcrun", "simctl", "spawn", SIM, "notifyutil", "-p", "com.lmsstream.debug.remote.play"], check=True)
+    return time.time()
+
+
+def r_position_stays_with_its_server(a, b):
+    terminate()
+    configure(a.proxied())
+    launch(a)
+    place_a = park(a, 2, 12)
+    terminate()
+    configure(b.proxied())
+    since = time.time()
+    launch(b)
+    kept = wait_log(since, "not used here, kept for that server", timeout=30)
+    note(kept[-1][-140:])
+    time.sleep(8)
+    no_jump_to(place_a, since, f"first launch on {b.name}")
+    place_b = park(b, 0, 5)
+
+    # Back on lms-test: its own place, through the launch's recovery.
+    terminate()
+    configure(a.proxied())
+    since = time.time()
+    launch(a)
+    back = wait_log(since, "its saved position is the one in use", timeout=30)
+    note(back[-1][-100:])
+    time.sleep(10)
+    no_jump_to(place_b, since, f"launch back on {a.name}")
+    jumped_to_own(a, place_a, since, f"launch back on {a.name}")
+    still_at(a, place_a, "after the launch")
+
+    # Rule 9, the live path: background and foreground with the connection
+    # alive. Nothing needs restoring, so nothing may jump.
+    live = time.time()
+    run(["xcrun", "simctl", "launch", SIM, "com.apple.Preferences"])
+    time.sleep(8)
+    run(["xcrun", "simctl", "launch", SIM, BUNDLE])
+    time.sleep(8)
+    no_jumps(live, "after background and foreground (connection alive)")
+    still_at(a, place_a, "after background and foreground (connection alive)")
+
+    # Rule 9, the other path: suspended until LMS dropped us, then opened.
+    opened = freeze_and_open(a)
+    only_own_jumps(a, place_a, opened - 1, "after the freeze")
+    still_at(a, place_a, "after the freeze and reopen")
+    pressed = press_play()
+    plays_from(a, place_a, "Play", pressed)
+    run(["xcrun", "simctl", "spawn", SIM, "notifyutil", "-p", "com.lmsstream.debug.remote.pause"], check=True)
+    time.sleep(5)
+    place_a2 = a.oracle.status()
+
+    # And lms-test2's place is still its own.
+    terminate()
+    configure(b.proxied())
+    since = time.time()
+    launch(b)
+    time.sleep(10)
+    no_jump_to(place_a2, since, f"launch back on {b.name}")
+    jumped_to_own(b, place_b, since, f"launch back on {b.name}")
+    still_at(b, place_b, f"back on {b.name}")
+    opened = freeze_and_open(b)
+    only_own_jumps(b, place_b, opened - 1, f"{b.name} after a freeze")
+    still_at(b, place_b, f"{b.name} after a freeze")
+    terminate()
+
+
+def b_failover_and_back_keeps_resume(a, b):
+    terminate()
+    configure(b.proxied())
+    launch(b)
+    place_b = park(b, 0, 5)
+    terminate()
+    configure(a.proxied(), backup=b.proxied())
+    launch(a)
+    place_a = park(a, 2, 12)
+
+    since = time.time()
+    a.fault("/kill")
+    a.fault("/outage?secs=600&after=drop")
+    note(f"{a.name} (primary) cut while paused; waiting for the failover to {b.name}")
+    b.oracle.player_id = smoke.PLAYER_ID
+    wait_connected(b, timeout=120)
+    kept = wait_log(since, "not used here, kept for that server", timeout=30)
+    note(kept[-1][-140:])
+    time.sleep(6)
+    opened = freeze_and_open(b)
+    pressed = press_play()
+    plays_from(b, place_b, "Play on the backup", pressed)
+    no_jump_to(place_a, since, "on the backup")
+    time.sleep(6)
+    run(["xcrun", "simctl", "spawn", SIM, "notifyutil", "-p", "com.lmsstream.debug.remote.pause"], check=True)
+    time.sleep(5)
+    place_b2 = b.oracle.status()
+
+    # Fail back: the primary returns, the backup goes.
+    a.fault("/end")
+    back = time.time()
+    b.fault("/kill")
+    b.fault("/outage?secs=180&after=drop")
+    wait_connected(a, timeout=120)
+    time.sleep(8)
+    still_at(a, place_a, "back on the primary")
+    opened = freeze_and_open(a)
+    no_jump_to(place_b2, back, "back on the primary")
+    still_at(a, place_a, "back on the primary, after a freeze")
+    pressed = press_play()
+    plays_from(a, place_a, "Play back on the primary", pressed)
+    no_jump_to(place_b2, back, "Play back on the primary")
+    b.fault("/end")
+    a.oracle.player_rpc(["pause", "1"])
+    time.sleep(3)
+    terminate()
+
+
+class Forwarder:
+    """One local address (127.0.0.1, a web and a SlimProto port) that leads
+    to whichever server it is pointed at: the same address, another LMS.
+    Runs `forward.py` (written next to the rig's logs) as a child."""
+
+    CODE = r"""
+import socket, sys, threading
+target = {}
+refuse = [False]
+REFUSAL = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"LMS\"\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+def first_request(client):
+    # The whole first request of a JSON-RPC connection (the app sends one per connection).
+    data = b""
+    client.settimeout(5)
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = client.recv(65536)
+            if not chunk: return data
+            data += chunk
+            if not data.startswith(b"POST /jsonrpc.js"): return data
+        head, _, body = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"): length = int(line.split(b":")[1])
+        while len(body) < length:
+            chunk = client.recv(65536)
+            if not chunk: break
+            body += chunk; data += chunk
+    except OSError:
+        pass
+    finally:
+        client.settimeout(None)
+    return data
+def pipe(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data: break
+            b.sendall(data)
+    except OSError:
+        pass
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        s.close()
+def serve(kind, port):
+    listener = socket.socket(); listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port)); listener.listen(64)
+    while True:
+        client, _ = listener.accept()
+        threading.Thread(target=handle, args=(kind, client), daemon=True).start()
+def handle(kind, client):
+    first = b""
+    if kind == "web" and refuse[0]:
+        # The server asks for a login when asked which LMS it is; all else passes.
+        first = first_request(client)
+        if first.startswith(b"POST /jsonrpc.js") and b"serverstatus" in first:
+            try: client.sendall(REFUSAL)
+            except OSError: pass
+            client.close(); return
+        # One request per connection while refusing: a kept-alive connection
+        # would carry a later `serverstatus` past the check above.
+        head, sep, rest = first.partition(b"\r\n\r\n")
+        if sep:
+            lines = [l for l in head.split(b"\r\n") if not l.lower().startswith(b"connection:")]
+            first = b"\r\n".join(lines + [b"Connection: close"]) + sep + rest
+    try:
+        upstream = socket.create_connection(target[kind], timeout=10); upstream.settimeout(None)
+        if first: upstream.sendall(first)
+    except (OSError, KeyError):
+        client.close(); return
+    threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+web, slim = int(sys.argv[1]), int(sys.argv[2])
+for kind, port in (("web", web), ("slim", slim)):
+    threading.Thread(target=serve, args=(kind, port), daemon=True).start()
+print("ready", flush=True)
+for line in sys.stdin:   # "host webport slimport", or "refuse 1" / "refuse 0"
+    words = line.split()
+    if words[0] == "refuse":
+        refuse[0] = words[1] == "1"
+    else:
+        host, w, s = words
+        target["web"], target["slim"] = (host, int(w)), (host, int(s))
+    print("ok", flush=True)
+"""
+
+    def __init__(self, web=19031, slim=13531):
+        import subprocess
+        import tempfile
+        self.web, self.slim = web, slim
+        path = os.path.join(tempfile.mkdtemp(prefix="lyrplay-forward-"), "forward.py")
+        with open(path, "w") as f:
+            f.write(self.CODE)
+        self.child = subprocess.Popen([sys.executable, path, str(web), str(slim)], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True)
+        if self.child.stdout.readline().strip() != "ready":
+            raise CheckFailed("the local forwarder did not start")
+
+    def point_at(self, server):
+        self.child.stdin.write(f"{HOST} {server.web} {server.slim}\n")
+        self.child.stdin.flush()
+        if self.child.stdout.readline().strip() != "ok":
+            raise CheckFailed("the local forwarder did not take its target")
+
+    def refuse_identity(self, on):
+        """`serverstatus` is answered with a 401 (the server asks for a login); everything else passes."""
+        self.child.stdin.write(f"refuse {1 if on else 0}\n")
+        self.child.stdin.flush()
+        if self.child.stdout.readline().strip() != "ok":
+            raise CheckFailed("the local forwarder did not take the order")
+
+    def ports(self):
+        return (self.web, self.slim)
+
+    def stop(self):
+        self.child.kill()
+
+
+def x_same_address_another_lms(a, b):
+    forwarder = Forwarder()
+    try:
+        terminate()
+        configure(b.direct())
+        launch(b)
+        place_b = park(b, 0, 5)
+        terminate()
+        forwarder.point_at(a)
+        configure(forwarder.ports(), host="127.0.0.1")
+        launch(a)
+        place_a = park(a, 2, 12)
+        note(f"127.0.0.1:{forwarder.web} is {a.name} ({short(a.uuid)}); its place saved")
+
+        # The same address is another LMS now.
+        terminate()
+        forwarder.point_at(b)
+        since = time.time()
+        launch(b)
+        conflict = wait_log(since, "not the one recorded for it", timeout=30)
+        note(conflict[-1][-150:])
+        time.sleep(10)
+        no_jump_to(place_a, since, f"{b.name} behind {a.name}'s address")
+        still_at(b, place_b, f"{b.name} behind {a.name}'s address")
+        opened = freeze_and_open(b)
+        no_jump_to(place_a, opened - 1, f"{b.name} behind {a.name}'s address, after a freeze")
+        still_at(b, place_b, f"{b.name} behind {a.name}'s address, after a freeze")
+
+        # And the first LMS again.
+        terminate()
+        forwarder.point_at(a)
+        since = time.time()
+        launch(a)
+        time.sleep(10)
+        no_jump_to(place_b, since, f"{a.name} behind the address again")
+        jumped_to_own(a, place_a, since, f"{a.name} behind the address again")
+        still_at(a, place_a, f"{a.name} behind the address again")
+        opened = freeze_and_open(a)
+        only_own_jumps(a, place_a, opened - 1, f"{a.name} behind the address again, after a freeze")
+        still_at(a, place_a, f"{a.name} behind the address again, after a freeze")
+        terminate()
+    finally:
+        forwarder.stop()
+
+
+def u_unrecorded_address_refuses_then_answers(a, b):
+    """Review round 1, finding 1: the LMS a position was saved for, reached
+    at an address the app has no record of, refusing to say which LMS it is.
+    No blind jump there, and the resume is not lost: the app keeps asking,
+    and restores the position when the server answers."""
+    forwarder = Forwarder(web=19032, slim=13532)   # not scenario X's address
+    try:
+        terminate()
+        # Nothing is recorded for the forwarder's address: an earlier run of U left it recorded as lms-test.
+        plist = os.path.join(container(), "Library", "Preferences", BUNDLE)
+        run(["xcrun", "simctl", "spawn", SIM, "defaults", "delete", plist, "lyrplay_server_identity_book"])
+        configure(a.proxied())
+        launch(a)
+        place_a = park(a, 2, 12)
+        terminate()
+
+        forwarder.point_at(a)
+        forwarder.refuse_identity(True)
+        configure(forwarder.ports(), host="127.0.0.1")
+        since = time.time()
+        launch(a)
+        waiting = wait_log(since, "may be this server's, which has not said which LMS it is", timeout=60)
+        note(waiting[-1][-150:])
+        time.sleep(12)
+        no_jumps(since, f"{a.name} at an unrecorded address, refusing to say which LMS it is")
+        # LMS has the relaunched player stopped on its track (nothing restored it yet): not playing, not moved.
+        s = a.oracle.status()
+        note(f"while the server refuses: {a.name} {s['mode']} at track {s['index']} {s['time']:.1f}s")
+        if s["mode"] == "play" or s["index"] != place_a["index"]:
+            raise CheckFailed(f"while the server refuses: {a.name} is {s['mode']} at track {s['index']}, "
+                              f"expected not playing on track {place_a['index']}")
+
+        answered = time.time()
+        forwarder.refuse_identity(False)
+        restored = wait_log(answered, "the saved position is its own - restoring it now", timeout=90)
+        note(restored[-1][-150:])
+        time.sleep(12)
+        jumps = jumps_logged(answered)
+        if len(jumps) != 1:
+            raise CheckFailed(f"expected exactly one recovery jump once the server answered: {jumps}")
+        jumped_to_own(a, place_a, answered, "once the server said which LMS it is")
+        still_at(a, place_a, "after the position was restored")   # paused there: the silent recovery's pause landed
+
+        # And it is used up: opening the app again restores nothing twice.
+        again = time.time()
+        run(["xcrun", "simctl", "launch", SIM, "com.apple.Preferences"])
+        time.sleep(6)
+        run(["xcrun", "simctl", "launch", SIM, BUNDLE])
+        time.sleep(8)
+        no_jumps(again, "opening the app again")
+        still_at(a, place_a, "after opening the app again")
+        terminate()
+    finally:
+        forwarder.stop()
+
+
 SCENARIOS = [
     ("H", "one LMS at two addresses shares the copies", h_one_lms_two_addresses),
     ("D", "another server never plays the first one's copies", d_switch_servers),
     ("F", "failover to a backup that is another LMS", f_failover_to_another_lms),
     ("L", "copies of the build before are deleted, not adopted", l_legacy_copies_deleted),
     ("P", "a failover that reaches no server keeps the session's copies", p_paused_failover_reaches_nothing),
+    ("R", "the saved position stays with its server", r_position_stays_with_its_server),
+    ("B", "failover to another LMS and back keeps the primary's resume point", b_failover_and_back_keeps_resume),
+    ("X", "the same address, another LMS: no jump to the first one's place", x_same_address_another_lms),
+    ("U", "an unrecorded address that refuses to say which LMS it is: no blind jump, resume when it answers",
+     u_unrecorded_address_refuses_then_answers),
 ]
 
 
@@ -597,6 +1080,8 @@ def main():
             print(f"\n-- {key}: {title}", flush=True)
             try:
                 with smoke.scenario_limit(int(os.environ.get("LYRPLAY_SCENARIO_TIMEOUT", "900"))):
+                    terminate()
+                    forget_positions()
                     scenario(a, b)
                 results.append((key, "PASS", ""))
                 print(f"   PASS {key}", flush=True)

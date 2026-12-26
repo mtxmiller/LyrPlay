@@ -156,7 +156,7 @@ class NowPlayingManager: ObservableObject {
         // UNIFIED RECOVERY (LMS_StreamTest-6lb): Save position for offline recovery
         // This timer runs continuously (never stopped), so position is saved even when
         // disconnected from server. Uses the same interpolated time shown on lock screen.
-        if isPlaying && currentTime > 0 {
+        if isPlaying && currentTime > 0 && !(slimClient?.playbackClockIsUnknown ?? false) {
             RecoveryStore.shared.setPosition(currentTime)
             // Debug: Log position saves (throttled)
             if shouldLog {
