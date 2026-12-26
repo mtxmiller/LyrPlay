@@ -6472,6 +6472,7 @@ extension SlimProtoCoordinator {
         os_log(.info, log: logger, "🛟 LMS restarted a forgotten player over our downloaded copies - muted until we move it")
         // A pause offline ended the outage hold, so no recovery trigger will call it.
         if lifeboatPausedLocally {
+            userPausePendingSince = Date()  // LMS never got that pause: hold its restart's 'u'
             correctForgottenRestart()
         }
     }

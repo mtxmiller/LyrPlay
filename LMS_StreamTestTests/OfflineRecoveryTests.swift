@@ -272,9 +272,9 @@ final class OfflineRecoveryTests: XCTestCase {
     }
 
     /// LMS forgot the player: it loads its queue in another order and starts it from the top.
-    private func lmsStartsTheQueueAgain() throws -> StallingStream {
+    private func lmsStartsTheQueueAgain(autostart: Character = "1") throws -> StallingStream {
         let first = try StallingStream(audioSeconds: 60, ofSeconds: 60)
-        coordinator.didStartDirectStream(url: first.url, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
+        coordinator.didStartDirectStream(url: first.url, format: "WAV", startTime: 0, replayGain: 1, autostart: autostart.asciiValue!)
         return first
     }
 
@@ -289,16 +289,22 @@ final class OfflineRecoveryTests: XCTestCase {
         assertOneJump(to: 2600, at: heard)
     }
 
-    /// Paused at about 3 s while offline, then LMS starts its queue again; answers whether that was heard.
-    private func pausedOfflineThenForgotten(listenFor seconds: TimeInterval) throws -> Bool {
+    /// Paused at about 3 s while offline, then LMS starts its queue again.
+    private func pauseOfflineThenLMSForgets(autostart: Character = "1") throws -> StallingStream {
         try playSong600OfflineAndReconnect(offline: {
             self.pass(3)
             self.coordinator.offlinePlayerCommand("pause")
         })
         XCTAssertTrue(coordinator.lifeboatPausedLocally, "precondition: paused offline")
-        let first = try lmsStartsTheQueueAgain()
-        defer { first.stop() }
+        let first = try lmsStartsTheQueueAgain(autostart: autostart)
         XCTAssertTrue(audio.isSilentRecoveryMuted, "precondition: taken for a forgotten player's restart")
+        return first
+    }
+
+    /// The same; answers whether that was heard.
+    private func pausedOfflineThenForgotten(listenFor seconds: TimeInterval) throws -> Bool {
+        let first = try pauseOfflineThenLMSForgets()
+        defer { first.stop() }
         return runMain(upTo: seconds) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
     }
 
@@ -326,6 +332,33 @@ final class OfflineRecoveryTests: XCTestCase {
         XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause",1]"#) }, "LMS was not paused")
         XCTAssertEqual(store.index().value, 600)
         XCTAssertEqual(store.position().value, 3, accuracy: 1.5)
+    }
+
+    /// LMS fades its restart in: the song waits for a 'u', which here comes
+    /// after the mute's time is up. A Play pressed once LMS has paused counts.
+    func testALateUnpauseOfAForgottenPlayersRestartIsNotHeard() throws {
+        queueHolds(queueOf3000(song1600At: 2600))
+        let whole = queueReply
+        queueReply = { body in
+            if body.contains(#",500,"tags:"]"#) { Thread.sleep(forTimeInterval: 2) }   // longer than the mute lasts
+            return whole?(body)
+        }
+        let first = try pauseOfflineThenLMSForgets(autostart: "0")
+        defer { first.stop() }
+        XCTAssertTrue(runMain(upTo: 12) { !self.audio.isSilentRecoveryMuted }, "precondition: the mute's time is up")
+        strm("u")
+        XCTAssertFalse(runMain(upTo: 2) { self.audio.getPlayerState() == "Playing" }, "a paused listener heard music")
+        XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause","1"]"#) }, "LMS was not paused")
+        strm("p")
+        pass(2)
+        strm("u")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "a later Play was held")
+    }
+
+    /// A strm command without a stream, over the connection.
+    private func strm(_ command: Character) {
+        let frame = Data([command.asciiValue!, UInt8(ascii: "0"), UInt8(ascii: "w")]) + Data(count: 21)
+        slim.send(Data([0, UInt8(frame.count + 4)]) + Data("strm".utf8) + frame, thenClose: false)
     }
 
     // MARK: - A cut download
