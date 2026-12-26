@@ -90,6 +90,10 @@ class PurchaseManager: ObservableObject {
 
     // MARK: - Purchase Flow
 
+    private struct ProductUnavailable: LocalizedError {
+        var errorDescription: String? { "The App Store did not answer. Check your internet connection and try again." }
+    }
+
     /// Purchase a product
     /// - Parameter productID: The product to purchase
     /// - Returns: True if purchase succeeded, false otherwise
@@ -103,20 +107,24 @@ class PurchaseManager: ObservableObject {
         }
         #endif
 
+        isPurchasing = true
+        purchaseError = nil
+
+        defer {
+            isPurchasing = false
+        }
+
+        if !products.contains(where: { $0.id == productID.rawValue }) {
+            await loadProducts()
+        }
         guard let product = products.first(where: { $0.id == productID.rawValue }) else {
+            if purchaseError == nil { purchaseError = ProductUnavailable() }
             #if DEBUG
             os_log(.debug, log: logger, "ℹ️ Product not found (expected in debug without StoreKit config): %{public}s", productID.rawValue)
             #else
             os_log(.error, log: logger, "❌ Product not found: %{public}s", productID.rawValue)
             #endif
             return false
-        }
-
-        isPurchasing = true
-        purchaseError = nil
-
-        defer {
-            isPurchasing = false
         }
 
         do {
@@ -158,8 +166,15 @@ class PurchaseManager: ObservableObject {
 
     // MARK: - Restore Purchases
 
+    enum RestoreResult {
+        case restored
+        case nothingToRestore
+        case failed(Error)
+        case cancelled
+    }
+
     /// Restore previously purchased products
-    func restorePurchases() async {
+    func restorePurchases() async -> RestoreResult {
         os_log(.info, log: logger, "🔄 Restoring purchases...")
 
         do {
@@ -167,10 +182,14 @@ class PurchaseManager: ObservableObject {
             await updatePurchasedProducts()
 
             os_log(.info, log: logger, "✅ Restore complete - %d products owned", purchasedProductIDs.count)
+            return purchasedProductIDs.isEmpty ? .nothingToRestore : .restored
 
+        } catch StoreKitError.userCancelled {
+            os_log(.info, log: logger, "Restore cancelled")
+            return .cancelled
         } catch {
             os_log(.error, log: logger, "❌ Restore failed: %{public}s", error.localizedDescription)
-            purchaseError = error
+            return .failed(error)
         }
     }
 

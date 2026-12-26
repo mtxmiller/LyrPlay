@@ -1008,7 +1008,8 @@ class SettingsManager: ObservableObject {
         case webPortFailure(String)
         case slimProtoPortFailure(String)
         case invalidHost(String)
-        case timeout
+        /// Nothing answered at the address and web port.
+        case unreachable(String)
         case networkError(String)
     }
     
@@ -1044,6 +1045,8 @@ class SettingsManager: ObservableObject {
         switch webTestResult {
         case .offline(let msg):
             return .networkError(msg)
+        case .unreachable(let error):
+            return .unreachable(error)
         case .failure(let error):
             return .webPortFailure(error)
         case .success:
@@ -1054,7 +1057,7 @@ class SettingsManager: ObservableObject {
         switch slimProtoTestResult {
         case .offline(let msg):
             return .networkError(msg)
-        case .failure(let error):
+        case .unreachable(let error), .failure(let error):
             return .slimProtoPortFailure(error)
         case .success:
             break
@@ -1067,6 +1070,7 @@ class SettingsManager: ObservableObject {
     private enum PortTestResult {
         case success
         case failure(String)
+        case unreachable(String)
         case offline(String)
     }
 
@@ -1116,6 +1120,8 @@ class SettingsManager: ObservableObject {
                 switch urlError.code {
                 case .notConnectedToInternet, .dataNotAllowed, .networkConnectionLost:
                     return .offline("iPhone is offline. Reconnect to Wi-Fi or cellular to test.")
+                case .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                    return .unreachable(error.localizedDescription)
                 default:
                     break
                 }

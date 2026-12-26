@@ -241,7 +241,7 @@ struct ServerSignInView: View {
         case .slimProtoPortFailure:
             errorMessage = "\(host) answered on the web port, but the player port (\(target.slimPort)) didn't. Make sure LMS is fully running."
 
-        case .networkError, .timeout:
+        case .networkError, .unreachable:
             errorMessage = "Couldn't reach \(host):\(target.port). Check that LMS is running."
 
         case .invalidHost(let msg):

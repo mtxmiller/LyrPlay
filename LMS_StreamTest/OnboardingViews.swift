@@ -568,7 +568,7 @@ struct ConnectionTestView: View {
                 TestDetail(name: web, status: .success, message: "Connected"),
                 TestDetail(name: slim, status: .success, message: "Connected")
             ]
-        case .webPortFailure(let error):
+        case .webPortFailure(let error), .unreachable(let error):
             testDetails = [
                 TestDetail(name: web, status: .failure, message: error),
                 TestDetail(name: slim, status: .testing, message: "Skipped")
@@ -596,13 +596,13 @@ struct ConnectionTestView: View {
         case .webPortFailure(let error) where error.contains("401"):
             return "The server asked for a password. Go back and check the username and password."
         case .webPortFailure:
-            return "The web interface did not answer. Check that the server is running and the address and web port are right."
+            return "Something answered, but it does not look like LMS. Check the address, the web port and Use HTTPS."
         case .slimProtoPortFailure:
             return "The web interface answered, but the player port did not. Check the player port, and that nothing blocks it."
         case .invalidHost:
             return "Check the address and ports."
-        case .timeout:
-            return "The connection timed out. Check the network and the address."
+        case .unreachable:
+            return "The server could not be reached. Check that it is running and that the address and web port are right."
         case .networkError(let error):
             return error
         default:

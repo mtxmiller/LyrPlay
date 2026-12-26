@@ -249,7 +249,7 @@ struct ManualServerEntryView: View {
         case .slimProtoPortFailure:
             errorMessage = "\(host) answered on the web port, but the player port (\(slimPort)) didn't. Make sure LMS is fully running."
 
-        case .networkError, .timeout:
+        case .networkError, .unreachable:
             errorMessage = "Couldn't reach \(host):\(port). Check the address and that LMS is on the same network."
 
         case .invalidHost(let msg):
