@@ -9,6 +9,10 @@ struct QueueView: View {
     @ObservedObject var controlled: ControlledPlayer = .shared
 
     @StateObject private var model: QueueModel
+    /// The model's current index as view state. The rows read it through a
+    /// binding and the list is not evaluated again for it (`QueueList`): only a
+    /// binding to @State reaches the rows then, one into the model does not.
+    @State private var highlightedIndex: Int = 0
     @State private var scrollWorkItem: DispatchWorkItem?
 
     init(nowPlaying: NowPlayingManager, coordinator: SlimProtoCoordinator, settings: SettingsManager, accentColor: Color) {
@@ -29,7 +33,7 @@ struct QueueView: View {
             ScrollViewReader { proxy in
                 QueueList(
                     tracks: model.tracks,
-                    currentIndex: $model.currentIndex,
+                    currentIndex: $highlightedIndex,
                     showsEmptyState: model.tracks.isEmpty && !model.isLoading,
                     accentColor: accentColor,
                     serverURL: settings.buildURLString(path: ""),
@@ -62,6 +66,9 @@ struct QueueView: View {
                     }
                 }
                 .onDisappear { model.stop() }
+                .onReceive(model.$currentIndex) { index in
+                    if highlightedIndex != index { highlightedIndex = index }
+                }
                 .onChange(of: nowPlaying.currentTrackTitle) { _, _ in
                     // Move the indicator on a track change, but don't yank scroll
                     // away from a user who is browsing past rows.

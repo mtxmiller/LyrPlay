@@ -101,7 +101,7 @@ extension PlaylistTrack {
 /// Main thread only.
 final class QueueModel: ObservableObject {
     @Published private(set) var tracks: [PlaylistTrack] = []
-    @Published var currentIndex: Int = 0
+    @Published private(set) var currentIndex: Int = 0
     @Published private(set) var isLoading: Bool = false
     /// False while the rows may not be the server's queue (changed, being
     /// loaded again, or the load failed): selecting a row then sends nothing.
