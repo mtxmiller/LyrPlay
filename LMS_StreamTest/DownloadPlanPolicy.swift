@@ -37,7 +37,7 @@ struct OfflineDownloadStatus: Equatable {
     /// nil while downloading.
     let idle: Idle?
 
-    /// "18 of 30 min saved · downloading 5 of 9", or the reason it isn't.
+    /// "18 of 30 min saved · 5 of 9 songs left to download", or the reason it isn't.
     var text: String {
         let minutes = plannedCount == 0 ? numbersText : String(localized: "\(numbersText) saved", comment: "18 of 30 min saved")
         return stateText.isEmpty ? minutes : "\(minutes) · \(stateText)"
@@ -49,10 +49,11 @@ struct OfflineDownloadStatus: Equatable {
             : String(localized: "\(Self.minutes(savedSeconds)) of \(Self.minutes(plannedSeconds)) min", comment: "Music saved for offline, of the minutes to save")
     }
 
-    /// "downloading 5 of 9", or the reason nothing downloads; "" for an empty plan that is up to date.
+    /// "5 of 9 songs left to download", or the reason nothing downloads; "" for an empty plan that is up to date.
     var stateText: String {
         switch idle {
-        case nil: return String(localized: "downloading \(pendingCount) of \(plannedCount)", comment: "Songs still to download, of the songs to save")
+        case nil: return plannedCount == 1 ? String(localized: "1 song left to download")
+            : String(localized: "\(pendingCount) of \(plannedCount) songs left to download", comment: "Songs still to download, of the songs to save")
         case .notConnected?: return String(localized: "not connected")
         case .syncGroup?: return String(localized: "off in a sync group")
         case .waitingForWiFi?: return String(localized: "waiting for Wi-Fi")

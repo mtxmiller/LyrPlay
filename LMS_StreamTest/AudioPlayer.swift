@@ -27,6 +27,12 @@ class AudioPlayer: NSObject, ObservableObject {
             : String(format: "%.1f", khz)
     }
 
+    /// `formatSampleRateKHz` for a text on screen: the decimal mark follows the app's language.
+    static func localizedSampleRateKHz(_ hz: Int) -> String {
+        let language = Locale(identifier: Bundle.main.preferredLocalizations.first ?? "en")
+        return formatSampleRateKHz(hz).replacingOccurrences(of: ".", with: language.decimalSeparator ?? ".")
+    }
+
     // MARK: - Stream Info
     struct StreamInfo {
         let format: String
@@ -64,7 +70,7 @@ class AudioPlayer: NSObject, ObservableObject {
 
         /// The source half of Settings' Signal Path line.
         var signalPathSource: String {
-            let rate = "\(AudioPlayer.formatSampleRateKHz(sampleRate)) kHz"
+            let rate = "\(AudioPlayer.localizedSampleRateKHz(sampleRate)) kHz"
             return isConvertedDSD ? "DSD → PCM \(rate)" : "\(format) \(rate) · \(bitDepth)-bit"
         }
     }

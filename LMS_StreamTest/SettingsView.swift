@@ -531,7 +531,7 @@ struct SettingsView: View {
         case .nativeRate(let a), .resampled(let a): alterations = a
         }
         let source = stream.isSavedCopy ? "\(String(localized: "Saved copy")) · " : ""
-        let path = "\(source)\(stream.signalPathSource) → \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
+        let path = "\(source)\(stream.signalPathSource) → \(output.deviceName) \(AudioPlayer.localizedSampleRateKHz(output.outputSampleRate)) kHz"
         return VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text("Signal Path")
@@ -995,7 +995,7 @@ struct ServerConfigView: View {
                         updateLoginForAddress()
                     }
 
-                Text("Enter the IP address or hostname of your LMS server. You can find this in your LMS web interface under Settings → Network.")
+                Text("Enter the IP address or hostname of your LMS server. You can find this in your LMS web interface under Settings → Information.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -1365,7 +1365,7 @@ struct ConnectionTestSheet: View {
     let primaryIsActive: Bool
     var automaticFailover = false
     let backupLabel: String?  // nil = no backup card; "Not configured" = empty-placeholder
-    var primaryTitle = String(localized: "Primary")  // Card label for the primary slot (e.g. "Backup" when invoked from BackupServerConfigView)
+    var primaryIsBackup = false  // The primary slot holds the backup server (BackupServerConfigView)
 
     @Environment(\.presentationMode) var presentationMode
 
@@ -1388,7 +1388,7 @@ struct ConnectionTestSheet: View {
                     headerView
 
                     serverCard(
-                        title: primaryTitle,
+                        isBackup: primaryIsBackup,
                         outcome: primary,
                         isActive: primaryIsActive && hasBackup
                     )
@@ -1397,7 +1397,7 @@ struct ConnectionTestSheet: View {
                         backupPlaceholderCard
                     } else if hasBackup {
                         serverCard(
-                            title: String(localized: "Backup"),
+                            isBackup: true,
                             outcome: backup,
                             isActive: !primaryIsActive && hasBackup
                         )
@@ -1514,7 +1514,7 @@ struct ConnectionTestSheet: View {
     // MARK: - Server Card
 
     @ViewBuilder
-    private func serverCard(title: String, outcome: TestOutcome?, isActive: Bool) -> some View {
+    private func serverCard(isBackup: Bool, outcome: TestOutcome?, isActive: Bool) -> some View {
         let webPort = outcome?.webPort
         let slimPort = outcome?.slimPort
         let host = outcome?.host
@@ -1532,7 +1532,7 @@ struct ConnectionTestSheet: View {
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(title)
+                Text(isBackup ? "Backup" : "Primary")
                     .font(.headline)
                 if isActive {
                     Text("ACTIVE")
@@ -1563,7 +1563,7 @@ struct ConnectionTestSheet: View {
         .background(Color(.systemGray6))
         .cornerRadius(12)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(cardA11yLabel(title: title, host: host, isActive: isActive, web: webDetail, slim: slimDetail))
+        .accessibilityLabel(cardA11yLabel(isBackup: isBackup, host: host, isActive: isActive, web: webDetail, slim: slimDetail))
     }
 
     private var backupPlaceholderCard: some View {
@@ -1576,7 +1576,7 @@ struct ConnectionTestSheet: View {
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
-            Text("Tap Backup Server Address in Settings to configure.")
+            Text("Tap Backup Address in the Server settings to configure.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -1621,10 +1621,13 @@ struct ConnectionTestSheet: View {
 
     // MARK: - Accessibility
 
-    private func cardA11yLabel(title: String, host: String?, isActive: Bool, web: ConnectionTestView.TestDetail, slim: ConnectionTestView.TestDetail) -> String {
+    private func cardA11yLabel(isBackup: Bool, host: String?, isActive: Bool, web: ConnectionTestView.TestDetail, slim: ConnectionTestView.TestDetail) -> String {
         let hostStr = host ?? String(localized: "address unknown")
         let activeStr = isActive ? " " + String(localized: "Active server.") : ""
-        return "\(String(localized: "\(title) server \(hostStr)", comment: "VoiceOver. Primary or Backup, then the address")).\(activeStr) \(web.name): \(statusWord(web.status)). \(slim.name): \(statusWord(slim.status))."
+        let server = isBackup
+            ? String(localized: "Backup server \(hostStr)", comment: "VoiceOver. The address of the server")
+            : String(localized: "Primary server \(hostStr)", comment: "VoiceOver. The address of the server")
+        return "\(server).\(activeStr) \(web.name): \(statusWord(web.status)). \(slim.name): \(statusWord(slim.status))."
     }
 
     private func statusWord(_ s: ConnectionTestView.TestDetail.Status) -> String {
@@ -1894,7 +1897,7 @@ struct BackupServerConfigView: View {
                 testBackup: nil,
                 primaryIsActive: true,
                 backupLabel: nil,
-                primaryTitle: String(localized: "Backup")
+                primaryIsBackup: true
             )
         }
     }

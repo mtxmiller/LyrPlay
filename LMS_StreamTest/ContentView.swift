@@ -1672,7 +1672,7 @@ struct WebView: UIViewRepresentable {
             if status == 401 {
                 message = WebView.authenticationError
             } else if status == 400 && !SettingsManager.shared.activeServerWebUseHTTPS {
-                message = String(localized: "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS\" in Server Config.")
+                message = String(localized: "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS for web interface\" for this server in Settings.")
             } else {
                 message = String(localized: "Server returned HTTP \(String(status))")
             }

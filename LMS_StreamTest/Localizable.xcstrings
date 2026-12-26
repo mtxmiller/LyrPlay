@@ -30,35 +30,6 @@
         }
       }
     },
-    "%@ server %@" : {
-      "comment" : "VoiceOver. Primary or Backup, then the address",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%1$@-Server %2$@"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Serveur %1$@ %2$@"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Server %1$@ %2$@"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Server %1$@ %2$@"
-          }
-        }
-      }
-    },
     "%lld artists" : {
       "localizations" : {
         "de" : {
@@ -238,6 +209,35 @@
         }
       }
     },
+    "%lld of %lld songs left to download" : {
+      "comment" : "Songs still to download, of the songs to save",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch %1$lld von %2$lld Titeln herunterzuladen"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "reste à télécharger : %1$lld sur %2$lld"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ancora da scaricare: %1$lld su %2$lld"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nog %1$lld van %2$lld nummers te downloaden"
+          }
+        }
+      }
+    },
     "%lld playlists" : {
       "localizations" : {
         "de" : {
@@ -348,6 +348,34 @@
     "0 dB" : {
       "shouldTranslate" : false
     },
+    "1 song left to download" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch 1 Titel herunterzuladen"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "reste 1 morceau à télécharger"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ancora 1 brano da scaricare"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nog 1 nummer te downloaden"
+          }
+        }
+      }
+    },
     "192 kHz" : {
       "shouldTranslate" : false
     },
@@ -384,7 +412,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "192.168.1.101 oder backup.local"
+            "value" : "192.168.1.101 oder ersatz.local"
           }
         },
         "fr" : {
@@ -411,7 +439,32 @@
       "shouldTranslate" : false
     },
     "44.1 kHz" : {
-      "shouldTranslate" : false
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "44,1 kHz"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "44,1 kHz"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "44,1 kHz"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "44,1 kHz"
+          }
+        }
+      }
     },
     "48 kHz" : {
       "shouldTranslate" : false
@@ -433,7 +486,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stile synthwave anni 80"
+            "value" : "Stile synthwave anni ’80"
           }
         },
         "nl" : {
@@ -1213,7 +1266,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatischer Wechsel"
+            "value" : "Automatischer Serverwechsel"
           }
         },
         "fr" : {
@@ -1297,7 +1350,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup"
+            "value" : "Ersatz"
           }
         },
         "fr" : {
@@ -1325,7 +1378,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup-Adresse"
+            "value" : "Ersatzadresse"
           }
         },
         "fr" : {
@@ -1353,7 +1406,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup-Server"
+            "value" : "Ersatzserver"
           }
         },
         "fr" : {
@@ -1381,7 +1434,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Adresse des Backup-Servers"
+            "value" : "Adresse des Ersatzservers"
           }
         },
         "fr" : {
@@ -1399,7 +1452,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Adres van reserveserver"
+            "value" : "Adres van de reserveserver"
           }
         }
       }
@@ -1409,7 +1462,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ports des Backup-Servers"
+            "value" : "Ports des Ersatzservers"
           }
         },
         "fr" : {
@@ -1427,7 +1480,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Poorten van reserveserver"
+            "value" : "Poorten van de reserveserver"
           }
         }
       }
@@ -1437,25 +1490,54 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup-Server fehlgeschlagen"
+            "value" : "Verbindung zum Ersatzserver fehlgeschlagen"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Échec du serveur de secours"
+            "value" : "Connexion au serveur de secours impossible"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Server di riserva non riuscito"
+            "value" : "Connessione al server di riserva non riuscita"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reserveserver mislukt"
+            "value" : "Verbinding met reserveserver mislukt"
+          }
+        }
+      }
+    },
+    "Backup server %@" : {
+      "comment" : "VoiceOver. The address of the server",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ersatzserver, %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serveur de secours, %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server di riserva, %@"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reserveserver, %@"
           }
         }
       }
@@ -1465,7 +1547,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Adresse des Backup-Servers fehlt"
+            "value" : "Die Adresse des Ersatzservers fehlt"
           }
         },
         "fr" : {
@@ -1493,7 +1575,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Backup-Server ist aktiviert, hat aber keine Adresse. Öffne die Einstellungen, um ihn einzurichten."
+            "value" : "Der Ersatzserver ist aktiviert, hat aber keine Adresse. Öffne die Einstellungen, um ihn einzurichten."
           }
         },
         "fr" : {
@@ -1521,25 +1603,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup: %@"
+            "value" : "Ersatzserver: %@"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Secours : %@"
+            "value" : "Serveur de secours : %@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Riserva: %@"
+            "value" : "Server di riserva: %@"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reserve: %@"
+            "value" : "Reserveserver: %@"
           }
         }
       }
@@ -1605,25 +1687,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Beide Server fehlgeschlagen"
+            "value" : "Verbindung zu beiden Servern fehlgeschlagen"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Échec des deux serveurs"
+            "value" : "Connexion impossible aux deux serveurs"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Entrambi i server non riusciti"
+            "value" : "Connessione a entrambi i server non riuscita"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Beide servers mislukt"
+            "value" : "Verbinding met beide servers mislukt"
           }
         }
       }
@@ -1661,7 +1743,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Beide Server sind erreichbar. „Automatischer Wechsel“ ist aus: Mit „Wechseln“ wechselst du den Server."
+            "value" : "Beide Server sind erreichbar. „Automatischer Serverwechsel“ ist aus: Mit „Wechseln“ wechselst du den Server."
           }
         },
         "fr" : {
@@ -1857,25 +1939,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Änderungen gelten nach einem neuen Verbindungsaufbau. Formate mit höherer Qualität brauchen eventuell mehr Datenvolumen.\n\nBei einem verlustfreien Format kommen DSD-Dateien (DSF, DFF) unverändert vom Server und werden auf diesem Gerät in PCM umgewandelt. Sie sind groß: etwa 40 MB pro Minute, bei DSD128 mehr."
+            "value" : "Änderungen gelten nach einem neuen Verbindungsaufbau. Formate mit höherer Qualität benötigen möglicherweise mehr Bandbreite.\n\nBei einem verlustfreien Format kommen DSD-Dateien (DSF, DFF) unverändert vom Server und werden auf diesem Gerät in PCM umgewandelt. Sie sind groß: etwa 40 MB pro Minute, bei DSD128 mehr."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Les changements prennent effet après une reconnexion. Les formats de meilleure qualité peuvent consommer plus de données.\n\nAvec un format sans perte, les fichiers DSD (DSF, DFF) arrivent du serveur tels quels et sont convertis en PCM sur cet appareil. Ils sont volumineux : environ 40 Mo par minute, plus pour le DSD128."
+            "value" : "Les changements prennent effet après une reconnexion. Les formats de meilleure qualité peuvent utiliser plus de bande passante.\n\nAvec un format sans perte, les fichiers DSD (DSF, DFF) arrivent du serveur tels quels et sont convertis en PCM sur cet appareil. Ils sont volumineux : environ 40 Mo par minute, plus pour le DSD128."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le modifiche hanno effetto dopo una nuova connessione. I formati di qualità superiore possono usare più dati.\n\nCon un formato lossless, i file DSD (DSF, DFF) arrivano dal server così come sono e vengono convertiti in PCM su questo dispositivo. Sono grandi: circa 40 MB al minuto, di più per DSD128."
+            "value" : "Le modifiche hanno effetto dopo una nuova connessione. I formati di qualità superiore possono richiedere più banda.\n\nCon un formato lossless, i file DSD (DSF, DFF) arrivano dal server così come sono e vengono convertiti in PCM su questo dispositivo. Sono grandi: circa 40 MB al minuto, di più per DSD128."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wijzigingen gelden pas na opnieuw verbinden. Formaten met een hogere kwaliteit gebruiken mogelijk meer data.\n\nBij een lossless formaat komen DSD-bestanden (DSF, DFF) ongewijzigd van de server en worden ze op dit apparaat omgezet naar PCM. Ze zijn groot: ongeveer 40 MB per minuut, meer bij DSD128."
+            "value" : "Wijzigingen gelden pas na opnieuw verbinden. Formaten van hogere kwaliteit vereisen mogelijk meer bandbreedte.\n\nBij een lossless formaat komen DSD-bestanden (DSF, DFF) ongewijzigd van de server en worden ze op dit apparaat omgezet naar PCM. Ze zijn groot: ongeveer 40 MB per minuut, meer bij DSD128."
           }
         }
       }
@@ -2501,7 +2583,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mit Backup-Server verbunden"
+            "value" : "Mit Ersatzserver verbunden"
           }
         },
         "fr" : {
@@ -3089,25 +3171,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hits auf dem Server nicht gefunden"
+            "value" : "Menü „Hits“ auf dem Server nicht gefunden"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hits introuvables sur le serveur"
+            "value" : "Menu « Hits » introuvable sur le serveur"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hit non trovate sul server"
+            "value" : "Menu “Hits” non trovato sul server"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hits niet gevonden op de server"
+            "value" : "Menu ‘Hits’ niet gevonden op de server"
           }
         }
       }
@@ -3145,7 +3227,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aktualisieren fehlgeschlagen. Tippe, um es noch einmal zu versuchen"
+            "value" : "Aktualisieren fehlgeschlagen. Zum Wiederholen tippen"
           }
         },
         "fr" : {
@@ -3257,13 +3339,13 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mit DSD-Verstärkung +6 dB klingt die meiste SACD-Musik so laut wie eine CD, laute Discs können dann aber verzerren.\n\n„Feste Ausgabe“ schaltet die Software-Lautstärke aus, für DACs oder Verstärker mit eigener Lautstärkeregelung. Ist auch ReplayGain aus, wird das Audiosignal unverändert ausgegeben."
+            "value" : "Mit DSD-Verstärkung +6 dB klingt die meiste SACD-Musik so laut wie eine CD, bei laut aufgenommenen SACDs kann es jedoch zu Verzerrungen kommen.\n\n„Feste Ausgabe“ deaktiviert die Lautstärkeregelung per Software. Verwende diese Einstellung für einen DAC oder Verstärker mit eigener Lautstärkeregelung. Ist auch ReplayGain aus, wird das Audiosignal unverändert ausgegeben."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Avec un gain DSD de +6 dB, la plupart des SACD sont lus au niveau d’un CD, mais les disques très forts peuvent alors saturer.\n\n« Sortie fixe » désactive le volume logiciel, pour un DAC ou un ampli ayant son propre réglage de volume. Si ReplayGain est aussi désactivé, le son est envoyé sans modification."
+            "value" : "Avec un gain DSD de +6 dB, la plupart des SACD sont lus au niveau d’un CD ; le son peut toutefois saturer sur les disques enregistrés à fort niveau.\n\n« Sortie fixe » désactive le volume logiciel, pour un DAC ou un ampli ayant son propre réglage de volume. Si ReplayGain est aussi désactivé, le son est envoyé sans modification."
           }
         },
         "it" : {
@@ -3275,7 +3357,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Met DSD-versterking +6 dB klinkt de meeste SACD-muziek even luid als een cd, maar luide schijven kunnen dan vervormen.\n\n‘Vaste uitvoer’ zet het softwarevolume uit, voor een DAC of versterker met een eigen volumeregeling. Als ReplayGain ook uit staat, wordt de audio ongewijzigd verstuurd."
+            "value" : "Met DSD-versterking +6 dB klinkt de meeste sacd-muziek even luid als een cd, maar bij luid opgenomen sacd’s kan dan vervorming optreden.\n\n‘Vaste uitvoer’ schakelt de volumeregeling via software uit. Gebruik deze instelling voor een DAC of versterker met een eigen volumeregeling. Als ReplayGain ook uitstaat, wordt de audio ongewijzigd verstuurd."
           }
         }
       }
@@ -3326,7 +3408,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Default"
+            "value" : "Predefinita"
           }
         },
         "nl" : {
@@ -3617,30 +3699,30 @@
         }
       }
     },
-    "Enter the IP address or hostname of your LMS server. You can find this in your LMS web interface under Settings → Network." : {
+    "Enter the IP address or hostname of your LMS server. You can find this in your LMS web interface under Settings → Information." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Gib die IP-Adresse oder den Hostnamen deines LMS-Servers ein. Du findest sie in der LMS-Web-Oberfläche unter Einstellungen → Netzwerk."
+            "value" : "Gib die IP-Adresse oder den Hostnamen deines LMS-Servers ein. Beides findest du in der LMS-Web-Oberfläche unter Einstellungen → Informationen."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Saisissez l’adresse IP ou le nom d’hôte de votre serveur LMS. Vous les trouverez dans l’interface web de LMS, sous Paramètres → Réseau."
+            "value" : "Saisissez l’adresse IP ou le nom d’hôte de votre serveur LMS. Vous les trouverez dans l’interface web de LMS, sous Paramètres → Informations."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Inserisci l’indirizzo IP o il nome host del tuo server LMS. Lo trovi nell’interfaccia web di LMS in Impostazioni → Rete."
+            "value" : "Inserisci l’indirizzo IP o il nome host del tuo server LMS. Trovi questi dati nell’interfaccia web di LMS in Impostazioni → Informazioni."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Voer het IP-adres of de hostnaam van je LMS-server in. Je vindt dit in de LMS-webinterface bij Instellingen → Netwerk."
+            "value" : "Voer het IP-adres of de hostnaam van je LMS-server in. Je vindt beide in de LMS-webinterface bij Instellingen → Informatie."
           }
         }
       }
@@ -3650,7 +3732,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Gib die IP-Adresse oder den Hostnamen deines LMS-Backup-Servers ein."
+            "value" : "Gib die IP-Adresse oder den Hostnamen deines LMS-Ersatzservers ein."
           }
         },
         "fr" : {
@@ -4502,13 +4584,13 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "À installer depuis : Paramètres du serveur → Gérer les plugins → Plugins tiers → MobileTranscode Plugin"
+            "value" : "À installer depuis : Réglages du serveur → Gérer les plugins → Plugins tiers → MobileTranscode Plugin"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Installa da: Impostazioni server → Gestione plugin → Plugin di terzi → MobileTranscode Plugin"
+            "value" : "Installa da: Impostazioni server → Plugin → Plugin di terzi → MobileTranscode Plugin"
           }
         },
         "nl" : {
@@ -4692,7 +4774,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lass das Feld leer, wenn dein Backup-Server keine Anmeldung verlangt."
+            "value" : "Lass das Feld leer, wenn dein Ersatzserver keine Anmeldung verlangt."
           }
         },
         "fr" : {
@@ -5094,13 +5176,13 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Échantillonnage max."
+            "value" : "Fréquence d’échantillonnage max."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Campionamento max"
+            "value" : "Frequenza di campionamento max"
           }
         },
         "nl" : {
@@ -5185,7 +5267,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Altri (ancora %@)"
+            "value" : "Mostra altri (ancora %@)"
           }
         },
         "nl" : {
@@ -5229,7 +5311,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Originalrate"
+            "value" : "Original-Abtastrate"
           }
         },
         "fr" : {
@@ -5606,13 +5688,13 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nessun server ha risposto. Verifica che sia acceso e su questa rete Wi‑Fi, oppure inserisci l’indirizzo qui sotto."
+            "value" : "Nessun server ha risposto. Verifica che LMS sia in esecuzione su questa rete Wi‑Fi, oppure inserisci l’indirizzo qui sotto."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Er heeft geen server geantwoord. Zorg dat de server aanstaat en op dit wifinetwerk zit, of voer hieronder het adres in."
+            "value" : "Er heeft geen server geantwoord. Zorg dat LMS actief is op dit wifinetwerk, of voer hieronder het adres in."
           }
         }
       }
@@ -5662,13 +5744,13 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nessun server trovato. Verifica che il server LMS sia acceso e sulla stessa rete."
+            "value" : "Nessun server trovato. Verifica che LMS sia in esecuzione e che il server sia sulla stessa rete."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Geen servers gevonden. Zorg dat je LMS-server aanstaat en op hetzelfde netwerk zit."
+            "value" : "Geen servers gevonden. Zorg dat LMS actief is en dat de server op hetzelfde netwerk zit."
           }
         }
       }
@@ -5741,7 +5823,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Non défini"
+            "value" : "À définir"
           }
         },
         "it" : {
@@ -6439,25 +6521,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hits + Ähnliche wiedergeben"
+            "value" : "Hits + ähnliche Interpreten"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lire les hits + similaires"
+            "value" : "Hits et artistes similaires"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Riproduci hit + simili"
+            "value" : "Hit e artisti simili"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Speel hits + vergelijkbaar af"
+            "value" : "Hits + vergelijkbare artiesten"
           }
         }
       }
@@ -6597,7 +6679,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Muziekspeler"
+            "value" : "Muziekspeler instellen"
           }
         }
       }
@@ -6663,7 +6745,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Player-Name"
+            "value" : "Playername"
           }
         },
         "fr" : {
@@ -7083,25 +7165,54 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Primärer Server fehlgeschlagen"
+            "value" : "Verbindung zum primären Server fehlgeschlagen"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Échec du serveur principal"
+            "value" : "Connexion au serveur principal impossible"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Server principale non riuscito"
+            "value" : "Connessione al server principale non riuscita"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Primaire server mislukt"
+            "value" : "Verbinding met primaire server mislukt"
+          }
+        }
+      }
+    },
+    "Primary server %@" : {
+      "comment" : "VoiceOver. The address of the server",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Primärer Server, %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serveur principal, %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server principale, %@"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Primaire server, %@"
           }
         }
       }
@@ -7111,25 +7222,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Primär: %@"
+            "value" : "Primärer Server: %@"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Principal : %@"
+            "value" : "Serveur principal : %@"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Principale: %@"
+            "value" : "Server principale: %@"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Primair: %@"
+            "value" : "Primaire server: %@"
           }
         }
       }
@@ -7535,7 +7646,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Umgerechnet"
+            "value" : "Abtastrate geändert"
           }
         },
         "fr" : {
@@ -7581,7 +7692,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stel opnieuw in"
+            "value" : "Herstel"
           }
         }
       }
@@ -7609,7 +7720,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stel alle instellingen opnieuw in"
+            "value" : "Herstel alle instellingen"
           }
         }
       }
@@ -7637,7 +7748,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Alle instellingen opnieuw instellen?"
+            "value" : "Alle instellingen herstellen?"
           }
         }
       }
@@ -7787,25 +7898,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Beim Öffnen fortsetzen"
+            "value" : "Position beim Öffnen wiederherstellen"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reprendre à l’ouverture"
+            "value" : "Rétablir la position à l’ouverture"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Riprendi all’apertura"
+            "value" : "Ripristina posizione all’apertura"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hervat bij openen app"
+            "value" : "Herstel positie bij openen"
           }
         }
       }
@@ -7815,25 +7926,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "„Beim Öffnen fortsetzen“ bringt den Player an deine letzte Stelle zurück, wenn du die App öffnest, nachdem sie die Verbindung zum Server verloren hat. „Lautstärketasten“ (experimentell) steuert mit den Tasten des iPhone den ausgewählten Player, wenn es nicht dieses Gerät ist; Player mit fester Lautstärke werden übersprungen."
+            "value" : "„Position beim Öffnen wiederherstellen“ stellt die letzte Wiedergabeposition wieder her, wenn du die App öffnest, nachdem sie die Verbindung zum Server verloren hat. Mit „Lautstärketasten steuern Player“ (experimentell) regelst du über die Lautstärketasten des iPhone die Lautstärke eines anderen ausgewählten Players; Player mit fester Lautstärke werden übersprungen."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "« Reprendre à l’ouverture » remet la platine là où vous en étiez quand vous ouvrez l’app après une perte de connexion au serveur. « Boutons de volume » (expérimental) envoie les boutons du téléphone à la platine sélectionnée quand ce n’est pas cet appareil ; les platines à volume fixe sont ignorées."
+            "value" : "« Rétablir la position à l’ouverture » rétablit la position de lecture quand vous ouvrez l’app après une perte de connexion au serveur. « Boutons de volume pour la platine » (expérimental) permet de régler le volume de la platine sélectionnée avec les boutons de l’iPhone, sauf si cette platine est l’iPhone lui-même ; les platines à volume fixe sont ignorées."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "“Riprendi all’apertura” riporta il lettore al punto in cui eri quando apri l’app dopo che ha perso la connessione al server. “Tasti volume” (sperimentale) usa i tasti del telefono per il lettore selezionato quando non è questo dispositivo; i lettori a volume fisso vengono ignorati."
+            "value" : "“Ripristina posizione all’apertura” ripristina il punto raggiunto nella riproduzione quando apri l’app dopo che ha perso la connessione al server. La funzione sperimentale “Tasti volume per il lettore” permette di regolare con i tasti dell’iPhone il volume del lettore selezionato, se è un altro dispositivo; i lettori a volume fisso vengono ignorati."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "‘Hervat bij openen app’ zet de muziekspeler terug waar je was als je de app opent nadat de verbinding met de server is verbroken. ‘Volumeknoppen’ (experimenteel) stuurt de knoppen van de telefoon naar de gekozen muziekspeler als dat niet dit apparaat is; muziekspelers met een vast volume worden overgeslagen."
+            "value" : "‘Herstel positie bij openen’ herstelt de afspeelpositie als je de app opent nadat de verbinding met de server is verbroken. Met ‘Volumeknoppen bedienen muziekspeler’ (experimenteel) regel je met de volumeknoppen van je iPhone het volume van de geselecteerde muziekspeler als dat een ander apparaat is; muziekspelers met een vast volume worden overgeslagen."
           }
         }
       }
@@ -8019,13 +8130,13 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enregistré hors ligne"
+            "value" : "Musique disponible hors ligne"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salvata per l’offline"
+            "value" : "Musica disponibile offline"
           }
         },
         "nl" : {
@@ -8041,7 +8152,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Als Nächstes gespeicherte Musik"
+            "value" : "Als Nächstes: gespeicherte Musik"
           }
         },
         "fr" : {
@@ -8053,13 +8164,13 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Musica salvata in arrivo"
+            "value" : "Prossimi brani salvati"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hierna opgeslagen muziek"
+            "value" : "Hierna: opgeslagen muziek"
           }
         }
       }
@@ -8125,7 +8236,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Speichert die nächsten Titel deiner Warteschlange auf dem iPhone. Gespeicherte Titel spielen vom iPhone, statt gestreamt zu werden. So läuft die Musik in Funklöchern weiter, und der Server macht dort weiter, wo du bist. „Im WLAN“ lädt nur im WLAN, „Immer“ nutzt auch mobile Daten. Nur Musik aus deiner Sammlung, kein Radio."
+            "value" : "Speichert die nächsten Titel deiner Warteschlange auf dem iPhone. Gespeicherte Titel werden direkt vom iPhone abgespielt statt gestreamt. So läuft die Musik in Funklöchern weiter, und der Server macht an der erreichten Stelle weiter. „Im WLAN“ lädt nur im WLAN, „Immer“ nutzt auch mobile Daten. Nur Musik aus deiner Sammlung, kein Radio."
           }
         },
         "fr" : {
@@ -8137,13 +8248,13 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salva sul telefono i prossimi brani in coda. I brani salvati vengono riprodotti dal telefono invece che in streaming: la musica continua anche senza segnale e il server riprende da dove sei. “Con Wi-Fi” scarica solo in Wi-Fi; “Sempre” usa anche i dati cellulare. Solo musica della libreria, non la radio."
+            "value" : "Salva sul telefono i prossimi brani in coda. I brani salvati vengono riprodotti dal telefono invece che in streaming: la musica continua anche senza segnale e il server riprende dal punto raggiunto nella riproduzione. “Con Wi-Fi” scarica solo in Wi-Fi; “Sempre” usa anche i dati cellulare. Solo musica della libreria, non la radio."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Slaat de volgende nummers in je wachtrij op de telefoon op. Opgeslagen nummers worden vanaf de telefoon afgespeeld in plaats van gestreamd. Zo speelt de muziek door als er geen bereik is, en gaat de server verder waar je bent. ‘Via wifi’ downloadt alleen via wifi; ‘Altijd’ gebruikt ook mobiele data. Alleen muziek uit je bibliotheek, geen radio."
+            "value" : "Slaat de volgende nummers in je wachtrij op de telefoon op. Opgeslagen nummers worden vanaf de telefoon afgespeeld in plaats van gestreamd. Zo speelt de muziek door als er geen bereik is, en gaat de server verder waar je bent gebleven. ‘Via wifi’ downloadt alleen via wifi; ‘Altijd’ gebruikt ook mobiele data. Alleen muziek uit je bibliotheek, geen radio."
           }
         }
       }
@@ -8215,7 +8326,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Recherche les Lyrion Music Servers de votre réseau local par diffusion UDP."
+            "value" : "Recherche les serveurs Lyrion Music Server sur votre réseau local par diffusion UDP."
           }
         },
         "it" : {
@@ -8383,7 +8494,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Réglages serveur"
+            "value" : "Réglages du serveur"
           }
         },
         "it" : {
@@ -8512,30 +8623,30 @@
         }
       }
     },
-    "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS\" in Server Config." : {
+    "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS for web interface\" for this server in Settings." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Server hat die Anfrage abgelehnt (HTTP 400). Falls er HTTPS verlangt, aktiviere in der Server-Konfiguration HTTPS."
+            "value" : "Der Server hat die Anfrage abgelehnt (HTTP 400). Falls er HTTPS verlangt, aktiviere in den Einstellungen für diesen Server „HTTPS für die Web-Oberfläche verwenden“."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le serveur a refusé la requête (HTTP 400). S’il exige HTTPS, activez HTTPS dans « Réglages serveur »."
+            "value" : "Le serveur a refusé la requête (HTTP 400). S’il exige HTTPS, activez « Utiliser HTTPS pour l’interface web » pour ce serveur dans les réglages."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il server ha rifiutato la richiesta (HTTP 400). Se richiede HTTPS, attivalo in “Configurazione server”."
+            "value" : "Il server ha rifiutato la richiesta (HTTP 400). Se richiede HTTPS, attiva “Usa HTTPS per l’interfaccia web” per questo server nelle impostazioni."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "De server heeft het verzoek geweigerd (HTTP 400). Als HTTPS nodig is, zet je HTTPS aan bij ‘Serverconfiguratie’."
+            "value" : "De server heeft het verzoek geweigerd (HTTP 400). Als HTTPS nodig is, schakel dan in Instellingen bij deze server ‘Gebruik HTTPS voor webinterface’ in."
           }
         }
       }
@@ -8826,25 +8937,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Etwas hat geantwortet, aber es sieht nicht nach LMS aus. Prüfe die Adresse, den Web-Port und die HTTPS-Einstellung."
+            "value" : "Die Antwort stammt offenbar nicht von LMS. Prüfe die Adresse, den Web-Port und die HTTPS-Einstellung."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quelque chose a répondu, mais cela ne ressemble pas à LMS. Vérifiez l’adresse, le port web et le réglage HTTPS."
+            "value" : "La réponse reçue ne semble pas provenir de LMS. Vérifiez l’adresse, le port web et le réglage HTTPS."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Qualcosa ha risposto, ma non sembra LMS. Controlla l’indirizzo, la porta web e l’impostazione HTTPS."
+            "value" : "La risposta ricevuta non sembra provenire da LMS. Controlla l’indirizzo, la porta web e l’impostazione HTTPS."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Er kwam antwoord, maar het lijkt niet op LMS. Controleer het adres, de webpoort en de HTTPS-instelling."
+            "value" : "Het antwoord lijkt niet van LMS te komen. Controleer het adres, de webpoort en de HTTPS-instelling."
           }
         }
       }
@@ -9185,30 +9296,30 @@
         }
       }
     },
-    "Tap Backup Server Address in Settings to configure." : {
+    "Tap Backup Address in the Server settings to configure." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tippe in den Einstellungen auf „Adresse des Backup-Servers“, um ihn einzurichten."
+            "value" : "Tippe in den Einstellungen unter „Server“ auf „Ersatzadresse“, um ihn einzurichten."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Touchez « Adresse du serveur de secours » dans les réglages pour le configurer."
+            "value" : "Dans les réglages du serveur, touchez « Adresse de secours » pour le configurer."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tocca “Indirizzo del server di riserva” nelle impostazioni per configurarlo."
+            "value" : "Nelle impostazioni del server, tocca “Indirizzo di riserva” per configurarlo."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tik in Instellingen op ‘Adres van reserveserver’ om dit in te stellen."
+            "value" : "Tik in Instellingen onder ‘Server’ op ‘Reserveadres’ om dit in te stellen."
           }
         }
       }
@@ -9414,7 +9525,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Backup-Server funktioniert, und LyrPlay verwendet ihn. Tippe auf „Wechseln“, um zum primären Server zurückzukehren."
+            "value" : "Der Ersatzserver funktioniert, und LyrPlay verwendet ihn. Tippe auf „Wechseln“, um zum primären Server zurückzukehren."
           }
         },
         "fr" : {
@@ -9442,7 +9553,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Backup-Server funktioniert, aber LyrPlay verwendet noch den primären, und „Automatischer Wechsel“ ist aus. Tippe auf „Wechseln“, um den Backup-Server zu verwenden."
+            "value" : "Der Ersatzserver funktioniert, aber LyrPlay verwendet noch den primären, und „Automatischer Serverwechsel“ ist aus. Tippe auf „Wechseln“, um den Ersatzserver zu verwenden."
           }
         },
         "fr" : {
@@ -9470,7 +9581,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Backup-Server funktioniert. LyrPlay verwendet noch den primären und wechselt zum Backup-Server, wenn keine Verbindung möglich ist."
+            "value" : "Der Ersatzserver funktioniert. LyrPlay verwendet noch den primären und wechselt zum Ersatzserver, wenn keine Verbindung möglich ist."
           }
         },
         "fr" : {
@@ -9638,7 +9749,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Der Server hat gewechselt"
+            "value" : "Der aktive Server hat sich geändert"
           }
         },
         "fr" : {
@@ -9678,13 +9789,13 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il server non è raggiungibile. Controlla che sia acceso e che l’indirizzo e la porta web siano corretti."
+            "value" : "Il server non è raggiungibile. Controlla che LMS sia in esecuzione e che l’indirizzo e la porta web siano corretti."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "De server is niet bereikbaar. Controleer of die aanstaat en of het adres en de webpoort kloppen."
+            "value" : "De server is niet bereikbaar. Controleer of LMS actief is en of het adres en de webpoort kloppen."
           }
         }
       }
@@ -9756,19 +9867,19 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’interface web a répondu, mais pas le port de la platine. Vérifiez ce port et que rien ne le bloque."
+            "value" : "L’interface web a répondu, mais pas le port de la platine. Vérifiez le numéro de port et assurez-vous que rien ne le bloque."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "L’interfaccia web ha risposto, ma la porta del lettore no. Controlla la porta del lettore e che nulla la blocchi."
+            "value" : "L’interfaccia web ha risposto, ma la porta del lettore no. Controlla il numero della porta del lettore e assicurati che non sia bloccata."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "De webinterface antwoordde, maar de muziekspelerpoort niet. Controleer de muziekspelerpoort en of niets die blokkeert."
+            "value" : "De webinterface antwoordde, maar de muziekspelerpoort niet. Controleer of de muziekspelerpoort juist is ingesteld en niet wordt geblokkeerd."
           }
         }
       }
@@ -9930,13 +10041,13 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tutte le impostazioni torneranno ai valori predefiniti e la musica salvata per l’offline verrà eliminata. Dovrai poi configurare di nuovo l’app."
+            "value" : "Tutte le impostazioni torneranno ai valori predefiniti e la musica salvata per l’ascolto offline verrà eliminata. Dovrai poi configurare di nuovo l’app."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Alle instellingen worden teruggezet naar de standaardwaarden en offline opgeslagen muziek wordt verwijderd. Daarna moet je de app opnieuw instellen."
+            "value" : "Alle instellingen worden hersteld naar de standaardwaarden en offline opgeslagen muziek wordt verwijderd. Daarna moet je de app opnieuw instellen."
           }
         }
       }
@@ -9974,25 +10085,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die beliebtesten Titel dieses Interpreten und ähnlicher Interpreten"
+            "value" : "Hits dieses und ähnlicher Interpreten"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Les morceaux les plus populaires de cet artiste et d’artistes similaires"
+            "value" : "Ses hits et ceux d’artistes similaires"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "I brani più popolari di questo artista e di artisti simili"
+            "value" : "Le sue hit e quelle di artisti simili"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "De populairste nummers van deze en vergelijkbare artiesten"
+            "value" : "Hits van deze en vergelijkbare artiesten"
           }
         }
       }
@@ -10247,7 +10358,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Volgende (%1$@/%2$@)"
+            "value" : "Hierna (%1$@/%2$@)"
           }
         }
       }
@@ -10257,7 +10368,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup-Server verwenden"
+            "value" : "Ersatzserver verwenden"
           }
         },
         "fr" : {
@@ -10845,7 +10956,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wenn „Automatischer Wechsel“ aus ist, wechselt die App den Server nicht für dich. Ist dein aktiver Server nicht mehr erreichbar, stoppt die Wiedergabe, bis du auf „Wechseln“ tippst oder die Verbindung zurück ist."
+            "value" : "Wenn „Automatischer Serverwechsel“ aus ist, wechselt die App den Server nicht für dich. Ist dein aktiver Server nicht mehr erreichbar, stoppt die Wiedergabe, bis du auf „Wechseln“ tippst oder die Verbindung zurück ist."
           }
         },
         "fr" : {
@@ -10863,7 +10974,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Als ‘Automatisch overschakelen’ uit staat, wisselt de app niet zelf van server. Is je actieve server niet meer bereikbaar, dan stopt het afspelen tot je op ‘Wissel’ tikt of de verbinding terug is."
+            "value" : "Als ‘Automatisch overschakelen’ uitstaat, wisselt de app niet zelf van server. Is je actieve server niet meer bereikbaar, dan stopt het afspelen tot je op ‘Wissel’ tikt of de verbinding terug is."
           }
         }
       }
@@ -10873,7 +10984,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sobald das Netzwerk wieder da ist, macht der Server dort weiter, wo du bist."
+            "value" : "Sobald das Netzwerk wieder da ist, macht der Server an der erreichten Stelle weiter."
           }
         },
         "fr" : {
@@ -10885,13 +10996,13 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quando torna la rete, il server riprende da dove sei."
+            "value" : "Quando la connessione viene ripristinata, il server riprende dal punto raggiunto nella riproduzione."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Als het netwerk terug is, gaat de server verder waar je bent."
+            "value" : "Als het netwerk terug is, gaat de server verder waar je bent gebleven."
           }
         }
       }
@@ -11128,7 +11239,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dein primärer Server funktioniert. Backup-Server: %@"
+            "value" : "Dein primärer Server funktioniert. Ersatzserver: %@"
           }
         },
         "fr" : {
@@ -11260,35 +11371,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "verbonden"
-          }
-        }
-      }
-    },
-    "downloading %lld of %lld" : {
-      "comment" : "Songs still to download, of the songs to save",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "lädt %1$lld von %2$lld"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "téléchargement %1$lld sur %2$lld"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "download %1$lld di %2$lld"
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "downloadt %1$lld van %2$lld"
           }
         }
       }
@@ -11641,25 +11723,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "wartet, bis der Stream aufgeholt hat"
+            "value" : "wartet, bis der Stream genug gepuffert hat"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "en attente du flux"
+            "value" : "téléchargement suspendu pour privilégier la lecture"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "in attesa dello streaming"
+            "value" : "download sospeso per dare priorità alla riproduzione"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "wacht tot de stream is bijgekomen"
+            "value" : "wacht tot de stream voldoende is gebufferd"
           }
         }
       }
