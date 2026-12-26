@@ -831,7 +831,11 @@ final class LoginCarryKeychainTests: XCTestCase {
 
         keychain.unreadable = false
         XCTAssertEqual(keychain.load(for: .primary)?.password, "carry-test-pass")
+        // Whoever waited for a login (the server's identity, refused with a
+        // 401 while locked) is told, as when one is saved in Settings.
+        let told = expectation(forNotification: .serverLoginChanged, object: nil)
         settings.reloadUnreadableCredentials()
+        wait(for: [told], timeout: 1)
         XCTAssertEqual(settings.serverUsername, "carry-test-user")
         XCTAssertEqual(settings.serverPassword, "carry-test-pass")
     }
@@ -947,7 +951,9 @@ final class LoginCarryKeychainTests: XCTestCase {
 
         firstUnlock()
         if unlockSeenByThisProcess {
+            let told = expectation(forNotification: .serverLoginChanged, object: nil)
             settings.reloadUnreadableCredentials()   // protectedDataDidBecomeAvailable / app to the front
+            wait(for: [told], timeout: 1)
             XCTAssertFalse(settings.settingsStoreUnreadable)
             assertBothServersAndLoginsIntact("after unlock")
             // Entering the same address again is the same server.
