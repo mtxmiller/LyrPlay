@@ -930,6 +930,8 @@ class SlimProtoCoordinator: ObservableObject {
         if !shouldPlay { silentRecoveryWaiting = true }
         let epoch = currentSessionEpoch
         let generation = recoveryGeneration
+        // Started by a pending resume: so is the recovery that starts over.
+        let resuming = resumeRecovery.flatMap { $0.generation == generation ? $0.intent : nil }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.serverWaitInterval) { [weak self] in
             guard let self = self, self.currentSessionEpoch == epoch else { return }
             guard self.recoveryGeneration == generation else {
@@ -938,7 +940,7 @@ class SlimProtoCoordinator: ObservableObject {
                 return
             }
             self.performPlaylistRecovery(shouldPlay: shouldPlay, serverWaitAttempt: 1,
-                                         landPausedEvenIfPlaying: landPausedEvenIfPlaying)
+                                         landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming)
         }
     }
 
@@ -1196,6 +1198,8 @@ class SlimProtoCoordinator: ObservableObject {
         // confirmed would hold the next server's unpause and be sent again.
         remotePlayIntent = nil
         resumeInPlaceCheck = nil
+        playIdentityWaitUntil = nil   // its waiting callback is void
+        recoveryStartsBy = nil
         userPauseIntent = nil
         userPausePendingSince = nil
         commandHandler.isPausedByLockScreen = false
@@ -1797,6 +1801,18 @@ class SlimProtoCoordinator: ObservableObject {
     static let identityWaitForPlay: TimeInterval = 10
     /// A play waits for the server's identity until then (one wait at a time).
     private var playIdentityWaitUntil: Date?
+    /// A recovery was decided on and starts within this time.
+    private var recoveryStartsBy: Date?
+    /// A recovery on this connection has not decided yet what to do with
+    /// the saved position (it is about to start, waits, is under way, or
+    /// is a resume pending): the saved target is its, whole, until it has.
+    /// Once it has (it ran, was skipped or rejected, is switched off, ran
+    /// out of time) the server's status is followed again.
+    private var savedTargetAwaitsRecovery: Bool {
+        guard RecoveryStore.shared.hasPositionToRestore else { return false }
+        return isRecoveryInProgress || silentRecoveryWaiting || silentResumeAwaitingIdentity != nil
+            || playIdentityWaitUntil != nil || (recoveryStartsBy.map { $0 > Date() } ?? false)
+    }
 
     /// `landPausedEvenIfPlaying`: a silent recovery lands paused even when LMS
     /// says it's playing (it only "plays" because it never got our offline
@@ -2218,7 +2234,7 @@ class SlimProtoCoordinator: ObservableObject {
         if let resume = resumeRecovery, resume.generation == generation {
             let pending = silentResumeAwaitingIdentity
             guard let pending = pending, pending.intent == resume.intent, pendingResumeStands(pending),
-                  pending.revision == operation.revision else {
+                  pending.revision == operation.revision, silentPreflightServerState == pending.serverState else {
                 os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The resume that waited for the server's identity was ended before its jump - nothing is restored")
                 if pending?.intent == resume.intent { silentResumeAwaitingIdentity = nil }
                 isRecoveryInProgress = false
@@ -2565,6 +2581,7 @@ class SlimProtoCoordinator: ObservableObject {
             let carPlayConnected = AVAudioSession.sharedInstance().currentOutputs.contains(.carAudio)
             if carPlayConnected {
                 os_log(.info, log: logger, "🚗 App open recovery: CarPlay connected - resuming (jump + play, no mute/pause)")
+                recoveryStartsBy = Date().addingTimeInterval(1)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                     guard let self = self, self.currentSessionEpoch == epoch else { return }
                     self.performPlaylistRecovery(shouldPlay: true)
@@ -2584,6 +2601,7 @@ class SlimProtoCoordinator: ObservableObject {
             // Lock screen recovery: not muted + playing
             os_log(.info, log: logger, "🔊 Lock screen recovery: playing")
 
+            recoveryStartsBy = Date().addingTimeInterval(1)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // A pause meanwhile ended the hold: don't start playing anyway.
@@ -2615,6 +2633,7 @@ class SlimProtoCoordinator: ObservableObject {
 
             let shouldPlay = wasPlayingBeforeDisconnect
 
+            recoveryStartsBy = Date().addingTimeInterval(1)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // LMS restarts a known playing client itself right after HELO.
@@ -4731,6 +4750,12 @@ extension SlimProtoCoordinator {
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll: LMS has us disconnected (frozen time %.2f)", serverTime)
                 return
             }
+            // Neither the clock nor the saved track: a save meanwhile would
+            // put this time against that target's track (review round 4, F1).
+            if savedTargetAwaitsRecovery {
+                os_log(.info, log: logger, "⏱️ Ignoring server-time poll: the saved position waits for its recovery (server=%.2f)", serverTime)
+                return
+            }
 
             // PHASE 1: Track jiffies epoch for player synchronization
             // Get current local jiffies (milliseconds since app start)
@@ -4781,16 +4806,23 @@ extension SlimProtoCoordinator {
             // UNIFIED RECOVERY: Sync track index from server when connected (LMS_StreamTest-6lb)
             // Stale-guarded: a poll response predating a gapless boundary must
             // not rewind the locally-incremented index (bd LMS_StreamTest-433.5.4).
-            // Not while a saved position waits to be restored (nothing plays):
-            // its index, seconds and time are one target, and the server's
-            // track now is not that target's (review round 3, B1).
-            if RecoveryStore.shared.hasPositionToRestore && audioManager.getPlayerState() != "Playing" {
-                // kept as saved
-            } else if let serverIndex = result["playlist_cur_index"] as? Int {
-                setRecoveryIndexFromServer(serverIndex)
-            } else if let serverIndexString = result["playlist_cur_index"] as? String,
-                      let serverIndex = Int(serverIndexString) {
-                setRecoveryIndexFromServer(serverIndex)
+            let serverIndex = (result["playlist_cur_index"] as? Int) ?? (result["playlist_cur_index"] as? String).flatMap { Int($0) }
+            if let serverIndex = serverIndex {
+                let store = RecoveryStore.shared
+                if store.hasPositionToRestore && audioManager.getPlayerState() != "Playing" {
+                    // A saved position that no recovery is deciding on, and
+                    // nothing plays: its track and seconds are one target,
+                    // so the server's place replaces both or neither (not
+                    // its 0 of a stopped player, and nothing of a position
+                    // that is not known to be this server's).
+                    let unit = store.resumeUnit()
+                    if unit.hasTimestamp, serverTime > 0, let index = acceptedServerRecoveryIndex(serverIndex, owner: nil),
+                       unit.index != index || abs(unit.position - serverTime) > 1 {
+                        store.save(index: index, position: serverTime, at: Date())
+                    }
+                } else {
+                    setRecoveryIndexFromServer(serverIndex)
+                }
             }
 
             if shouldLog {

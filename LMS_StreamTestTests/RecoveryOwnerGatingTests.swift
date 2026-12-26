@@ -1485,4 +1485,119 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertEqual(b.plainPlays(since: mark), [], "the play went ahead after Pause")
         XCTAssertEqual(b.jumps(), [], "the play jumped after Pause")
     }
+
+    // MARK: - Review round 4
+
+    private static let pollSaysTrack2At30 =
+        #"{"result":{"mode":"pause","time":30,"duration":300,"playlist_cur_index":2,"playlist_tracks":9,"player_connected":1}}"#
+
+    /// Settings are moved to another server and the app disconnects: the
+    /// save before it takes the clock's seconds and asks no server for the track.
+    private func disconnectWithoutAskingForTheTrack(elsewhere: Server) {
+        usePrimary(elsewhere)
+        disconnect()
+        pass(0.5)
+    }
+
+    /// F1 (a): the saved target is track 7 at 90 s, app-open recovery is
+    /// switched off, and the paused player is on track 2 at 30 s by the
+    /// server's poll. Recovery has decided (it does not run): the poll is
+    /// followed again, track and seconds together. Never 7 at 30 s.
+    func testWithRecoveryOffThePollIsFollowedAsAPair() {
+        connect(to: a)
+        savePosition(index: 7, position: 90)
+        settings.enableAppOpenRecovery = false
+        openApp()
+        a.pollReply = Self.pollSaysTrack2At30
+        coordinator.fetchServerTime()
+        XCTAssertTrue(runMain(upTo: 5) { abs(self.coordinator.getCurrentTimeForSaving() - 30) < 1 }, "precondition: the poll set the clock")
+        assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true, "after the poll")
+        disconnectWithoutAskingForTheTrack(elsewhere: b)
+        assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true, "after the disconnect save")
+    }
+
+    /// F1 (b): the recovery ran and decided not to restore (the server says it plays).
+    func testAfterARecoveryThatDidNotRestoreThePollIsFollowedAsAPair() {
+        connect(to: a)
+        savePosition(index: 7, position: 90)
+        a.statusReply = #"{"result":{"mode":"play","time":12,"playlist_cur_index":2,"playlist_tracks":9}}"#
+        openApp()
+        XCTAssertTrue(runMain(upTo: 8) { !self.coordinator.silentRecoveryOwnsMute && !AudioManager.shared.isSilentRecoveryMuted },
+                      "precondition: the recovery decided")
+        pass(0.3)
+        XCTAssertEqual(a.jumps(), [])
+        a.pollReply = Self.pollSaysTrack2At30
+        coordinator.fetchServerTime()
+        XCTAssertTrue(runMain(upTo: 5) { abs(self.coordinator.getCurrentTimeForSaving() - 30) < 1 }, "precondition: the poll set the clock")
+        disconnectWithoutAskingForTheTrack(elsewhere: b)
+        assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true, "after the disconnect save")
+    }
+
+    /// F1 (c): the recovery has not decided (the silent resume waits for the
+    /// server's identity): the target stays whole, 7 at 90 s, whatever the
+    /// poll says and whatever is saved meanwhile.
+    func testWhileARecoveryIsUndecidedTheSavedTargetStaysWhole() {
+        SlimProtoCoordinator.undecidedReprobeInterval = 25
+        connect(to: a)
+        savePosition(index: 7, position: 90)
+        disconnect()
+        b.identity = Self.uuidA
+        b.asksForALogin = true
+        usePrimary(b)
+        connect(to: b, verified: false)
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.serverVerification == .failed(answered: nil) })
+        openApp()
+        XCTAssertTrue(runMain(upTo: 8) { self.coordinator.silentResumeAwaitingIdentity != nil && !self.coordinator.silentRecoveryOwnsMute })
+        b.pollReply = Self.pollSaysTrack2At30
+        coordinator.fetchServerTime()
+        pass(1.5)
+        XCTAssertEqual(coordinator.getCurrentTimeForSaving(), 0, "the poll moved the clock while the saved target waits for its recovery")
+        coordinator.saveCurrentPositionForRecovery()
+        pass(1.5)
+        // The server says which LMS it is: its target is as it was saved.
+        b.asksForALogin = false
+        b.web.holdRequests(containing: Self.playerStatus)     // the resume goes no further than its recheck
+        NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
+        XCTAssertTrue(runMain(upTo: 8) { self.coordinator.serverVerification.answered == Self.uuidA })
+        pass(0.5)
+        assertSet(of: Self.uuidA, index: 7, position: 90, timestamp: true, "while its recovery was undecided")
+    }
+
+    /// F2: another controller moves the paused player between the resume's
+    /// status recheck and the recovery's own status request: no jump.
+    func testAnotherControllersChangeJustBeforeTheResumesJumpCancelsIt() {
+        SlimProtoCoordinator.undecidedReprobeInterval = 25
+        b.statusReply = Self.pausedOnTrack2
+        aSilentResumeWaitsForTheServersIdentity()
+        b.web.holdRequests(containing: Self.playerStatus)
+        b.asksForALogin = false
+        NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
+        XCTAssertTrue(runMain(upTo: 8) { self.b.web.heldCount(containing: Self.playerStatus) >= 1 }, "precondition: the recheck is out")
+        b.web.release(containing: Self.playerStatus, with: Self.pausedOnTrack2)
+        XCTAssertTrue(runMain(upTo: 8) { self.b.web.heldCount(containing: Self.playerStatus) >= 1 }, "precondition: the recovery's status is out")
+        XCTAssertEqual(b.jumps(), [])
+        b.web.holdRequests(containing: "nothing more")
+        b.web.release(containing: Self.playerStatus,
+                      with: #"{"result":{"mode":"pause","time":0,"playlist_cur_index":5,"playlist_tracks":12,"playlist_timestamp":200}}"#)
+        pass(3)
+        XCTAssertEqual(b.jumps(), [], "the position was restored over what another controller did")
+        assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
+        XCTAssertTrue(runMain(upTo: 12) { !AudioManager.shared.isSilentRecoveryMuted }, "left muted")
+    }
+
+    /// F3: Reset All Settings during a play's wait for the identity. A Play
+    /// in the session after it is not taken for one that joins that wait.
+    func testAPlayAfterAResetDoesNotJoinTheWaitOfTheSessionBefore() {
+        onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
+        coordinator.sendLockScreenCommand("play")
+        pass(1.5)
+        coordinator.endSessionForReset()
+        pass(0.3)
+        b.asksForALogin = false                    // the new session has nothing to wait for
+        connect(to: b)
+        let mark = b.web.requestCount
+        coordinator.sendLockScreenCommand("play")
+        XCTAssertTrue(runMain(upTo: 4) { !self.b.plainPlays(since: mark).isEmpty || !self.b.jumps(since: mark).isEmpty },
+                      "the new session's Play did nothing: it joined a wait that no longer exists")
+    }
 }
