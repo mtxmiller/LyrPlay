@@ -82,7 +82,7 @@ class SlimProtoCoordinator: ObservableObject {
     // only (all fetch sites dispatch to main), so no atomics needed. The accept
     // decision lives in MonotonicGate so it is unit-testable in isolation —
     // applyParsedMetadata depends on AudioManager and isn't unit-testable.
-    private var metadataFetchSeq: Int = 0
+    private(set) var metadataFetchSeq: Int = 0
     private var metadataGate = MonotonicGate()
     // Same guard for the 3 s status poll, plus the server and connection it was sent on.
     private var statusPollGate = StatusPollGate()
@@ -5865,7 +5865,11 @@ extension SlimProtoCoordinator {
             return
         }
         
-        var request = URLRequest(url: URL(string: settings.buildURLString(path: "/jsonrpc.js"))!)
+        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")) else {
+            os_log(.error, log: logger, "Invalid server URL for the metadata request")
+            return
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
@@ -5907,8 +5911,6 @@ extension SlimProtoCoordinator {
         let duration: Double?          // nil = preserve existing
         let bitrate: String?           // nil = LMS has no bitrate for this source
         let artworkURL: String?        // nil = no artwork (clears the cover)
-        let playlistIndex: Int?        // nil = position not reported this response
-        let playlistTracks: Int?
     }
 
     /// A `duration` from a status playlist_loop entry. LMS sends a number for
@@ -5987,9 +5989,7 @@ extension SlimProtoCoordinator {
                     album: trackAlbum,
                     duration: serverDuration,
                     bitrate: trackBitrate,
-                    artworkURL: artworkURL,
-                    playlistIndex: result["playlist_cur_index"] as? Int,
-                    playlistTracks: result["playlist_tracks"] as? Int
+                    artworkURL: artworkURL
                 )
 
                 DispatchQueue.main.async {
@@ -6005,9 +6005,9 @@ extension SlimProtoCoordinator {
     }
 
     /// Synchronous last-write-wins apply for a parsed metadata response. Gates the
-    /// ENTIRE apply (playlist position → CarPlay buttons, bitrate → info line, and
-    /// title/artist/album/artwork) on the seq so a stale response can't push ANY
-    /// out-of-date field. Returns `true` if applied, `false` if dropped as stale.
+    /// ENTIRE apply (bitrate → info line, and title/artist/album/artwork) on the
+    /// seq so a stale response can't push ANY out-of-date field. Returns `true` if
+    /// applied, `false` if dropped as stale.
     /// Accepts only responses NEWER than the last one applied, so a failed newer
     /// fetch can't sentence an in-flight good response to "stale until next track."
     /// Must be called on the main thread.
@@ -6018,11 +6018,9 @@ extension SlimProtoCoordinator {
             return false
         }
 
-        // Update CarPlay button states based on server's playlist position
-        if let totalTracks = parsed.playlistTracks, let currentIndex = parsed.playlistIndex {
-            os_log(.info, log: logger, "🎵 Playlist position: %d/%d", currentIndex + 1, totalTracks)
-            audioManager.updatePlaylistPosition(currentIndex: currentIndex, totalTracks: totalTracks)
-        }
+        // Previous and Next stay enabled at the queue's ends: LMS wraps around
+        // there (repeat on or off), a one-item queue restarts or skips inside a
+        // station, and nothing tells us when songs are added behind the last one.
 
         // Apply LMS's authoritative bitrate to the stream-info display.
         audioManager.updateStreamBitrate(text: parsed.bitrate)

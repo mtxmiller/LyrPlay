@@ -28,6 +28,11 @@ struct LoginCarryTests {
         #expect(carry(to: " nas.local ", 9000) == .keep)
     }
 
+    @Test func anIPv6AddressWithBracketsIsTheSameServer() {
+        #expect(SettingsManager.loginCarry(savedHost: "fd00::1", savedWebPort: 9000,
+                                           newHost: "[FD00::1]", newWebPort: 9000) == .keep)
+    }
+
     @Test func firstServerAfterResetForgetsALeftoverLogin() {
         // No saved server (fresh install, the Keychain survived a reinstall).
         #expect(SettingsManager.loginCarry(savedHost: "", savedWebPort: 9000,

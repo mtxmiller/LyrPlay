@@ -372,12 +372,16 @@ private struct ServerStep: View {
             return
         }
         guard errors.isEmpty else { return }
+        guard let newHost = LMSConnections.host(fromTyped: trimmedHost) else {
+            errors.append(LMSConnections.invalidHostMessage)
+            return
+        }
 
         // For a different server the fields hold only what the user typed
         // for it (updateLoginForAddress); the old login is forgotten.
         let fields = login.login(forHost: trimmedHost, webPort: webPortInt)
-        settings.applyLoginCarry(for: .primary, newHost: trimmedHost, newWebPort: webPortInt)
-        settings.serverHost = trimmedHost
+        settings.applyLoginCarry(for: .primary, newHost: newHost, newWebPort: webPortInt)
+        settings.serverHost = newHost
         settings.serverWebPort = webPortInt
         settings.serverSlimProtoPort = slimPortInt
         settings.serverUsername = fields.username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -596,7 +600,7 @@ struct ConnectionTestView: View {
         case .slimProtoPortFailure:
             return "The web interface answered, but the player port did not. Check the player port, and that nothing blocks it."
         case .invalidHost:
-            return "That address does not look right. Check the hostname or IP address."
+            return "Check the address and ports."
         case .timeout:
             return "The connection timed out. Check the network and the address."
         case .networkError(let error):

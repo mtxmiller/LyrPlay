@@ -15,6 +15,8 @@ struct ContentView: View {
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var hasConnected = false
+    /// This view has seen the app without a finished setup.
+    @State private var awaitingSetup = false
     @State private var showingSettings = false
     private let logger = OSLog(subsystem: "com.lmsstream", category: "ContentView")
     @State private var isAppInBackground = false
@@ -94,7 +96,13 @@ struct ContentView: View {
             }
         }
         .onReceive(settings.$isConfigured) { isConfigured in
-            guard isConfigured else { return }
+            guard isConfigured else {
+                awaitingSetup = true
+                return
+            }
+            // The publisher also delivers its current value when this view appears.
+            let setupJustFinished = awaitingSetup
+            awaitingSetup = false
             hasShownError = false  // Reset error flag
             leaveCantConnectScreen()
             // Setup just finished: on first run, or after Reset All Settings and
@@ -103,7 +111,7 @@ struct ContentView: View {
             // server, name or player ID, so drop it and connect with the values
             // just entered. Keeping it left the player off the new server until
             // the next background/foreground cycle reconnected (bd t4o5).
-            if hasConnected || slimProtoCoordinator.isConnected {
+            if setupJustFinished && (hasConnected || slimProtoCoordinator.isConnected) {
                 os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"),
                        "🔄 Setup finished with a connection already up - reconnecting with the new settings")
                 hasConnected = true   // mainAppView's onAppear must not start a second connect
@@ -1211,12 +1219,6 @@ struct ContentView: View {
         os_log(.info, log: logger, "Connecting to LMS server with Material Integration: %{public}s", settings.activeServerHost)
 
         audioManager.setSlimClient(slimProtoCoordinator)
-
-        // Update coordinator with current settings
-        slimProtoCoordinator.updateServerSettings(
-            host: settings.activeServerHost,
-            port: UInt16(settings.activeServerSlimProtoPort)
-        )
 
         // Only connect if not already connected (e.g., when reusing coordinator from CarPlay)
         if !slimProtoCoordinator.isConnected {

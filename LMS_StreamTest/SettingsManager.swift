@@ -602,11 +602,12 @@ class SettingsManager: ObservableObject {
 
     enum LoginCarry: Equatable { case keep, forget }
 
-    /// One LMS server as the login sees it: host (case and surrounding
-    /// spaces ignored) and web port. Two servers can share one host (lms +
+    /// One LMS server as the login sees it: host (case, surrounding spaces
+    /// and IPv6 brackets ignored) and web port. Two servers can share one host (lms +
     /// lms-demo on one machine), so the port counts.
     static func loginEndpoint(host: String, webPort: Int) -> String {
-        "\(host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()):\(webPort)"
+        let host = LMSConnections.host(fromTyped: host) ?? host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(host.lowercased()):\(webPort)"
     }
 
     static func isSameServer(host: String, webPort: Int, asHost otherHost: String, webPort otherWebPort: Int) -> Bool {
@@ -1021,9 +1022,14 @@ class SettingsManager: ObservableObject {
     ) async -> ConnectionTestResult {
         os_log(.info, log: logger, "Testing connection to %{public}s", host)
 
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else {
+        guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .invalidHost("Host address cannot be empty")
+        }
+        guard let cleanHost = LMSConnections.host(fromTyped: host) else {
+            return .invalidHost(LMSConnections.invalidHostMessage)
+        }
+        guard (1...65535).contains(webPort), (1...65535).contains(slimProtoPort) else {
+            return .invalidHost("Ports must be between 1 and 65535")
         }
 
         // Note: Local network permission is triggered by server discovery UDP broadcasts

@@ -1034,7 +1034,7 @@ struct ServerConfigView: View {
                 Button("Save") {
                     saveSettings()
                 }
-                .disabled(!hasChanges || !validationErrors.isEmpty)
+                .disabled(!hasChanges)
             }
         }
         .onAppear {
@@ -1111,14 +1111,18 @@ struct ServerConfigView: View {
             validationErrors.append("Server address is required")
             return
         }
+        guard let newHost = LMSConnections.host(fromTyped: trimmedHost) else {
+            validationErrors.append(LMSConnections.invalidHostMessage)
+            return
+        }
 
         // ServerConfigView always edits the primary server. Backup is edited
         // via BackupServerConfigView — keeps the mapping one row → one field.
         // For a different server the fields hold only what the user typed
         // for it (updateLoginForAddress); the old login is forgotten.
         let fields = login.login(forHost: trimmedHost, webPort: settings.serverWebPort)
-        settings.applyLoginCarry(for: .primary, newHost: trimmedHost, newWebPort: settings.serverWebPort)
-        settings.serverHost = trimmedHost
+        settings.applyLoginCarry(for: .primary, newHost: newHost, newWebPort: settings.serverWebPort)
+        settings.serverHost = newHost
         settings.serverUsername = fields.username.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.serverPassword = fields.password
         settings.serverWebUseHTTPS = login.transport.useHTTPS
@@ -1629,7 +1633,7 @@ struct ConnectionTestSheet: View {
         case .slimProtoPortFailure:
             return "Web interface is accessible but streaming protocol failed. Check if SlimProto is enabled in LMS."
         case .invalidHost:
-            return "Invalid server address. Please check the hostname or IP address."
+            return "Check the address and ports."
         case .timeout:
             return "Connection timed out. Check your network connection and server address."
         case .networkError(let msg):
@@ -1871,6 +1875,10 @@ struct BackupServerConfigView: View {
             validationErrors.append("Backup server address is required")
             return
         }
+        guard let newHost = LMSConnections.host(fromTyped: trimmedHost) else {
+            validationErrors.append(LMSConnections.invalidHostMessage)
+            return
+        }
         
         guard let webPortInt = Int(backupWebPort), webPortInt > 0, webPortInt < 65536 else {
             validationErrors.append("Web port must be between 1 and 65535")
@@ -1884,8 +1892,8 @@ struct BackupServerConfigView: View {
         
         // See ServerConfigView.validateAndSave (bd 92bz.13).
         let fields = login.login(forHost: trimmedHost, webPort: webPortInt)
-        settings.applyLoginCarry(for: .backup, newHost: trimmedHost, newWebPort: webPortInt)
-        settings.backupServerHost = trimmedHost
+        settings.applyLoginCarry(for: .backup, newHost: newHost, newWebPort: webPortInt)
+        settings.backupServerHost = newHost
         settings.backupServerWebPort = webPortInt
         settings.backupServerSlimProtoPort = slimPortInt
         settings.backupServerUsername = fields.username.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -4,7 +4,7 @@ import ObjectiveC
 @testable import LMS_StreamTest
 
 /// CarPlay's screen stack, faked: pushes and pops answer at once.
-private final class FakeInterfaceController: CPInterfaceController {
+final class FakeInterfaceController: CPInterfaceController {
     final class Stack {
         var templates: [CPTemplate] = []
         var pushFails = false
@@ -105,6 +105,14 @@ final class CarPlayListCoversTests: XCTestCase {
 
         answerAll()
         XCTAssertEqual(rows.indices.filter { rows[$0].image?.pngData() != placeholders[$0] }, [0, 1, 2, 3, 4])
+    }
+
+    /// LMS sends the index as text once a song has started from it.
+    func testUpNextCountsFromAnIndexSentAsText() throws {
+        var status = queue([1, 2, 3, 4, 5])
+        status["playlist_cur_index"] = "3"
+        scene.displayUpNextQueue(from: status)
+        XCTAssertEqual((carPlay.topTemplate as? CPListTemplate)?.title, "Up Next (4/5)")
     }
 
     func testAFailedPushGivesTheListOnScreenItsCoversBack() throws {
