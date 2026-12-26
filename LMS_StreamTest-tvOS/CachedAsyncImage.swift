@@ -71,16 +71,16 @@ enum SharedImageFetch {
 
     /// The picture at `url`: from the cache, or downloaded once for every row
     /// that is waiting for it.
-    static func image(for url: URL) async -> UIImage? {
+    static func image(for url: URL, server: ArtworkRequest.Server = ArtworkRequest.Server()) async -> UIImage? {
         if let cached = ImageCache.shared.object(forKey: url as NSURL) { return cached }
-        return await image(for: url) { await download(url) }
+        return await image(for: url) { await download(url, server) }
     }
 
-    private static func download(_ url: URL) async -> UIImage? {
-        let artwork = ArtworkRequest(url: url)
+    private static func download(_ url: URL, _ server: ArtworkRequest.Server) async -> UIImage? {
+        let artwork = ArtworkRequest(url: url, server: server)
         guard let (data, response) = try? await artwork.session.data(for: artwork.request, delegate: artwork.redirectGuard),
               !Task.isCancelled, let decoded = UIImage(data: data) else { return nil }
-        if mayRemember(response) {
+        if mayRemember(response, fromLMS: server.owns(url)) {
             ImageCache.shared.setObject(decoded, forKey: url as NSURL)
         }
         return decoded
@@ -88,13 +88,15 @@ enum SharedImageFetch {
 
     /// LMS answers a missing cover with its generic picture and marks it
     /// no-cache (Slim/Web/Graphics.pm): shown, but asked for again next time,
-    /// so the real cover replaces it once the server has one. The same for a
-    /// picture that comes with an error status.
-    private static func mayRemember(_ response: URLResponse) -> Bool {
+    /// so the real cover replaces it once the server has one. Only for the LMS
+    /// server itself: a radio logo from another host that says no-cache is
+    /// kept, or its row would show the placeholder every time it scrolls back.
+    /// A picture that comes with an error status is not kept from any host.
+    private static func mayRemember(_ response: URLResponse, fromLMS: Bool) -> Bool {
         guard let http = response as? HTTPURLResponse else { return true }
+        guard (200..<300).contains(http.statusCode) else { return false }
         let cacheControl = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased() ?? ""
-        return (200..<300).contains(http.statusCode)
-            && !cacheControl.contains("no-cache") && !cacheControl.contains("no-store")
+        return !fromLMS || !(cacheControl.contains("no-cache") || cacheControl.contains("no-store"))
     }
 
     /// Rows waiting for `url` (tests).

@@ -145,8 +145,11 @@ struct CoverRequestTests {
     }
 
     /// All rows ask at once, as when the list appears.
-    private func load(_ urls: [URL]) async -> [UIImage?] {
-        let rows = urls.map { url in Task { await SharedImageFetch.image(for: url) } }
+    /// `lms`: the server that is the app's LMS server; nil: the one in settings.
+    private func load(_ urls: [URL], lms: CoverServer? = nil) async -> [UIImage?] {
+        let server = lms.map { ArtworkRequest.Server(useHTTPS: false, host: "127.0.0.1", port: $0.port, authHeader: nil) }
+            ?? ArtworkRequest.Server()
+        let rows = urls.map { url in Task { await SharedImageFetch.image(for: url, server: server) } }
         var images: [UIImage?] = []
         for row in rows { images.append(await row.value) }
         return images
@@ -197,9 +200,20 @@ struct CoverRequestTests {
         let server = try CoverServer(cacheControl: "no-cache")
         defer { server.stop() }
         let urls = coverURLs([["id": 1, "title": "a", "coverid": "\(album)c1"]], on: server)
-        #expect(await load(urls) != [nil])
-        #expect(await load(urls) != [nil])
+        #expect(await load(urls, lms: server) != [nil])
+        #expect(await load(urls, lms: server) != [nil])
         #expect(server.paths.count == 2)
+    }
+
+    /// A picture from another host (a radio logo) that says no-cache is kept:
+    /// its row does not show the placeholder each time it scrolls back.
+    @Test func aNoCachePictureFromAnotherHostIsRemembered() async throws {
+        let server = try CoverServer(cacheControl: "no-cache")
+        defer { server.stop() }
+        let urls = [try #require(URL(string: "http://127.0.0.1:\(server.port)/logos/\(album).png"))]
+        #expect(await load(urls) != [nil])
+        #expect(await load(urls) != [nil])
+        #expect(server.paths.count == 1)
     }
 
     @Test func anErrorReplyWithAPictureIsNotRemembered() async throws {
@@ -207,7 +221,8 @@ struct CoverRequestTests {
         let server = try CoverServer(status: 404, cacheControl: "max-age=0")
         defer { server.stop() }
         let urls = coverURLs([["id": 1, "title": "a", "coverid": "\(album)d1"]], on: server)
-        _ = await load(urls)
+        // From the LMS server and from another host alike.
+        _ = await load(urls, lms: server)
         _ = await load(urls)
         #expect(server.paths.count == 2)
     }
