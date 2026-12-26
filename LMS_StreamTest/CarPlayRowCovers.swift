@@ -54,14 +54,16 @@ final class CarPlayRowCovers {
         cancel()
         list = template
 
+        // The cap goes by a row's place on its page (in its section), cover or not.
         let sections = (template as? CPListTemplate)?.sections ?? []
-        let covered = sections.flatMap { $0.items }.compactMap { row -> (item: CPListItem, cover: CarPlayRowCover)? in
+        let placed = sections.flatMap { $0.items.enumerated() }.compactMap { place, row -> (place: Int, item: CPListItem, cover: CarPlayRowCover)? in
             guard let item = row as? CPListItem, let cover = item.userInfo as? CarPlayRowCover else { return nil }
-            return (item, cover)
+            return (place, item, cover)
         }
+        let covered = placed.map { (item: $0.item, cover: $0.cover) }
         // Rows that share a cover share the download, also those past the cap.
-        for (index, (_, cover)) in covered.enumerated()
-        where (index < Self.rowsPerPage || cover.ignoresCap) && cover.image == nil && !waiting.contains(cover.url) {
+        for (place, _, cover) in placed
+        where (place < Self.rowsPerPage || cover.ignoresCap) && cover.image == nil && !waiting.contains(cover.url) {
             waiting.append(cover.url)
         }
         rows = Dictionary(grouping: covered.filter { $0.cover.image == nil }, by: { $0.cover.url })
@@ -92,6 +94,8 @@ final class CarPlayRowCovers {
             running[url] = fetch(url) { [weak self] image in
                 guard let self = self, generation == self.generation else { return }
                 self.running[url] = nil
+                // The list is gone and its "did disappear" never came: stop here.
+                guard self.list != nil else { return self.cancel() }
                 if let image = image {
                     for (item, cover) in self.rows[url] ?? [] {
                         cover.image = image

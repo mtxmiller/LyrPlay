@@ -109,6 +109,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
     /// Loads the covers of the list on screen; rows never wait for them.
     private lazy var rowCovers = CarPlayRowCovers { [weak self] url, completion in
+        self?.coverFetch(url, completion) ?? {}
+    }
+    /// Downloads one row cover. Tests replace it.
+    lazy var coverFetch: CarPlayRowCovers.Fetch = { [weak self] url, completion in
         let task = self?.fetchImage(url: url) { image in
             DispatchQueue.main.async { completion(image) }
         }
@@ -413,6 +417,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     self.pushesInFlight = max(0, self.pushesInFlight - 1)
                     if !success {
                         self.rowCovers.stop(template)
+                        // The push took the covers from the list still on screen.
+                        if let shown = self.interfaceController?.topTemplate {
+                            self.rowCovers.load(shown)
+                        }
                         os_log(.error, log: self.logger, "❌ %{public}s push failed: %{public}s",
                                String(describing: type(of: template)), error?.localizedDescription ?? "no error")
                     }
@@ -733,7 +741,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
     
-    private func displayUpNextQueue(from status: [String: Any]) {
+    func displayUpNextQueue(from status: [String: Any]) {
         // Get playlist info
         let currentIndex = status["playlist_cur_index"] as? Int ?? 0
         let totalTracks = status["playlist_tracks"] as? Int ?? 0
@@ -1190,7 +1198,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// or the folder name when drilling. Folders get a disclosure chevron and
     /// drill; everything else plays on tap. Artwork loads async and fills rows
     /// in after the push (capped — see below).
-    private func displayFavorites(_ favorites: [FavoriteItem], title: String = "Favorites", from: CPTemplate? = nil) {
+    func displayFavorites(_ favorites: [FavoriteItem], title: String = "Favorites", from: CPTemplate? = nil) {
         // Empty list: show an explicit row, not a blank template.
         guard !favorites.isEmpty else {
             let emptyItem = CPListItem(

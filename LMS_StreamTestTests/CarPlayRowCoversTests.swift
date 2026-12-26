@@ -70,8 +70,32 @@ final class CarPlayRowCoversTests: XCTestCase {
     }
 
     func testOnlyTheFirstRowsOfAPage() {
-        covers.load(list((0..<40).map { "\($0)" }))
-        XCTAssertEqual(answerAll(), CarPlayRowCovers.rowsPerPage)
+        let page = list((0..<40).map { "\($0)" })
+        covers.load(page)
+        withExtendedLifetime(page) {
+            XCTAssertEqual(answerAll(), CarPlayRowCovers.rowsPerPage)
+        }
+    }
+
+    func testTheCapGoesByPlaceOnThePage() {
+        // Favorites: 16 without an icon, then 16 with one. None is among the first rows.
+        let ids: [String?] = Array(repeating: nil, count: CarPlayRowCovers.rowsPerPage) + (0..<16).map { "\($0)" }
+        covers.load(list(ids))
+        XCTAssertEqual(asked, [])
+    }
+
+    func testAListThatIsGoneStopsItsCovers() {
+        // Its "did disappear" never came.
+        weak var gone: CPListTemplate?
+        autoreleasepool {
+            let page = list(["a", "b", "c", "d", "e"])
+            gone = page
+            covers.load(page)
+        }
+        XCTAssertNil(gone)
+        answer("a")
+        XCTAssertEqual(asked, ["a", "b", "c"])
+        XCTAssertEqual(cancelled.sorted(), ["b", "c"])
     }
 
     func testAlbumListsLoadEveryRowFromTheTop() {
