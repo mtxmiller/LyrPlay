@@ -27,7 +27,6 @@ struct ContentView: View {
     @State private var webView: WKWebView?
     @State private var hasConnectionError = false
     @State private var hasShownError = false
-    @State private var previousActiveServer: SettingsManager.ServerType?
     @State private var coldLaunchRecoveryChecked = false
     // bd toz7: Material link restarts (see nudgeMaterial)
     @State private var slimProtoConnections = 0
@@ -500,40 +499,6 @@ struct ContentView: View {
                 } else {
                     print("❌ WebView is nil!")
                 }
-            }
-        }
-        .onReceive(settings.$currentActiveServer) { newServer in
-            // Track previous value and update at end of handler
-            defer { previousActiveServer = newServer }
-
-            // Skip first fire (initial subscription during view creation)
-            guard let previous = previousActiveServer else {
-                os_log(.debug, log: logger, "⏭️ Skipping initial currentActiveServer subscription (value: %{public}s)", newServer.displayName)
-                return
-            }
-
-            // Skip if server didn't actually change
-            guard previous != newServer else {
-                os_log(.debug, log: logger, "⏭️ Skipping - currentActiveServer unchanged (still: %{public}s)", newServer.displayName)
-                return
-            }
-
-            // Server actually changed - reconnect. The WebView loads the new server in
-            // updateUIView: this runs before the property has changed, so
-            // materialWebURL still names the old server here.
-            os_log(.info, log: logger, "🔄 Active server changed: %{public}s → %{public}s",
-                   previous.displayName, newServer.displayName)
-
-            // Update SlimProto connection to new server
-            slimProtoCoordinator.updateServerSettings(
-                host: settings.activeServerHost,
-                port: UInt16(settings.activeServerSlimProtoPort)
-            )
-
-            // Reconnect SlimProto to new server
-            Task {
-                await slimProtoCoordinator.restartConnection()
-                os_log(.info, log: logger, "✅ SlimProto reconnected to: %{public}s:%d", settings.activeServerHost, settings.activeServerSlimProtoPort)
             }
         }
     }

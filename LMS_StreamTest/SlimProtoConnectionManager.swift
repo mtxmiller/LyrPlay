@@ -683,6 +683,7 @@ class SlimProtoConnectionManager {
         os_log(.info, log: logger, "🔄 Resetting ALL reconnection tracking (attempts: %d, total failures: %d)", reconnectionAttempts, totalConsecutiveFailures)
         reconnectionAttempts = 0
         totalConsecutiveFailures = 0
+        cancelScheduledReconnection()   // the caller connects; a retry would count against the new server
     }
 
     // MARK: - Public Status
