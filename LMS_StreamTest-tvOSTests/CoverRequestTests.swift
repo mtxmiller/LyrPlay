@@ -138,7 +138,7 @@ struct CoverRequestTests {
     /// The cover URL of each row of a track list reply, as the list builds
     /// it, pointed at `server`.
     private func coverURLs(_ loop: [[String: Any]], on server: CoverServer) -> [URL] {
-        loop.compactMap(BuiltinTrackListView.parseTrack).compactMap { track in
+        loop.compactMap { BuiltinTrackListView.parseTrack($0, index: 0) }.compactMap { track in
             LMSArtworkURL.cover(coverID: track.coverID, fallbackID: track.id, settings: .shared)
                 .flatMap { URL(string: "http://127.0.0.1:\(server.port)\($0.path)") }
         }

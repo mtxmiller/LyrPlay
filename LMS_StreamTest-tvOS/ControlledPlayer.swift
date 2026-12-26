@@ -33,6 +33,9 @@ final class ControlledPlayer: ObservableObject {
     private var pollTimer: Timer?
     private var pollInFlight = false
     private var artworkKey: String?
+    private var artworkTask: Task<Void, Never>?
+    /// Wait before a failed cover is asked for again. Internal for tests.
+    var artworkRetryDelay: UInt64 = 10_000_000_000
     private var commandGeneration = 0
 
     private let settings = SettingsManager.shared
@@ -216,17 +219,20 @@ final class ControlledPlayer: ObservableObject {
         let key = url?.absoluteString
         guard key != artworkKey else { return }
         artworkKey = key
+        artworkTask?.cancel()
         guard let url else {
             artwork = nil
             return
         }
-        Task { [weak self] in
-            let request = ArtworkRequest(url: url)
-            guard let (data, _) = try? await request.session.data(for: request.request, delegate: request.redirectGuard),
-                  let image = UIImage(data: data) else { return }
-            await MainActor.run {
-                guard let self, self.artworkKey == key else { return }
-                self.artwork = image
+        artworkTask = Task { [weak self] in
+            while true {
+                let request = ArtworkRequest(url: url, timeout: 15)
+                let data = try? await request.session.data(for: request.request, delegate: request.redirectGuard).0
+                guard let self, !Task.isCancelled, self.artworkKey == key else { return }
+                // nil after a failure: the previous song's cover must not stay.
+                self.artwork = data.flatMap(UIImage.init(data:))
+                guard self.artwork == nil else { return }
+                try? await Task.sleep(nanoseconds: self.artworkRetryDelay)
             }
         }
     }

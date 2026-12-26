@@ -3,9 +3,8 @@ import os.log
 
 /// Library tab → Playlists sub-view.
 ///
-/// Fetches `["playlists", 0, 1000, "tags:su"]` (matches CarPlay's fetchPlaylists at
-/// CarPlaySceneDelegate.swift:698-708; tags s=name, u=url). Playlists are usually <100 even
-/// on large libraries; 1000 is a safe ceiling.
+/// Fetches `["playlists", start, 200, "tags:su"]` (tags s=name, u=url), a page at a
+/// time as the user scrolls near the end.
 ///
 /// Tap loads + plays the playlist via `playlistcontrol cmd:load playlist_id:N` (CarPlay
 /// pattern at CarPlaySceneDelegate.swift:338). User stays on Library per D6.
@@ -13,9 +12,7 @@ struct PlaylistsView: View {
     let coordinator: SlimProtoCoordinator
     @ObservedObject var settings: SettingsManager
 
-    @State private var playlists: [Playlist] = []
-    @State private var isLoading: Bool = false
-    @State private var hasFetched: Bool = false
+    @StateObject private var list: PagedList<Playlist>
     /// E1 revised: Select drills into the playlist's tracks. Stored as
     /// `BuiltinTrackListView.Source` so the destination view receives it
     /// directly; .album case is unused here, harmless.
@@ -23,19 +20,20 @@ struct PlaylistsView: View {
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "PlaylistsView")
 
+    init(coordinator: SlimProtoCoordinator, settings: SettingsManager) {
+        self.coordinator = coordinator
+        self.settings = settings
+        _list = StateObject(wrappedValue: PagedList(
+            runner: coordinator, command: ["playlists"], filters: ["tags:su"], loopKey: "playlists_loop", pageSize: 200
+        ) { rows, _ in Playlist.parseLoop(rows) })
+    }
+
     var body: some View {
-        Group {
-            if isLoading && !hasFetched {
-                ProgressView()
-                    .scaleEffect(2.0)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if playlists.isEmpty && hasFetched {
-                emptyState
-            } else {
-                listView
-            }
+        PagedListContent(list: list) {
+            emptyState
+        } rows: {
+            listView
         }
-        .onAppear { if !hasFetched { fetch() } }
         .navigationDestination(item: $selectedDrill) { source in
             BuiltinTrackListView(
                 source: source,
@@ -67,7 +65,7 @@ struct PlaylistsView: View {
     private var listView: some View {
         // Identity by playlist.id: stable, no dupes possible (LMS playlist names are unique).
         TVList {
-            ForEach(playlists, id: \.id) { playlist in
+            ForEach(Array(list.items.enumerated()), id: \.element.id) { index, playlist in
                 Button {
                     // E1 revised: Select drills into the playlist's tracks
                     // so the user can start from a song.
@@ -83,6 +81,7 @@ struct PlaylistsView: View {
                 .buttonStyle(.plain)
                 .contextMenu { playlistContextMenu(for: playlist) }
                 .tvListRow()
+                .onAppear { list.loadMoreIfNeeded(at: index) }
             }
         }
     }
@@ -111,33 +110,6 @@ struct PlaylistsView: View {
     private func secondaryText(for playlist: Playlist) -> String? {
         let display = playlist.trackCountDisplay
         return display.isEmpty ? nil : display
-    }
-
-    // MARK: - Fetch
-
-    private func fetch() {
-        isLoading = true
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": ["", ["playlists", 0, 1000, "tags:su"]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { response in
-            DispatchQueue.main.async {
-                isLoading = false
-                hasFetched = true
-                guard let result = response["result"] as? [String: Any] else {
-                    os_log(.error, log: logger, "❌ Playlists fetch: invalid response")
-                    return
-                }
-                if let loop = result["playlists_loop"] as? [[String: Any]] {
-                    playlists = Playlist.parseLoop(loop)
-                } else {
-                    playlists = []
-                }
-                os_log(.info, log: logger, "✅ Playlists: %d items", playlists.count)
-            }
-        }
     }
 
     // MARK: - Whole-playlist actions (press-and-hold menu only)

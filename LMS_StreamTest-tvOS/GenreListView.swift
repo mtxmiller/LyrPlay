@@ -1,37 +1,33 @@
 import SwiftUI
-import os.log
 
 /// Alphabetical genre list — used by the Library tab's fallback path
 /// (Material absent). Tap a genre → push `AlbumListView(sort: .byGenre)`
 /// which lists albums tagged with that genre.
 ///
-/// Fetches `["genres", 0, 200]` — small list per LMS server (typical ~50-150).
+/// Pages in 200 at a time as the user scrolls near the end.
 struct GenreListView: View {
     let coordinator: SlimProtoCoordinator
     @ObservedObject var settings: SettingsManager
 
-    @State private var genres: [Genre] = []
-    @State private var isLoading: Bool = false
-    @State private var hasFetched: Bool = false
+    @StateObject private var list: PagedList<Genre>
     @State private var selectedGenre: Genre? = nil
 
-    private let logger = OSLog(subsystem: "com.lmsstream", category: "GenreListView")
+    init(coordinator: SlimProtoCoordinator, settings: SettingsManager) {
+        self.coordinator = coordinator
+        self.settings = settings
+        _list = StateObject(wrappedValue: PagedList(
+            runner: coordinator, command: ["genres"], loopKey: "genres_loop", pageSize: 200
+        ) { rows, _ in Genre.parseLoop(rows) })
+    }
 
     var body: some View {
-        Group {
-            if isLoading && !hasFetched {
-                ProgressView()
-                    .scaleEffect(2.0)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if genres.isEmpty && hasFetched {
-                emptyState
-            } else {
-                listView
-            }
+        PagedListContent(list: list) {
+            emptyState
+        } rows: {
+            listView
         }
         // No navigationTitle — on a tvOS List root it renders as a large
         // title floating over the scrolled rows (same as BuiltinTrackListView).
-        .onAppear { if !hasFetched { fetch() } }
         .navigationDestination(item: $selectedGenre) { genre in
             AlbumListView(
                 coordinator: coordinator,
@@ -58,7 +54,7 @@ struct GenreListView: View {
 
     private var listView: some View {
         TVList {
-            ForEach(genres, id: \.id) { genre in
+            ForEach(Array(list.items.enumerated()), id: \.element.id) { index, genre in
                 Button {
                     selectedGenre = genre
                 } label: {
@@ -71,33 +67,7 @@ struct GenreListView: View {
                 }
                 .buttonStyle(.plain)
                 .tvListRow()
-            }
-        }
-    }
-
-    // MARK: - Fetch
-
-    private func fetch() {
-        isLoading = true
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": ["", ["genres", 0, 200]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { response in
-            DispatchQueue.main.async {
-                isLoading = false
-                hasFetched = true
-                guard let result = response["result"] as? [String: Any] else {
-                    os_log(.error, log: logger, "❌ Genres fetch: invalid response")
-                    return
-                }
-                if let loop = result["genres_loop"] as? [[String: Any]] {
-                    genres = Genre.parseLoop(loop)
-                } else {
-                    genres = []
-                }
-                os_log(.info, log: logger, "✅ Genres: %d items", genres.count)
+                .onAppear { list.loadMoreIfNeeded(at: index) }
             }
         }
     }

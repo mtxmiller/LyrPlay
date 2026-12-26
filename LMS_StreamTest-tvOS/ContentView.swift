@@ -66,13 +66,7 @@ struct ContentView: View {
                 // Attached at TabView level so it catches the press regardless of which
                 // tab/sub-view has focus. Both this and MPRC route to sendLockScreenCommand.
                 // With another player chosen (bd 9dtq) the press controls it.
-                .onPlayPauseCommand {
-                    if ControlledPlayer.shared.isRemote {
-                        ControlledPlayer.shared.togglePlayPause()
-                    } else {
-                        coordinator.toggleLockScreenPlayPause()
-                    }
-                }
+                .playPauseTogglesChosenPlayer(coordinator)
             } else {
                 connectingView
             }
@@ -312,6 +306,21 @@ struct ContentView: View {
         center.previousTrackCommand.removeTarget(nil)
         center.changePlaybackPositionCommand.removeTarget(nil)
         remoteCommandsRegistered = false
+    }
+}
+
+extension View {
+    /// Siri Remote Play/Pause for the player chosen in the picker. A
+    /// fullScreenCover and a `.searchable` screen do not pass the press on to
+    /// the TabView, so each needs this itself.
+    func playPauseTogglesChosenPlayer(_ coordinator: SlimProtoCoordinator) -> some View {
+        onPlayPauseCommand {
+            if ControlledPlayer.shared.isRemote {
+                ControlledPlayer.shared.togglePlayPause()
+            } else {
+                coordinator.toggleLockScreenPlayPause()
+            }
+        }
     }
 }
 

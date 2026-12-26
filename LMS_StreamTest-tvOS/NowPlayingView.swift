@@ -90,6 +90,7 @@ struct NowPlayingView: View {
                            nowPlaying: nowPlaying)
                 .ignoresSafeArea()
                 .onExitCommand { showVisualizer = false }
+                .playPauseTogglesChosenPlayer(coordinator)
         }
         // Queue is presented as fullScreenCover (not NavigationStack push) so it doesn't
         // interact with the TabView's tab-strip auto-hide-on-push behavior. Wrap in
@@ -194,6 +195,7 @@ struct NowPlayingView: View {
             .fullScreenCover(isPresented: $showPlayerPicker) {
                 PlayerPickerView(controlled: controlled) { showPlayerPicker = false }
                     .onExitCommand { showPlayerPicker = false }
+                    .playPauseTogglesChosenPlayer(coordinator)
             }
 
             Spacer(minLength: 24)

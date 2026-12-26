@@ -4882,18 +4882,18 @@ extension SlimProtoCoordinator {
 
     /// Toggle play/pause for SwiftUI HW handlers (.onPlayPauseCommand on tvOS).
     ///
-    /// Uses the synchronous `commandHandler.isPausedByLockScreen` flag rather than
-    /// `getCurrentInterpolatedTime().playing`. The latter is driven by server STAT
-    /// updates and lags the user's last action by one server roundtrip — fast HW
-    /// presses see stale state and send the wrong command, producing the
-    /// "press-twice-to-resume" bug on tvOS Search/Queue views (hardware-verified
-    /// 2026-05-07). The flag flips the moment we send pause/play locally.
+    /// Follows the audio engine: every pause stops it at once, whether it came
+    /// from here, from LMS or while offline. `commandHandler.isPausedByLockScreen`
+    /// only knows pauses sent from here, so it decides only while the engine
+    /// holds no song (a pause pressed before the song has started).
     func toggleLockScreenPlayPause() {
-        if commandHandler.isPausedByLockScreen {
-            sendLockScreenCommand("play")
-        } else {
-            sendLockScreenCommand("pause")
+        let playing: Bool
+        switch audioManager.getPlayerState() {
+        case "Playing", "Buffering": playing = true
+        case "Paused": playing = rebufferPausedByServer   // LMS refilling the buffer, not a pause
+        default: playing = !commandHandler.isPausedByLockScreen && getCurrentInterpolatedTime().playing
         }
+        sendLockScreenCommand(playing ? "pause" : "play")
     }
     
     /// Get current time for position saving
