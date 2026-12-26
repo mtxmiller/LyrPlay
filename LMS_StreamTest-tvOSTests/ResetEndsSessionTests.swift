@@ -832,8 +832,8 @@ final class SlimServer {
     private var connections: [NWConnection] = []
     private var received: [Data] = []
 
-    init() throws {
-        listener = try loopbackListener()
+    init(port: Int = 0) throws {
+        listener = try loopbackListener(port: port)
         listener.newConnectionHandler = { [weak self] connection in
             guard let self = self else { return }
             self.lock.lock()
@@ -852,6 +852,20 @@ final class SlimServer {
     var connectionCount: Int {
         lock.lock(); defer { lock.unlock() }
         return connections.count
+    }
+
+    /// How often the newest connection sent the STAT event `code`.
+    func statCount(_ code: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = received.last else { return 0 }
+        var count = 0
+        var rest = data[...]
+        while let found = rest.range(of: Data("STAT".utf8)) {
+            let event = rest[found.upperBound...].dropFirst(4).prefix(4)
+            if event.elementsEqual(code.utf8) { count += 1 }
+            rest = rest[found.upperBound...]
+        }
+        return count
     }
 
     /// The first 34 bytes a connection sent (a HELO up to its channel list), once they are in.
@@ -1074,8 +1088,8 @@ final class WebServer {
         connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
     }
 
-    static func silentWAV(seconds: Int) -> Data {
-        let rate: UInt32 = 44_100, channels: UInt16 = 2, bits: UInt16 = 16
+    static func silentWAV(seconds: Int, rate: UInt32 = 44_100) -> Data {
+        let channels: UInt16 = 2, bits: UInt16 = 16
         let dataSize = UInt32(seconds) * rate * UInt32(channels) * UInt32(bits / 8)
         func le<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
         var wav = Data("RIFF".utf8) + le(36 + dataSize) + Data("WAVEfmt ".utf8)
@@ -1092,9 +1106,11 @@ final class WebServer {
 /// app's connection to 127.0.0.1 then reaches that program, not the test's
 /// server: Tailscale's 49156 answered with a 401 and its 60640 did not
 /// answer at all, bd 92bz.43.)
-func loopbackListener() throws -> NWListener {
+/// `port` 0: any free one.
+func loopbackListener(port: Int = 0) throws -> NWListener {
     let parameters = NWParameters.tcp
-    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    parameters.allowLocalEndpointReuse = port != 0   // the listener before it has just closed
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: UInt16(port)) ?? .any)
     return try NWListener(using: parameters)
 }
 
