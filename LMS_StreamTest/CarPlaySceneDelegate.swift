@@ -4,7 +4,7 @@ import Combine
 import os.log
 
 @objc(CarPlaySceneDelegate)
-class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPNowPlayingTemplateObserver {
+class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPNowPlayingTemplateObserver, CPInterfaceControllerDelegate {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "CarPlay")
     var interfaceController: CPInterfaceController?
     private var browseTemplate: CPListTemplate?
@@ -107,6 +107,18 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
     private var refreshableLists: [RefreshableList] = []
 
+    /// Loads the covers of the list on screen; rows never wait for them.
+    private lazy var rowCovers = CarPlayRowCovers { [weak self] url, completion in
+        self?.coverFetch(url, completion) ?? {}
+    }
+    /// Downloads one row cover. Tests replace it.
+    lazy var coverFetch: CarPlayRowCovers.Fetch = { [weak self] url, completion in
+        let task = self?.fetchImage(url: url) { image in
+            DispatchQueue.main.async { completion(image) }
+        }
+        return { task?.cancel() }
+    }
+
 
     // MARK: - Services
 
@@ -116,6 +128,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         os_log(.info, log: logger, "🚗 CARPLAY WILL CONNECT")
 
         self.interfaceController = interfaceController
+        interfaceController.delegate = self  // tells rowCovers which list is on screen
         sceneSession += 1
         homeConnection.sceneChanged()
         let session = sceneSession
@@ -251,6 +264,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         trackChangeCancellable = nil
         sessionConfiguration = nil
         refreshableLists = []
+        rowCovers.cancel()
         hasLoadedData = false
         if let observer = homeServerObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -397,10 +411,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         switch action {
         case .push:
             pushesInFlight += 1
+            rowCovers.load(template)
             interfaceController.pushTemplate(template, animated: animated) { [weak self] success, error in
                 if let self = self {
                     self.pushesInFlight = max(0, self.pushesInFlight - 1)
                     if !success {
+                        self.rowCovers.stop(template)
+                        // The push took the covers from the list still on screen.
+                        if let shown = self.interfaceController?.topTemplate {
+                            self.rowCovers.load(shown)
+                        }
                         os_log(.error, log: self.logger, "❌ %{public}s push failed: %{public}s",
                                String(describing: type(of: template)), error?.localizedDescription ?? "no error")
                     }
@@ -470,6 +490,17 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         syncShuffleButtonWithServer()
         syncDSTMAvailability()
         syncFavoriteButtonWithServer()
+    }
+
+    // MARK: - CPInterfaceControllerDelegate
+
+    /// Back to a list whose covers were cut short: load the rest.
+    func templateDidAppear(_ aTemplate: CPTemplate, animated: Bool) {
+        rowCovers.load(aTemplate)
+    }
+
+    func templateDidDisappear(_ aTemplate: CPTemplate, animated: Bool) {
+        rowCovers.stop(aTemplate)
     }
 
     // MARK: - Scene Lifecycle
@@ -640,31 +671,29 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 }
 
                 listShown = true
-                self.loadArtworkForTracks(tracks) { [weak self] artworkCache in
-                    guard let self = self else { return }
-                    let items = tracks.map { track -> CPListItem in
-                        // Use coverID if available, otherwise use track ID as fallback (LMS App pattern)
-                        let artworkKey = track.artworkURL ?? track.id
-                        let item = CPListItem(
-                            text: track.title,
-                            detailText: track.detailText,
-                            image: artworkCache[artworkKey] ?? self.createMusicPlaceholderImage(),
-                            accessoryImage: nil,
-                            accessoryType: .disclosureIndicator
-                        )
-                        item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                            // Use the playlist index from LMS, not the array index
-                            if let playlistIndex = track.playlistIndex {
-                                self?.playPlaylistTrack(playlist: playlist, trackIndex: playlistIndex, track: track)
-                            } else {
-                                os_log(.error, log: self?.logger ?? OSLog.default, "❌ Track missing playlist index")
-                            }
-                            completion()
+                let placeholder = self.createMusicPlaceholderImage()
+                let items = tracks.map { track -> CPListItem in
+                    let item = CPListItem(
+                        text: track.title,
+                        detailText: track.detailText,
+                        image: placeholder,
+                        accessoryImage: nil,
+                        accessoryType: .disclosureIndicator
+                    )
+                    // Use coverID if available, otherwise use track ID as fallback (LMS App pattern)
+                    item.userInfo = self.rowCover(coverID: track.artworkURL ?? track.id)
+                    item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
+                        // Use the playlist index from LMS, not the array index
+                        if let playlistIndex = track.playlistIndex {
+                            self?.playPlaylistTrack(playlist: playlist, trackIndex: playlistIndex, track: track)
+                        } else {
+                            os_log(.error, log: self?.logger ?? OSLog.default, "❌ Track missing playlist index")
                         }
-                        return item
+                        completion()
                     }
-                    done(items, total)
+                    return item
                 }
+                done(items, total)
             }
         }
     }
@@ -712,7 +741,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
     
-    private func displayUpNextQueue(from status: [String: Any]) {
+    func displayUpNextQueue(from status: [String: Any]) {
         // Get playlist info
         let currentIndex = status["playlist_cur_index"] as? Int ?? 0
         let totalTracks = status["playlist_tracks"] as? Int ?? 0
@@ -756,104 +785,70 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             }
         }
 
-        // Load artwork using coverID if available, otherwise track ID as fallback (LMS App pattern)
-        var uniqueArtworkIDs = Set<String>()
+        let placeholder = createMusicPlaceholderImage()
+        var queueItems: [CPListItem] = []
+
         for trackData in trackDataArray {
-            if let artworkID = trackData.coverID ?? trackData.trackID {
-                uniqueArtworkIDs.insert(artworkID)
+            var detailText = trackData.artist ?? ""
+            if let dur = trackData.duration, dur > 0 {
+                let minutes = Int(dur) / 60
+                let seconds = Int(dur) % 60
+                let timeStr = String(format: "%d:%02d", minutes, seconds)
+                detailText = trackData.artist != nil ? "\(trackData.artist!) • \(timeStr)" : timeStr
             }
+
+            let displayText = trackData.isCurrentTrack ? "▶︎ \(trackData.title)" : trackData.title
+
+            let item = CPListItem(
+                text: displayText,
+                detailText: detailText,
+                image: placeholder,
+                accessoryImage: nil,
+                accessoryType: trackData.isCurrentTrack ? .none : .disclosureIndicator
+            )
+            // Use coverID if available, otherwise track ID as fallback (LMS App pattern)
+            item.userInfo = rowCover(coverID: trackData.coverID ?? trackData.trackID)
+
+            // Add handler for non-current tracks to allow jumping
+            if !trackData.isCurrentTrack, let trackIndex = trackData.playlistIndex {
+                item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
+                    self?.jumpToTrack(trackIndex)
+                    completion()
+                }
+            }
+
+            queueItems.append(item)
         }
 
-        var artworkCache: [String: UIImage] = [:]
-        let group = DispatchGroup()
-        let cacheLock = NSLock()
-
-        for artworkID in uniqueArtworkIDs {
-            group.enter()
-            loadArtwork(coverID: artworkID) { image in
-                if let image = image {
-                    cacheLock.lock()
-                    artworkCache[artworkID] = image
-                    cacheLock.unlock()
-                }
-                group.leave()
-            }
+        // Show message if no tracks
+        if queueItems.isEmpty {
+            let emptyItem = CPListItem(
+                text: "No Tracks",
+                detailText: "Queue is empty",
+                image: nil,
+                accessoryImage: nil,
+                accessoryType: .none
+            )
+            queueItems.append(emptyItem)
         }
 
-        // Wait for artwork to load (2s timeout for faster playlist/album view display)
-        DispatchQueue.global().async {
-            _ = group.wait(timeout: .now() + 2.0)
+        let upNextTemplate = CPListTemplate(
+            title: "Up Next (\(currentIndex + 1)/\(totalTracks))",
+            sections: [CPListSection(items: queueItems)]
+        )
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
+        self.upNextTemplate = upNextTemplate
 
-                var queueItems: [CPListItem] = []
-
-                for trackData in trackDataArray {
-                    var detailText = trackData.artist ?? ""
-                    if let dur = trackData.duration, dur > 0 {
-                        let minutes = Int(dur) / 60
-                        let seconds = Int(dur) % 60
-                        let timeStr = String(format: "%d:%02d", minutes, seconds)
-                        detailText = trackData.artist != nil ? "\(trackData.artist!) • \(timeStr)" : timeStr
-                    }
-
-                    let displayText = trackData.isCurrentTrack ? "▶︎ \(trackData.title)" : trackData.title
-
-                    // Use coverID if available, otherwise track ID as fallback
-                    let artworkKey = trackData.coverID ?? trackData.trackID
-                    let artwork = artworkKey != nil ? artworkCache[artworkKey!] : nil
-
-                    let item = CPListItem(
-                        text: displayText,
-                        detailText: detailText,
-                        image: artwork ?? createMusicPlaceholderImage(),
-                        accessoryImage: nil,
-                        accessoryType: trackData.isCurrentTrack ? .none : .disclosureIndicator
-                    )
-
-                    // Add handler for non-current tracks to allow jumping
-                    if !trackData.isCurrentTrack, let trackIndex = trackData.playlistIndex {
-                        item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                            self?.jumpToTrack(trackIndex)
-                            completion()
-                        }
-                    }
-
-                    queueItems.append(item)
-                }
-
-                // Show message if no tracks
-                if queueItems.isEmpty {
-                    let emptyItem = CPListItem(
-                        text: "No Tracks",
-                        detailText: "Queue is empty",
-                        image: nil,
-                        accessoryImage: nil,
-                        accessoryType: .none
-                    )
-                    queueItems.append(emptyItem)
-                }
-
-                let upNextTemplate = CPListTemplate(
-                    title: "Up Next (\(currentIndex + 1)/\(totalTracks))",
-                    sections: [CPListSection(items: queueItems)]
-                )
-
-                self.upNextTemplate = upNextTemplate
-
-                // Pop back to Now Playing first, then push fresh Up Next
-                // Prevents stacking multiple Up Next templates on repeated taps
-                self.interfaceController?.popToRootTemplate(animated: false) { [weak self] _, _ in
-                    guard let self = self else { return }
-                    let nowPlaying = CPNowPlayingTemplate.shared
-                    self.pushTemplateSafely(nowPlaying, animated: false) { _, _ in
-                        self.pushTemplateSafely(upNextTemplate, animated: true)
-                    }
-                }
-                os_log(.info, log: self.logger, "✅ Displayed Up Next queue with %d tracks", queueItems.count)
+        // Pop back to Now Playing first, then push fresh Up Next
+        // Prevents stacking multiple Up Next templates on repeated taps
+        self.interfaceController?.popToRootTemplate(animated: false) { [weak self] _, _ in
+            guard let self = self else { return }
+            let nowPlaying = CPNowPlayingTemplate.shared
+            self.pushTemplateSafely(nowPlaying, animated: false) { _, _ in
+                self.pushTemplateSafely(upNextTemplate, animated: true)
             }
         }
+        os_log(.info, log: self.logger, "✅ Displayed Up Next queue with %d tracks", queueItems.count)
     }
     
     private func skipToNext() {
@@ -1064,37 +1059,30 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     // MARK: - Artwork Loading
 
     /// Shared image fetch core: 3s timeout + optional HTTP Basic auth header.
-    /// Callers build the URL (coverID thumbnail via `loadArtwork`, favorite icon
+    /// Callers build the URL (coverID thumbnail via `rowCover`, favorite icon
     /// via `favoriteArtworkURL`, …). BASS callbacks aside, this runs on a
     /// URLSession queue; callers marshal `completion` to main as needed.
-    private func fetchImage(url: URL, completion: @escaping (UIImage?) -> Void) {
+    private func fetchImage(url: URL, completion: @escaping (UIImage?) -> Void) -> URLSessionDataTask {
         // The LMS login goes to the active server only (bd 92bz.1): favorite
         // icons can be absolute URLs on other hosts.
-        ArtworkRequest(url: url, timeout: 3.0).dataTask { data, _, _ in
+        let task = ArtworkRequest(url: url, timeout: 3.0).dataTask { data, _, _ in
             if let data = data, let image = UIImage(data: data) {
                 completion(image)
             } else {
                 completion(nil)
             }
-        }.resume()
+        }
+        task.resume()
+        return task
     }
 
-    private func loadArtwork(coverID: String?, completion: @escaping (UIImage?) -> Void) {
-        guard let coverID = coverID, !coverID.isEmpty else {
-            completion(nil)
-            return
-        }
-
-        let settings = SettingsManager.shared
+    /// The cover of a list row, for `CPListItem.userInfo`; `rowCovers` loads it
+    /// once the list shows. nil: the row keeps its placeholder.
+    private func rowCover(coverID: String?, ignoresCap: Bool = false) -> CarPlayRowCover? {
+        guard let coverID = coverID, !coverID.isEmpty else { return nil }
         // Request 200x200 thumbnail for CarPlay list views — full-res is too slow
-        let urlString = settings.buildURLString(path: "/music/\(coverID)/cover_200x200_o.jpg")
-
-        guard let url = URL(string: urlString) else {
-            completion(nil)
-            return
-        }
-
-        fetchImage(url: url, completion: completion)
+        let urlString = SettingsManager.shared.buildURLString(path: "/music/\(coverID)/cover_200x200_o.jpg")
+        return URL(string: urlString).map { CarPlayRowCover(url: $0, ignoresCap: ignoresCap) }
     }
 
     /// Resolve a favorite's `icon`/`image` string into a loadable artwork URL.
@@ -1146,44 +1134,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             components.path = prefixed
         }
         return components.url
-    }
-
-    private func loadArtworkForTracks(_ tracks: [PlaylistTrack], completion: @escaping ([String: UIImage]) -> Void) {
-        let group = DispatchGroup()
-        var artworkCache: [String: UIImage] = [:]
-        let cacheLock = NSLock()
-
-        // Only load artwork for first 16 tracks to improve performance
-        // CarPlay doesn't support lazy loading on scroll, so we load a limited set upfront
-        let tracksToLoad = tracks.prefix(16)
-
-        // Build list of unique IDs to fetch artwork for
-        // Use coverID if available, otherwise use track ID as fallback (LMS App pattern)
-        var uniqueArtworkIDs = Set<String>()
-        for track in tracksToLoad {
-            let artworkID = track.artworkURL ?? track.id
-            uniqueArtworkIDs.insert(artworkID)
-        }
-
-        for artworkID in uniqueArtworkIDs {
-            group.enter()
-            loadArtwork(coverID: artworkID) { image in
-                if let image = image {
-                    cacheLock.lock()
-                    artworkCache[artworkID] = image
-                    cacheLock.unlock()
-                }
-                group.leave()
-            }
-        }
-
-        // Wait for images to load (3s timeout for playlist/album view display)
-        DispatchQueue.global().async {
-            _ = group.wait(timeout: .now() + 3.0)
-            DispatchQueue.main.async {
-                completion(artworkCache)
-            }
-        }
     }
 
     // MARK: - Favorites (GH#92)
@@ -1248,7 +1198,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// or the folder name when drilling. Folders get a disclosure chevron and
     /// drill; everything else plays on tap. Artwork loads async and fills rows
     /// in after the push (capped — see below).
-    private func displayFavorites(_ favorites: [FavoriteItem], title: String = "Favorites", from: CPTemplate? = nil) {
+    func displayFavorites(_ favorites: [FavoriteItem], title: String = "Favorites", from: CPTemplate? = nil) {
         // Empty list: show an explicit row, not a blank template.
         guard !favorites.isEmpty else {
             let emptyItem = CPListItem(
@@ -1274,6 +1224,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             guard let self = self else { return }
             let page = Array(ordered.dropFirst(offset).prefix(limit))
 
+            let settings = SettingsManager.shared
             let placeholder = self.createMusicPlaceholderImage()
             let favoriteItems = page.map { favorite -> CPListItem in
                 let item = CPListItem(
@@ -1283,6 +1234,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     accessoryImage: nil,
                     accessoryType: favorite.isFolder ? .disclosureIndicator : .none
                 )
+                item.userInfo = CarPlaySceneDelegate.favoriteArtworkURL(
+                    from: favorite.icon,
+                    host: settings.activeServerHost,
+                    port: settings.activeServerWebPort,
+                    useHTTPS: settings.activeServerWebUseHTTPS
+                ).map { CarPlayRowCover(url: $0) }
                 item.handler = { [weak self] (_: CPSelectableListItem, completion: @escaping () -> Void) in
                     self?.handleFavoriteSelection(favorite)
                     completion()
@@ -1290,26 +1247,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 return item
             }
             done(favoriteItems, ordered.count)
-
-            // Load artwork async and fill each row in as it arrives (CPListItem.setImage
-            // updates a row already on-screen). CarPlay has no lazy-load-on-scroll, so
-            // cap at the first 16 rows of the page to bound concurrent fetches (matches
-            // loadArtworkForTracks). Rows beyond 16 keep the placeholder.
-            let settings = SettingsManager.shared
-            for (index, favorite) in page.prefix(16).enumerated() {
-                guard let url = CarPlaySceneDelegate.favoriteArtworkURL(
-                    from: favorite.icon,
-                    host: settings.activeServerHost,
-                    port: settings.activeServerWebPort,
-                    useHTTPS: settings.activeServerWebUseHTTPS
-                ) else { continue }
-                self.fetchImage(url: url) { image in
-                    guard let image = image else { return }
-                    DispatchQueue.main.async {
-                        favoriteItems[index].setImage(image)
-                    }
-                }
-            }
         }
     }
 
@@ -2389,7 +2326,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         showPagedList(title: "Random Releases", emptyText: "No albums") { [weak self] _, limit, done in
             self?.fetchAlbumsPage(sort: "random", offset: 0, limit: limit) { albums, _ in
                 guard let self = self else { return }
-                self.albumListItems(albums) { items in done(items, items.count) }
+                let items = self.albumListItems(albums) { $0.artist }
+                done(items, items.count)
             }
         }
     }
@@ -2400,7 +2338,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         showPagedList(title: "New Music", emptyText: "No albums") { [weak self] offset, limit, done in
             self?.fetchAlbumsPage(sort: "new", offset: offset, limit: limit) { albums, total in
                 guard let self = self else { return }
-                self.albumListItems(albums) { items in done(items, total) }
+                done(self.albumListItems(albums) { $0.artist }, total)
             }
         }
     }
@@ -2409,25 +2347,27 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         showRandomAlbums()
     }
 
-    /// Album rows (cover, artist) that play the album when tapped.
-    private func albumListItems(_ albums: [Album], completion: @escaping ([CPListItem]) -> Void) {
-        loadArtworkForAlbums(albums) { [weak self] albumsWithArt in
-            guard let self = self else { return }
-            let items = albumsWithArt.map { album -> CPListItem in
-                let item = CPListItem(
-                    text: album.name,
-                    detailText: album.artist,
-                    image: album.artwork ?? self.createPlaceholderImage(),
-                    accessoryImage: nil,
-                    accessoryType: .disclosureIndicator
-                )
-                item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                    self?.playAlbum(album)
-                    completion()
-                }
-                return item
+    /// Album rows that open the album when tapped.
+    private func albumListItems(_ albums: [Album], detailText: (Album) -> String?) -> [CPListItem] {
+        let placeholder = createPlaceholderImage()
+        return albums.map { album -> CPListItem in
+            let item = CPListItem(
+                text: album.name,
+                detailText: detailText(album),
+                image: placeholder,
+                accessoryImage: nil,
+                accessoryType: .disclosureIndicator
+            )
+            // Use artwork_track_id for artwork URL (NOT album id!)
+            let cover = rowCover(coverID: album.artworkTrackId, ignoresCap: true)
+            item.userInfo = cover
+            item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
+                // The track list shows the album's cover until its rows have their own.
+                self?.playAlbum(Album(id: album.id, name: album.name, artist: album.artist,
+                                      artworkTrackId: album.artworkTrackId, artwork: cover?.image, year: album.year))
+                completion()
             }
-            completion(items)
+            return item
         }
     }
 
@@ -2532,24 +2472,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 guard let self = self else { return }
                 self.fetchArtistAlbums(artistId: artist.id, offset: offset, limit: limit) { [weak self] albums, total in
                     guard let self = self else { return }
-                    self.loadArtworkForAlbums(albums) { [weak self] albumsWithArt in
-                        guard let self = self else { return }
-                        let items = albumsWithArt.map { album -> CPListItem in
-                            let item = CPListItem(
-                                text: album.name,
-                                detailText: nil,
-                                image: album.artwork ?? self.createPlaceholderImage(),
-                                accessoryImage: nil,
-                                accessoryType: .disclosureIndicator
-                            )
-                            item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                                self?.playAlbum(album)
-                                completion()
-                            }
-                            return item
-                        }
-                        done(items, total)
-                    }
+                    done(self.albumListItems(albums) { _ in nil }, total)
                 }
             }
         }
@@ -2707,7 +2630,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     private func finishReload(_ template: CPListTemplate, sections: [CPListSection], limit: Int) {
+        // The old rows are gone: drop their covers, load the new rows' if shown
+        // (otherwise when the list is back on screen).
+        rowCovers.stop(template)
         template.updateSections(sections)
+        if interfaceController?.topTemplate === template {
+            rowCovers.load(template)
+        }
         guard let entry = refreshEntry(template) else { return }
         entry.builtLimit = limit
         entry.builtStyle = contentStyle
@@ -3481,45 +3410,42 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             // Already in album order (disc, then track) from fetchAlbumTracks.
             let page = Array(tracks.dropFirst(offset).prefix(limit))
 
-            self.loadArtworkForTracks(page) { [weak self] artworkCache in
-                let items = page.enumerated().map { pageIndex, track -> CPListItem in
-                    // Use coverID if available, otherwise use track ID as fallback
-                    let artworkKey = track.artworkURL ?? track.id
-                    let artwork = artworkCache[artworkKey]
-
-                    // Format detail text with track number if available
-                    var detailText = track.artist ?? album.artist
-                    if let trackNum = track.trackNumber {
-                        detailText = "Track \(trackNum) • \(detailText)"
-                    }
-
-                    // Format duration
-                    if let duration = track.duration, duration > 0 {
-                        let minutes = Int(duration) / 60
-                        let seconds = Int(duration) % 60
-                        let timeStr = String(format: "%d:%02d", minutes, seconds)
-                        detailText = "\(detailText) • \(timeStr)"
-                    }
-
-                    let item = CPListItem(
-                        text: track.title,
-                        detailText: detailText,
-                        image: artwork ?? album.artwork,  // Fall back to album artwork
-                        accessoryImage: nil,
-                        accessoryType: .disclosureIndicator
-                    )
-
-                    item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                        // The row's position in album order. Track numbers restart on
-                        // each disc, so trackNumber - 1 picked the wrong disc.
-                        let trackIndex = track.playlistIndex ?? (offset + pageIndex)
-                        self?.playAlbumTrack(album: album, trackIndex: trackIndex, track: track)
-                        completion()
-                    }
-                    return item
+            let placeholder = album.artwork ?? self.createMusicPlaceholderImage()
+            let items = page.enumerated().map { pageIndex, track -> CPListItem in
+                // Format detail text with track number if available
+                var detailText = track.artist ?? album.artist
+                if let trackNum = track.trackNumber {
+                    detailText = "Track \(trackNum) • \(detailText)"
                 }
-                done(items, tracks.count)
+
+                // Format duration
+                if let duration = track.duration, duration > 0 {
+                    let minutes = Int(duration) / 60
+                    let seconds = Int(duration) % 60
+                    let timeStr = String(format: "%d:%02d", minutes, seconds)
+                    detailText = "\(detailText) • \(timeStr)"
+                }
+
+                let item = CPListItem(
+                    text: track.title,
+                    detailText: detailText,
+                    image: placeholder,
+                    accessoryImage: nil,
+                    accessoryType: .disclosureIndicator
+                )
+                // Use coverID if available, otherwise use track ID as fallback
+                item.userInfo = self.rowCover(coverID: track.artworkURL ?? track.id)
+
+                item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
+                    // The row's position in album order. Track numbers restart on
+                    // each disc, so trackNumber - 1 picked the wrong disc.
+                    let trackIndex = track.playlistIndex ?? (offset + pageIndex)
+                    self?.playAlbumTrack(album: album, trackIndex: trackIndex, track: track)
+                    completion()
+                }
+                return item
             }
+            done(items, tracks.count)
         }
     }
 
