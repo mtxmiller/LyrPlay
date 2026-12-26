@@ -492,6 +492,9 @@ struct ContentView: View {
                 if let webView = webView, let newURL = URL(string: materialWebURL) {
                     print("🔄 WebView found, reloading...")
                     webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
+                    // This load is for the current server and login: updateUIView must
+                    // not follow it with a cached one (a login read after unlock).
+                    (webView.navigationDelegate as? WebView.Coordinator)?.requestedTarget = MaterialURL.target(of: newURL)
                     print("🔄 WebView reload requested")
                 } else {
                     print("❌ WebView is nil!")
@@ -514,15 +517,11 @@ struct ContentView: View {
                 return
             }
 
-            // Server actually changed - reload WebView and reconnect
-            os_log(.info, log: logger, "🔄 Active server changed: %{public}s → %{public}s - reloading WebView",
+            // Server actually changed - reconnect. The WebView loads the new server in
+            // updateUIView: this runs before the property has changed, so
+            // materialWebURL still names the old server here.
+            os_log(.info, log: logger, "🔄 Active server changed: %{public}s → %{public}s",
                    previous.displayName, newServer.displayName)
-
-            // Force WebView reload with new server URL
-            if let webView = webView, let newURL = URL(string: materialWebURL) {
-                webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
-                os_log(.info, log: logger, "✅ WebView reloaded for server switch to: %{public}s", settings.activeServerHost)
-            }
 
             // Update SlimProto connection to new server
             slimProtoCoordinator.updateServerSettings(
@@ -1450,9 +1449,27 @@ struct WebView: UIViewRepresentable {
             recalcWebViewLayout(uiView)
         }
 
-        // Check if host changed - reload if server switched
-        if let currentURL = uiView.url, currentURL.host != url.host {
-            uiView.load(Self.materialRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
+        // The server or its login changed (switch, failover, or edited): load it.
+        // Another server loads with the normal cache policy: WebKit revalidates the
+        // page as its cache headers say, and Material's files carry its version in
+        // their address, so an update is normally picked up. Another login on the
+        // same server ignores the cache (MaterialURL.Reload).
+        let coordinator = context.coordinator
+        let target = MaterialURL.target(of: url)
+        let reload = MaterialURL.reload(loaded: coordinator.requestedTarget, wanted: target)
+        if reload != .none {
+            coordinator.requestedTarget = target
+            os_log(.info, log: logger, "Server or login changed - loading Material from %{public}s", target.server)
+            // Behind the loading screen, as at launch: the old server's page is not
+            // left in use while this one loads, and the first-render watch
+            // (didCommit) has a loading screen to take down. Queued before any
+            // callback of this load; not set here, inside a view update.
+            DispatchQueue.main.async {
+                guard !coordinator.isDismantled else { return }
+                coordinator.parent.isLoading = true
+            }
+            uiView.load(Self.materialRequest(url: url, cachePolicy: reload == .ignoringCache
+                                             ? .reloadIgnoringLocalAndRemoteCacheData : .useProtocolCachePolicy))
         }
     }
     
@@ -1470,6 +1487,13 @@ struct WebView: UIViewRepresentable {
         /// value (including 0) always injects once. Prevents redundant JS on every
         /// updateUIView call (which SwiftUI fires for many unrelated reasons).
         var lastInjectedTopInset: CGFloat = -1
+        /// What Material was last asked to load (server and login). Not uiView.url:
+        /// WebKit rewrites that, so deciding loads by it could load forever.
+        var requestedTarget: MaterialURL.Target
+        /// The server of the page WebKit last committed; nil before the first.
+        /// It trails requestedTarget while a load is on its way, and stays behind
+        /// when that load never commits (content process ended, load failed).
+        var committedServer: String?
         /// Set by dismantleUIView: this web view is off screen for good (bd f9r0).
         var isDismantled = false
         private let logger = OSLog(subsystem: "com.lmsstream", category: "WebViewCoordinator")
@@ -1486,6 +1510,7 @@ struct WebView: UIViewRepresentable {
         
         init(_ parent: WebView) {
             self.parent = parent
+            self.requestedTarget = MaterialURL.target(of: parent.url)
             super.init()
             os_log(.info, log: logger, "Coordinator initialized")
         }
@@ -1569,6 +1594,7 @@ struct WebView: UIViewRepresentable {
             // instead, for seconds on a cold web view (bd 92bz.35). It now goes at
             // Material's first render, or after MaterialFirstRender.maxWait.
             os_log(.info, log: logger, "WebView committed - waiting for Material's first render")
+            committedServer = webView.url.map(MaterialURL.server(of:))
             firstRenderWatch += 1
             probeFirstRender(webView, watch: firstRenderWatch, committedAt: Date())
 
@@ -1684,8 +1710,12 @@ struct WebView: UIViewRepresentable {
             // bd f9r0: reload() does nothing for a view that never committed a page
             // (it returns nil), and an off-screen view must not raise the loading
             // screen at all: either left it up with nothing to take it down.
+            // The page it has may be the old server's: a switch's load that had not
+            // committed died with the process, and reload() would bring the old
+            // server's page back under a coordinator that thinks the new one is up.
             let recovery = ContentProcessRecovery.decide(dismantled: isDismantled,
-                                                         hasPage: webView.backForwardList.currentItem != nil)
+                                                         hasPage: webView.backForwardList.currentItem != nil,
+                                                         pageIsCurrentServer: committedServer == MaterialURL.server(of: parent.url))
             os_log(.error, log: logger, "WebView content process terminated by iOS - %{public}s",
                    String(describing: recovery))
             Breadcrumbs.note("webview content process ended -> \(recovery)")

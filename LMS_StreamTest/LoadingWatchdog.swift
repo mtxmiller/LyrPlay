@@ -48,11 +48,15 @@ enum ContentProcessRecovery: Equatable {
     case ignore
     /// It has a page: reload it.
     case reload
-    /// It never committed a page, so reload() would do nothing: load the URL.
+    /// It never committed a page (reload() would do nothing), or its page is
+    /// another server's: load the URL.
     case freshLoad
 
-    static func decide(dismantled: Bool, hasPage: Bool) -> ContentProcessRecovery {
+    /// `pageIsCurrentServer`: the page it has is from the server Settings name
+    /// now. Not so while a server switch's load has yet to commit: reload()
+    /// would bring the old server's page back, so load the URL then too.
+    static func decide(dismantled: Bool, hasPage: Bool, pageIsCurrentServer: Bool = true) -> ContentProcessRecovery {
         if dismantled { return .ignore }
-        return hasPage ? .reload : .freshLoad
+        return hasPage && pageIsCurrentServer ? .reload : .freshLoad
     }
 }
