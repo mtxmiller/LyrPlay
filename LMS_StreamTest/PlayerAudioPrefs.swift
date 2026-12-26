@@ -14,10 +14,10 @@ enum ReplayGainMode: Int, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .off: return "Off"
-        case .track: return "Track"
-        case .album: return "Album"
-        case .smart: return "Smart"
+        case .off: return String(localized: "Off")
+        case .track: return String(localized: "Track", comment: "ReplayGain mode")
+        case .album: return String(localized: "Album", comment: "ReplayGain mode")
+        case .smart: return String(localized: "Smart", comment: "ReplayGain mode")
         }
     }
 }
@@ -37,7 +37,7 @@ enum SignalPathStatus: Equatable {
             alterations.append("ReplayGain \(replayGain.displayName)")
         }
         if !fixedOutput {
-            alterations.append("Software volume")
+            alterations.append(String(localized: "Software volume"))
         }
         if !rateMatches { return .resampled(alterations) }
         // Unknown ReplayGain (server didn't answer) can't be claimed clean.

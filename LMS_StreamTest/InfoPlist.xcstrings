@@ -1,0 +1,76 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSLocalNetworkUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay verbindet sich im lokalen Netzwerk mit deinem Lyrion Music Server, um Musik zu streamen und die Wiedergabe zu steuern."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay needs to connect to your Lyrion Music Server on the local network to stream music and control playback."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay se connecte à votre Lyrion Music Server sur le réseau local pour diffuser la musique et contrôler la lecture."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay si connette al tuo Lyrion Music Server sulla rete locale per lo streaming della musica e il controllo della riproduzione."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay maakt via het lokale netwerk verbinding met je Lyrion Music Server om muziek te streamen en het afspelen te bedienen."
+          }
+        }
+      }
+    },
+    "NSSiriUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay verwendet Siri, um Musik von deinem Lyrion Music Server per Sprachbefehl wiederzugeben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay uses Siri to play music from your Lyrion Music Server with voice commands."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay utilise Siri pour lire la musique de votre Lyrion Music Server par commande vocale."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay usa Siri per riprodurre con comandi vocali la musica del tuo Lyrion Music Server."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LyrPlay gebruikt Siri om met spraakopdrachten muziek van je Lyrion Music Server af te spelen."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

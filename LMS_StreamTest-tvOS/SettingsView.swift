@@ -225,10 +225,10 @@ private struct AudioSettingsView: View {
         var lines = [
             status,
             "\(source)\(stream.signalPathSource)",
-            "→ \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
+            "→ \(output.deviceName) \(AudioPlayer.localizedSampleRateKHz(output.outputSampleRate)) kHz"
         ]
         if let mix = output.mixSampleRate {
-            lines.append(String(localized: "Mixed at \(AudioPlayer.formatSampleRateKHz(mix)) kHz"))
+            lines.append(String(localized: "Mixed at \(AudioPlayer.localizedSampleRateKHz(mix)) kHz"))
         }
         return lines
     }

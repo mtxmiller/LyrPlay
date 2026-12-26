@@ -40,36 +40,36 @@ class AppIconManager: ObservableObject {
         /// Display name shown in UI
         var displayName: String {
             switch self {
-            case .default: return "Default"
-            case .gradientShine: return "Gradient Shine"
-            case .hiFi: return "Hi-Fi"
-            case .monochrome: return "Monochrome"
-            case .neon: return "Neon"
-            case .outrun: return "Outrun" // Retro wave! 🌆
-            case .red: return "Red"
-            case .retrowave: return "Retrowave" // Retro wave! 🎵
-            case .reverseOut: return "Reverse Out"
-            case .white: return "White"
-            case .wordmarkWhite: return "Wordmark White"
-            case .wordmark: return "Wordmark"
+            case .default: return String(localized: "Default", comment: "App icon name")
+            case .gradientShine: return String(localized: "Gradient Shine", comment: "App icon name")
+            case .hiFi: return String(localized: "Hi-Fi", comment: "App icon name")
+            case .monochrome: return String(localized: "Monochrome", comment: "App icon name")
+            case .neon: return String(localized: "Neon", comment: "App icon name")
+            case .outrun: return String(localized: "Outrun", comment: "App icon name") // Retro wave! 🌆
+            case .red: return String(localized: "Red", comment: "App icon name")
+            case .retrowave: return String(localized: "Retrowave", comment: "App icon name") // Retro wave! 🎵
+            case .reverseOut: return String(localized: "Reverse Out", comment: "App icon name")
+            case .white: return String(localized: "White", comment: "App icon name")
+            case .wordmarkWhite: return String(localized: "Wordmark White", comment: "App icon name")
+            case .wordmark: return String(localized: "Wordmark", comment: "App icon name")
             }
         }
 
         /// Description for the icon
         var description: String {
             switch self {
-            case .default: return "Classic LyrPlay icon"
-            case .gradientShine: return "Glossy gradient design"
-            case .hiFi: return "Audiophile inspired"
-            case .monochrome: return "Minimalist single color"
-            case .neon: return "Vibrant neon glow"
-            case .outrun: return "80s synthwave aesthetic"
-            case .red: return "Bold red theme"
-            case .retrowave: return "Retro wave fantasy"
-            case .reverseOut: return "Dark mode optimized"
-            case .white: return "Clean white design"
-            case .wordmarkWhite: return "White with LyrPlay text"
-            case .wordmark: return "Full wordmark logo"
+            case .default: return String(localized: "Classic LyrPlay icon")
+            case .gradientShine: return String(localized: "Glossy gradient design")
+            case .hiFi: return String(localized: "Audiophile inspired")
+            case .monochrome: return String(localized: "Minimalist single color")
+            case .neon: return String(localized: "Vibrant neon glow")
+            case .outrun: return String(localized: "80s synthwave aesthetic")
+            case .red: return String(localized: "Bold red theme")
+            case .retrowave: return String(localized: "Retro wave fantasy")
+            case .reverseOut: return String(localized: "Dark mode optimized")
+            case .white: return String(localized: "Clean white design")
+            case .wordmarkWhite: return String(localized: "White with LyrPlay text")
+            case .wordmark: return String(localized: "Full wordmark logo")
             }
         }
 
@@ -109,7 +109,7 @@ class AppIconManager: ObservableObject {
             currentIcon = .default
         }
 
-        os_log(.debug, log: logger, "📱 Current icon: %{public}s", currentIcon.displayName)
+        os_log(.debug, log: logger, "📱 Current icon: %{public}s", currentIcon.rawValue)
     }
 
     // MARK: - Icon Switching
@@ -121,7 +121,7 @@ class AppIconManager: ObservableObject {
         // Check if Icon Pack is unlocked (except for default icon)
         let hasIconPack = await PurchaseManager.shared.hasIconPack
         if icon != .default && !hasIconPack {
-            os_log(.error, log: logger, "🔒 Icon Pack not purchased - cannot switch to %{public}s", icon.displayName)
+            os_log(.error, log: logger, "🔒 Icon Pack not purchased - cannot switch to %{public}s", icon.rawValue)
             throw AppIconError.iconPackNotPurchased
         }
 
@@ -143,7 +143,7 @@ class AppIconManager: ObservableObject {
             // Persist selection
             UserDefaults.standard.set(icon.rawValue, forKey: selectedIconKey)
 
-            os_log(.info, log: logger, "✅ Switched to icon: %{public}s", icon.displayName)
+            os_log(.info, log: logger, "✅ Switched to icon: %{public}s", icon.rawValue)
 
         } catch {
             os_log(.error, log: logger, "❌ Failed to switch icon: %{public}s", error.localizedDescription)
@@ -165,7 +165,7 @@ class AppIconManager: ObservableObject {
 
             do {
                 try await setIcon(savedIcon)
-                os_log(.info, log: logger, "🔄 Restored icon: %{public}s", savedIcon.displayName)
+                os_log(.info, log: logger, "🔄 Restored icon: %{public}s", savedIcon.rawValue)
             } catch {
                 os_log(.error, log: logger, "❌ Failed to restore icon: %{public}s", error.localizedDescription)
             }
@@ -183,11 +183,11 @@ enum AppIconError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .iconPackNotPurchased:
-            return "Icon Pack not purchased. Unlock premium icons for $2.99 to customize your app icon."
+            return String(localized: "Icon Pack not purchased. Unlock premium icons for $2.99 to customize your app icon.")
         case .notSupported:
-            return "Alternate app icons are not supported on this device."
+            return String(localized: "Alternate app icons are not supported on this device.")
         case .switchFailed(let error):
-            return "Failed to switch app icon: \(error.localizedDescription)"
+            return String(localized: "Failed to switch app icon: \(error.localizedDescription)")
         }
     }
 }

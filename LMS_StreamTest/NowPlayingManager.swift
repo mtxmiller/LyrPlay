@@ -13,7 +13,7 @@ class NowPlayingManager: ObservableObject {
 
     // MARK: - Track Metadata
     @Published private(set) var currentTrackTitle: String = "LyrPlay"
-    @Published private(set) var currentArtist: String = "Unknown Artist"
+    @Published private(set) var currentArtist: String = String(localized: "Unknown Artist")
     @Published private(set) var currentAlbum: String = "Lyrion Music Server"
     @Published private(set) var currentArtwork: UIImage?
     @Published private(set) var metadataDuration: TimeInterval = 0.0
@@ -574,7 +574,7 @@ class NowPlayingManager: ObservableObject {
 
         // Reset to defaults
         currentTrackTitle = "LyrPlay"
-        currentArtist = "Unknown Artist"
+        currentArtist = String(localized: "Unknown Artist")
         currentAlbum = "Lyrion Music Server"
         currentArtwork = nil
         currentArtworkItem = nil

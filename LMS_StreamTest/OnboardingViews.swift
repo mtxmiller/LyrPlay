@@ -20,10 +20,10 @@ struct OnboardingFlow: View {
 
         var title: String {
             switch self {
-            case .welcome: return "Welcome"
-            case .server: return "Your Server"
-            case .connectionTest: return "Connection"
-            case .player: return "Your Player"
+            case .welcome: return String(localized: "Welcome")
+            case .server: return String(localized: "Your Server")
+            case .connectionTest: return String(localized: "Connection")
+            case .player: return String(localized: "Your Player")
             }
         }
     }
@@ -89,33 +89,41 @@ private struct WelcomeStep: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 16)
+            // Scrolls when longer translations or larger text do not fit.
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 16)
 
-            VStack(spacing: 14) {
-                appIcon
-                Text("LyrPlay")
-                    .font(.largeTitle.bold())
-                Text("A player for your Lyrion Music Server, with the Material interface you already know.")
-                    .font(.body)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
+                        VStack(spacing: 14) {
+                            appIcon
+                            Text("LyrPlay")
+                                .font(.largeTitle.bold())
+                            Text("A player for your Lyrion Music Server, with the Material interface you already know.")
+                                .font(.body)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+
+                        Spacer(minLength: 28)
+
+                        VStack(alignment: .leading, spacing: 20) {
+                            feature("wifi", "Streams from your server",
+                                    "Your whole library, at home or away.")
+                            feature("waveform", "Lossless audio",
+                                    "FLAC, Opus, AAC and MP3, gapless, bit-perfect to a DAC.")
+                            feature("car.fill", "CarPlay, Siri and the lock screen",
+                                    "Control playback wherever you are.")
+                            feature("arrow.down.circle", "Keeps playing through dead spots",
+                                    "Saves the next songs so a tunnel does not stop the music.")
+                        }
+                        .padding(.horizontal, 8)
+
+                        Spacer(minLength: 28)
+                    }
+                    .frame(minHeight: geometry.size.height)
+                }
             }
-
-            Spacer(minLength: 28)
-
-            VStack(alignment: .leading, spacing: 20) {
-                feature("wifi", "Streams from your server",
-                        "Your whole library, at home or away.")
-                feature("waveform", "Lossless audio",
-                        "FLAC, Opus, AAC and MP3, gapless, bit-perfect to a DAC.")
-                feature("car.fill", "CarPlay, Siri and the lock screen",
-                        "Control playback wherever you are.")
-                feature("arrow.down.circle", "Keeps playing through dead spots",
-                        "Saves the next songs so a tunnel does not stop the music.")
-            }
-            .padding(.horizontal, 8)
-
-            Spacer(minLength: 28)
 
             Button(action: onNext) {
                 Text("Get Started")
@@ -146,7 +154,7 @@ private struct WelcomeStep: View {
         }
     }
 
-    private func feature(_ symbol: String, _ title: String, _ detail: String) -> some View {
+    private func feature(_ symbol: String, _ title: LocalizedStringKey, _ detail: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: 16) {
             Image(systemName: symbol)
                 .font(.title2)
@@ -307,7 +315,7 @@ private struct ServerStep: View {
         }
     }
 
-    private func portRow(_ label: String, placeholder: String, text: Binding<String>, id: String) -> some View {
+    private func portRow(_ label: LocalizedStringKey, placeholder: String, text: Binding<String>, id: String) -> some View {
         HStack {
             Text(label)
             Spacer()
@@ -361,14 +369,14 @@ private struct ServerStep: View {
 
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedHost.isEmpty {
-            errors.append("Enter the server address.")
+            errors.append(String(localized: "Enter the server address."))
         }
         guard let webPortInt = Int(webPort), (1...65535).contains(webPortInt) else {
-            errors.append("The web port must be a number from 1 to 65535.")
+            errors.append(String(localized: "The web port must be a number from 1 to 65535."))
             return
         }
         guard let slimPortInt = Int(slimProtoPort), (1...65535).contains(slimPortInt) else {
-            errors.append("The player port must be a number from 1 to 65535.")
+            errors.append(String(localized: "The player port must be a number from 1 to 65535."))
             return
         }
         guard errors.isEmpty else { return }
@@ -522,17 +530,17 @@ struct ConnectionTestView: View {
 
     private var headerTitle: String {
         switch testState {
-        case .testing: return "Checking the connection…"
-        case .success: return "Connected"
-        case .failure: return "Could Not Connect"
+        case .testing: return String(localized: "Checking the connection…")
+        case .success: return String(localized: "Connected")
+        case .failure: return String(localized: "Could Not Connect")
         }
     }
 
     private func runConnectionTest() {
         testState = .testing
         testDetails = [
-            TestDetail(name: "Web Interface (Port \(settings.serverWebPort))", status: .testing, message: "Testing..."),
-            TestDetail(name: "Stream Protocol (Port \(settings.serverSlimProtoPort))", status: .testing, message: "Testing...")
+            TestDetail(name: String(localized: "Web Interface (Port \(String(settings.serverWebPort)))"), status: .testing, message: String(localized: "Testing...")),
+            TestDetail(name: String(localized: "Stream Protocol (Port \(String(settings.serverSlimProtoPort)))"), status: .testing, message: String(localized: "Testing..."))
         ]
 
         Task {
@@ -561,27 +569,27 @@ struct ConnectionTestView: View {
     }
 
     private func updateTestDetails(for result: SettingsManager.ConnectionTestResult) {
-        let web = "Web Interface (Port \(settings.serverWebPort))"
-        let slim = "Stream Protocol (Port \(settings.serverSlimProtoPort))"
+        let web = String(localized: "Web Interface (Port \(String(settings.serverWebPort)))")
+        let slim = String(localized: "Stream Protocol (Port \(String(settings.serverSlimProtoPort)))")
         switch result {
         case .success:
             testDetails = [
-                TestDetail(name: web, status: .success, message: "Connected"),
-                TestDetail(name: slim, status: .success, message: "Connected")
+                TestDetail(name: web, status: .success, message: String(localized: "Connected")),
+                TestDetail(name: slim, status: .success, message: String(localized: "Connected"))
             ]
         case .webPortFailure:
             testDetails = [
-                TestDetail(name: web, status: .failure, message: "Failed"),
-                TestDetail(name: slim, status: .skipped, message: "Skipped")
+                TestDetail(name: web, status: .failure, message: String(localized: "Failed")),
+                TestDetail(name: slim, status: .skipped, message: String(localized: "Skipped"))
             ]
         case .unreachable(let error):
             testDetails = [
                 TestDetail(name: web, status: .failure, message: error),
-                TestDetail(name: slim, status: .skipped, message: "Skipped")
+                TestDetail(name: slim, status: .skipped, message: String(localized: "Skipped"))
             ]
         case .slimProtoPortFailure(let error):
             testDetails = [
-                TestDetail(name: web, status: .success, message: "Connected"),
+                TestDetail(name: web, status: .success, message: String(localized: "Connected")),
                 TestDetail(name: slim, status: .failure, message: error)
             ]
         case .invalidHost(let error):
@@ -591,8 +599,8 @@ struct ConnectionTestView: View {
             ]
         default:
             testDetails = [
-                TestDetail(name: web, status: .failure, message: "Failed"),
-                TestDetail(name: slim, status: .failure, message: "Failed")
+                TestDetail(name: web, status: .failure, message: String(localized: "Failed")),
+                TestDetail(name: slim, status: .failure, message: String(localized: "Failed"))
             ]
         }
     }
@@ -602,15 +610,15 @@ struct ConnectionTestView: View {
         case .webPortFailure(let failure):
             return failure.message
         case .slimProtoPortFailure:
-            return "The web interface answered, but the player port did not. Check the player port, and that nothing blocks it."
+            return String(localized: "The web interface answered, but the player port did not. Check the player port, and that nothing blocks it.")
         case .invalidHost:
-            return "Check the address and ports."
+            return String(localized: "Check the address and ports.")
         case .unreachable:
-            return "The server could not be reached. Check that it is running and that the address and web port are right."
+            return String(localized: "The server could not be reached. Check that it is running and that the address and web port are right.")
         case .networkError(let error):
             return error
         default:
-            return "Something went wrong with the connection."
+            return String(localized: "Something went wrong with the connection.")
         }
     }
 }
@@ -667,7 +675,8 @@ private struct PlayerStep: View {
     @State private var playerName = ""
     @State private var showingMACInfo = false
 
-    private let suggestions = ["iPhone", "iPad", "Living Room", "Bedroom", "Kitchen", "Office"]
+    private let suggestions = ["iPhone", "iPad", String(localized: "Living Room"), String(localized: "Bedroom"),
+                               String(localized: "Kitchen"), String(localized: "Office", comment: "The room, as a player name")]
 
     private var trimmedName: String {
         playerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -701,6 +710,8 @@ private struct PlayerStep: View {
                     Text(settings.formattedMACAddress)
                         .font(.system(.body, design: .monospaced))
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                 }
                 Button("About the Player ID") { showingMACInfo = true }
             } footer: {
