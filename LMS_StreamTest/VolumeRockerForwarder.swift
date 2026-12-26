@@ -131,9 +131,8 @@ final class VolumeRockerForwarder: NSObject, ObservableObject {
         UIApplication.shared.applicationState != .background
     }
 
-    private static func isLocalPlayerBusy() -> Bool {
-        // Same truth source the lock screen uses (AudioManager:596).
-        let state = AudioManager.shared.audioPlayer.getPlayerState()
+    static func isLocalPlayerBusy() -> Bool {
+        let state = AudioManager.shared.getPlayerState()
         return state == "Playing" || state == "Buffering"
     }
 

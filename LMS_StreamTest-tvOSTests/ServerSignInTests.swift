@@ -5,6 +5,7 @@ import Foundation
 /// bd dtz: sign-in for LMS servers with password protection on.
 /// Serialized: the tests below set a server and login on the shared
 /// SettingsManager (not saved) and put the old values back.
+@MainActor   // settings are published to the running app's views
 @Suite(.serialized)
 struct ServerSignInTests {
 

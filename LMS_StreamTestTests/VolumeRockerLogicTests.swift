@@ -175,6 +175,20 @@ final class VolumeRockerLogicTests: XCTestCase {
         XCTAssertEqual(logic.volumeChanged(from: 0.5, to: 0.5625, at: 2.0), [.pressUp])
     }
 
+    func testPressDuringARailRecenterDoesNotLeaveVolumeUpDead() {
+        // A press lands on the recenter write, so the slider never settles; the
+        // shell gives up and reports where it stands, with no change.
+        var logic = engagedLogic()
+        XCTAssertEqual(logic.volumeChanged(from: 0.875, to: 0.9375, at: 1.0), [.pressUp, .recenter])
+        XCTAssertEqual(logic.volumeChanged(from: 0.5625, to: 0.5625, at: 2.2), [])
+        // Back at the top it recenters again, so volume-up stays detectable.
+        XCTAssertEqual(logic.volumeChanged(from: 0.875, to: 0.9375, at: 3.0), [.pressUp, .recenter])
+        // Held against the rail through the whole recenter: written again.
+        XCTAssertEqual(logic.volumeChanged(from: 1.0, to: 1.0, at: 4.2), [.recenter])
+        XCTAssertEqual(logic.volumeChanged(from: 1.0, to: 0.5, at: 4.4), [])
+        XCTAssertEqual(logic.volumeChanged(from: 0.5, to: 0.5625, at: 5.0), [.pressUp])
+    }
+
     func testNoChangeEventIsIgnored() {
         var logic = engagedLogic()
         XCTAssertEqual(logic.volumeChanged(from: 0.5, to: 0.5, at: 1.0), [])
@@ -277,5 +291,34 @@ final class VolumeRockerLogicTests: XCTestCase {
     func testStaleRestoreAcceptsBoundaries() {
         XCTAssertEqual(VolumeRockerLogic.staleRestoreVolume(persisted: 0.0), 0.0)
         XCTAssertEqual(VolumeRockerLogic.staleRestoreVolume(persisted: 1.0), 1.0)
+    }
+}
+
+final class VolumeRockerLocalPlaybackTests: XCTestCase {
+
+    /// Music on this device plays through the push stream: the buttons stay
+    /// the phone's own, and are free again once it is paused.
+    func testThePushStreamCountsAsLocalPlayback() throws {
+        let web = try WebServer()
+        let audio = AudioManager.shared
+        defer {
+            audio.slimClient?.endSessionForReset()
+            audio.stop()
+            web.stop()
+        }
+        func wait(for state: String) -> Bool {
+            let deadline = Date().addingTimeInterval(10)
+            while audio.getPlayerState() != state && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            return audio.getPlayerState() == state
+        }
+        audio.slimClient?.endSessionForReset()   // whatever the host was doing
+        audio.startPushStreamPlayback(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "wav")
+        XCTAssertTrue(wait(for: "Playing"), "precondition: the push stream plays")
+        XCTAssertTrue(VolumeRockerForwarder.isLocalPlayerBusy())
+        audio.pause()
+        XCTAssertTrue(wait(for: "Paused"), "precondition: the push stream is paused")
+        XCTAssertFalse(VolumeRockerForwarder.isLocalPlayerBusy())
     }
 }

@@ -1815,23 +1815,10 @@ struct WebView: UIViewRepresentable {
                 let urlString = url.absoluteString
                 os_log(.info, log: logger, "📄 Material requesting iframe/popup for: %{public}s", urlString.maskingURLCredentials)
                 
-                // Check if this is a server administration page (like server.log)
-                if let host = url.host {
-                    let serverHost = SettingsManager.shared.serverHost
-                    
-                    // If it's from our LMS server, load it in the main WebView
-                    if host == serverHost || host.hasSuffix(".\(serverHost)") {
-                        os_log(.info, log: logger, "✅ Loading LMS admin page in main WebView: %{public}s", urlString.maskingURLCredentials)
-                        
-                        // Load the URL in the main WebView instead of creating a new one
-                        webView.load(navigationAction.request)
-                        return nil
-                    }
-                }
-                
-                // For external URLs (Material weblinks open via window.open, which routes here),
-                // present an in-app Safari sheet instead of ejecting to the system Safari app.
-                os_log(.info, log: logger, "🌐 Opening external URL in in-app Safari sheet: %{public}s", urlString.maskingURLCredentials)
+                // Material weblinks and LMS's own pages (Default skin settings) open via
+                // window.open, which routes here. Never load one in this web view: it
+                // replaces Material, with no way back.
+                os_log(.info, log: logger, "🌐 Opening URL in in-app Safari sheet: %{public}s", urlString.maskingURLCredentials)
                 presentInAppBrowser(url, from: webView)
             }
 
@@ -1845,6 +1832,8 @@ struct WebView: UIViewRepresentable {
         /// back to player controls. This whole file is iOS-only (it uses WKWebView); the
         /// `canImport(SafariServices)` guard just keeps the new dependency honestly conditional.
         private func presentInAppBrowser(_ url: URL, from webView: WKWebView) {
+            // A relative link takes over the login in Material's own address.
+            let url = MaterialURL.withoutLogin(url)
             #if canImport(SafariServices)
             // SFSafariViewController only supports http/https; anything else falls through to the system.
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {

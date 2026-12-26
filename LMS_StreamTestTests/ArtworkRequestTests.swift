@@ -182,6 +182,7 @@ private final class RedirectingProtocol: URLProtocol {
 
 /// The parts that read the app's shared settings (set in memory, not saved,
 /// and put back). Serialized, and kept apart from the suite above.
+@MainActor   // settings are published to the running app's views
 @Suite(.serialized)
 struct ArtworkRequestSettingsTests {
     /// A request built for one server keeps that server's rule when the app
