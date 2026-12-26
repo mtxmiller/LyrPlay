@@ -562,7 +562,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
     
-    private func handlePlaylistSelection(playlist: Playlist) {
+    func handlePlaylistSelection(playlist: Playlist) {
         os_log(.info, log: logger, "🎵 Selected playlist: %{public}s (%{public}s)", playlist.name, playlist.id)
 
         // Check if this is a file-based playlist (has URL) or database playlist (has numeric ID)
@@ -638,7 +638,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
     
     private func displayPlaylistTracks(playlist: Playlist) {
+        // Playing an empty playlist would only clear the queue.
+        var isEmpty = false
         let leading: () -> [CPListSection] = { [weak self] in
+            if isEmpty { return [] }
             let playAllItem = CPListItem(
                 text: "Play All",
                 detailText: "Play entire playlist",
@@ -653,24 +656,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             return [CPListSection(items: [playAllItem])]
         }
 
-        // Set once the list shows: reloads (new limits) run this fetch again, and
-        // a failed fetch also comes back empty, so only the first open may fall
-        // back to loading the playlist. A reload must never replace the queue.
-        var listShown = false
-        showPagedList(title: playlist.name, leadingSections: leading) { [weak self] offset, limit, done in
+        showPagedList(title: playlist.name, leadingSections: leading, emptyText: "No tracks") { [weak self] offset, limit, done in
             guard let self = self else { return }
             self.fetchPlaylistTracks(playlist: playlist, offset: offset, limit: limit) { [weak self] tracks, total in
                 guard let self = self else { return }
 
-                if offset == 0 && tracks.isEmpty && !listShown {
-                    // Fallback: just load the playlist directly
-                    os_log(.info, log: self.logger, "📂 No tracks found, loading playlist directly: %{public}s", playlist.name)
-                    self.loadPlaylistDirectly(playlist: playlist)
+                guard let tracks = tracks else {
                     done(nil, 0)
                     return
                 }
-
-                listShown = true
+                isEmpty = total == 0
                 let placeholder = self.createMusicPlaceholderImage()
                 let items = tracks.map { track -> CPListItem in
                     let item = CPListItem(
@@ -743,8 +738,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     
     func displayUpNextQueue(from status: [String: Any]) {
         // Get playlist info
-        let currentIndex = status["playlist_cur_index"] as? Int ?? 0
-        let totalTracks = status["playlist_tracks"] as? Int ?? 0
+        let currentIndex = SlimProtoCoordinator.playlistIndex(fromStatus: status) ?? 0
+        let totalTracks = SlimProtoCoordinator.playlistTracks(fromStatus: status) ?? 0
         let playlistName = status["playlist_name"] as? String ?? "Current Queue"
 
         // Extract track data with both coverID and track ID
@@ -977,18 +972,19 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     static let albumTrackTags = "tags:daltc"
 
     /// One page of a playlist's tracks, plus the playlist's track count.
+    /// nil: the request failed (an empty array is a real, empty answer).
     private func fetchPlaylistTracks(playlist: Playlist, offset: Int, limit: Int,
-                                     completion: @escaping ([PlaylistTrack], Int) -> Void) {
+                                     completion: @escaping ([PlaylistTrack]?, Int) -> Void) {
         guard let coordinator = AudioManager.shared.slimClient else {
             os_log(.error, log: logger, "❌ No coordinator available for playlist tracks")
-            completion([], 0)
+            completion(nil, 0)
             return
         }
 
         // The playlists tracks query requires the playlist ID as a parameter string
         guard let numericId = playlist.originalNumericId else {
             os_log(.error, log: logger, "❌ Cannot fetch tracks - playlist has no numeric ID")
-            completion([], 0)
+            completion(nil, 0)
             return
         }
 
@@ -1007,20 +1003,20 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
             guard let self = self else {
-                completion([], 0)
+                completion(nil, 0)
                 return
             }
 
             DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let tracksLoop = result["playlisttracks_loop"] as? [[String: Any]] else {
+                // LMS always sends the count, and leaves the loop out when it is 0.
+                guard let tracksLoop = Self.loop("playlisttracks_loop", in: response),
+                      let total = Self.intValue((response["result"] as? [String: Any])?["count"]) else {
                     os_log(.error, log: self.logger, "❌ Invalid playlist tracks response format")
-                    completion([], 0)
+                    completion(nil, 0)
                     return
                 }
 
                 let tracks = PlaylistTrack.parseLoop(tracksLoop)
-                let total = Self.intValue(result["count"]) ?? tracks.count
                 os_log(.info, log: self.logger, "✅ Fetched %d of %d tracks for playlist (offset %d)", tracks.count, total, offset)
                 completion(tracks, total)
             }
@@ -2492,9 +2488,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// `leadingSections` (Hits, Go to Artist) appear on the first page only;
     /// `usesIcons` says they hold icons that follow the car's style.
     /// `fetchPage(offset, limit, completion)` returns up to `limit` rows starting
-    /// at `offset`, plus the list's total length; nil rows means it failed and
-    /// nothing is shown. `replacing` is the page a More tap swaps out;
-    /// `existing` reloads that page in place (new limits or style).
+    /// at `offset`, plus the list's total length; nil rows means it failed: a
+    /// reload keeps the page, else a row to try again is shown. `replacing` is
+    /// the page a More tap swaps out; `existing` reloads that page in place (new
+    /// limits or style).
     private func showPagedList(title: String,
                                leadingSections: @escaping () -> [CPListSection] = { [] },
                                usesIcons: Bool = false,
@@ -2506,12 +2503,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                fetchPage: @escaping (_ offset: Int, _ limit: Int,
                                                      _ completion: @escaping ([CPListItem]?, Int) -> Void) -> Void) {
         let limit = listRowLimit
-        let leading = offset == 0 ? leadingSections() : []
+        let leadingRows = offset == 0 ? leadingSections().reduce(0) { $0 + $1.items.count } : 0
         // The screen this list is opened from: the caller's (taken at tap time)
         // or the one on top now. A reply that lands after the user left it is
         // dropped. More pages and reloads have their own screen to replace.
         let origin = (existing == nil && replacing == nil) ? (from ?? interfaceController?.topTemplate) : nil
-        let leadingRows = leading.reduce(0) { $0 + $1.items.count }
         let room = max(2, limit - leadingRows)
         let generation = existing.map { beginReload($0) }
 
@@ -2520,6 +2516,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             if let existing = existing, !self.isCurrentReload(existing, generation) { return }
             guard let rows = rows else {
                 os_log(.error, log: self.logger, "❌ No page for %{public}s (offset %d)", title, offset)
+                guard existing == nil else { return }
+                self.showLoadFailure(title: title, replacing: replacing, from: origin) { [weak self] failed in
+                    self?.showPagedList(title: title, leadingSections: leadingSections, usesIcons: usesIcons,
+                                        emptyText: emptyText, offset: offset, replacing: failed, fetchPage: fetchPage)
+                }
                 return
             }
             // Some fetchers report a failed request as an empty page. A page that
@@ -2554,6 +2555,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 }
                 items.append(moreItem)
             }
+            // Built after the fetch: whether to show them can depend on the answer.
+            let leading = offset == 0 ? leadingSections() : []
             if items.isEmpty && leading.isEmpty {
                 items = [CPListItem(text: emptyText, detailText: nil, image: nil,
                                     accessoryImage: nil, accessoryType: .none)]
@@ -2580,6 +2583,21 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             os_log(.info, log: self.logger, "✅ %{public}s: showing %d–%d of %d",
                    title, offset + (shown.isEmpty ? 0 : 1), nextOffset, total)
         }
+    }
+
+    /// Shown instead of a list that couldn't load. `retry` gets this page, to replace it.
+    private func showLoadFailure(title: String, replacing: CPTemplate?, from: CPTemplate?,
+                                 retry: @escaping (CPTemplate?) -> Void) {
+        // The user left the screen it was opened from.
+        if let from = from, interfaceController?.topTemplate !== from { return }
+        let item = CPListItem(text: "Couldn't load", detailText: "Tap to try again", image: nil,
+                              accessoryImage: nil, accessoryType: .none)
+        let template = CPListTemplate(title: title, sections: [CPListSection(items: [item])])
+        item.handler = { [weak template] (_: CPSelectableListItem, completion: @escaping () -> Void) in
+            retry(template)
+            completion()
+        }
+        showTemplate(template, replacing: replacing, from: from)
     }
 
     /// Rows one list may hold right now: the car's limit, capped at maxListRows,
@@ -3270,7 +3288,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// Handle album selection - shows track list instead of immediate play
-    private func playAlbum(_ album: Album) {
+    func playAlbum(_ album: Album, replacing: CPTemplate? = nil) {
         os_log(.info, log: logger, "🎵 Selected album: %{public}s by %{public}s", album.name, album.artist)
 
         // Fetch album tracks and show track list (similar to playlist behavior)
@@ -3285,22 +3303,23 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 return
             }
 
-            if tracks.isEmpty {
-                // Fallback: just load the album directly if no tracks found
-                os_log(.info, log: self.logger, "📂 No tracks found, loading album directly: %{public}s", album.name)
-                self.loadAlbumDirectly(album: album)
-            } else {
-                os_log(.info, log: self.logger, "🎶 Found %d tracks, displaying: %{public}s", tracks.count, album.name)
-                self.displayAlbumTracks(tracks, album: album, from: openedFrom)
+            guard let tracks = tracks else {
+                self.showLoadFailure(title: album.name, replacing: replacing, from: openedFrom) { [weak self] failed in
+                    self?.playAlbum(album, replacing: failed)
+                }
+                return
             }
+            os_log(.info, log: self.logger, "🎶 Found %d tracks, displaying: %{public}s", tracks.count, album.name)
+            self.displayAlbumTracks(tracks, album: album, replacing: replacing, from: openedFrom)
         }
     }
 
     /// Fetches tracks for an album from LMS
-    private func fetchAlbumTracks(album: Album, completion: @escaping ([PlaylistTrack]) -> Void) {
+    /// nil: the request failed (an empty array is a real, empty answer).
+    private func fetchAlbumTracks(album: Album, completion: @escaping ([PlaylistTrack]?) -> Void) {
         guard let coordinator = AudioManager.shared.slimClient else {
             os_log(.error, log: logger, "❌ No coordinator available for album tracks")
-            completion([])
+            completion(nil)
             return
         }
 
@@ -3319,15 +3338,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
             guard let self = self else {
-                completion([])
+                completion(nil)
                 return
             }
 
             DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let titlesLoop = result["titles_loop"] as? [[String: Any]] else {
+                // LMS always sends the count, and leaves the loop out when it is 0.
+                guard let titlesLoop = Self.loop("titles_loop", in: response),
+                      (response["result"] as? [String: Any])?["count"] != nil else {
                     os_log(.error, log: self.logger, "❌ Invalid album tracks response format")
-                    completion([])
+                    completion(nil)
                     return
                 }
 
@@ -3390,11 +3410,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// Display album tracks in a CarPlay list template, one page at a time.
-    private func displayAlbumTracks(_ tracks: [PlaylistTrack], album: Album, from: CPTemplate? = nil) {
+    private func displayAlbumTracks(_ tracks: [PlaylistTrack], album: Album, replacing: CPTemplate? = nil, from: CPTemplate? = nil) {
         // No "Play All" row: tapping the first track loads the whole album from the start.
         // Built on each load, so a reload after a style change recolors the icon.
         let leading: () -> [CPListSection] = { [weak self] in
-            guard let self = self else { return [] }
+            guard let self = self, !tracks.isEmpty else { return [] }
             let goToArtistItem = CPListItem(
                 text: "Go to Artist",
                 detailText: album.artist,
@@ -3409,7 +3429,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         showPagedList(title: album.name, leadingSections: leading, usesIcons: true,
-                      emptyText: "No tracks", from: from) { [weak self] offset, limit, done in
+                      emptyText: "No tracks", replacing: replacing, from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             // Already in album order (disc, then track) from fetchAlbumTracks.
             let page = Array(tracks.dropFirst(offset).prefix(limit))
@@ -3480,37 +3500,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     self.pushNowPlayingTemplate()
                 } else {
                     os_log(.error, log: self.logger, "❌ Failed to load album at track")
-                }
-            }
-        }
-    }
-
-    /// Loads and plays entire album from the beginning
-    private func loadAlbumDirectly(album: Album) {
-        os_log(.info, log: logger, "📂 Loading album directly: %{public}s", album.name)
-
-        guard let coordinator = AudioManager.shared.slimClient else {
-            showErrorMessage("No connection to LMS server")
-            return
-        }
-
-        let playerID = SettingsManager.shared.playerMACAddress
-        let jsonRPCCommand: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": [playerID, ["playlistcontrol", "cmd:load", "album_id:\(album.id)"]]
-        ]
-
-        coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
-            guard let self = self else { return }
-
-            DispatchQueue.main.async {
-                if !response.isEmpty {
-                    os_log(.info, log: self.logger, "✅ Album loaded successfully: %{public}s", album.name)
-                    self.pushNowPlayingTemplate()
-                } else {
-                    os_log(.error, log: self.logger, "❌ Failed to load album")
-                    self.showErrorMessage("Failed to load album. Please check connection and try again.")
                 }
             }
         }

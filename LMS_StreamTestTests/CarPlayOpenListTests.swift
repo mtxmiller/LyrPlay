@@ -1,0 +1,103 @@
+import XCTest
+import CarPlay
+@testable import LMS_StreamTest
+
+/// Opening an album or a playlist in CarPlay only shows it: nothing but a tap
+/// that means play may replace the queue. The server and the screen stack are
+/// faked; the scene delegate, coordinator and lists are real.
+@MainActor
+final class CarPlayOpenListTests: XCTestCase {
+
+    private let settings = SettingsManager.shared
+    private var saved: (host: String, web: Int, https: Bool, active: SettingsManager.ServerType)!
+    private var web: WebServer!
+    private var carPlay: FakeInterfaceController!
+    private var scene: CarPlaySceneDelegate!
+
+    private let playlist = Playlist(id: "7", name: "Mix", originalNumericId: 7)
+    private let album = Album(id: "9", name: "Blue", artist: "Someone", artworkTrackId: nil, artwork: nil)
+
+    override func setUp() async throws {
+        try await super.setUp()
+        if AudioManager.shared.slimClient == nil {
+            AudioManager.shared.setSlimClient(SlimProtoCoordinator(audioManager: AudioManager.shared))
+        }
+        AudioManager.shared.slimClient?.endSessionForReset()   // whatever the host was doing
+        saved = (settings.serverHost, settings.serverWebPort, settings.serverWebUseHTTPS, settings.currentActiveServer)
+        web = try WebServer()
+        settings.currentActiveServer = .primary
+        settings.serverHost = "127.0.0.1"
+        settings.serverWebPort = web.port
+        settings.serverWebUseHTTPS = false
+        carPlay = FakeInterfaceController.make(root: CPListTemplate(title: "Home", sections: []))
+        scene = CarPlaySceneDelegate()
+        scene.interfaceController = carPlay
+        scene.coverFetch = { _, _ in { } }
+    }
+
+    override func tearDown() async throws {
+        web?.stop()
+        if let saved {
+            settings.serverHost = saved.host
+            settings.serverWebPort = saved.web
+            settings.serverWebUseHTTPS = saved.https
+            settings.currentActiveServer = saved.active
+        }
+        try await super.tearDown()
+    }
+
+    private func answer(_ json: String, status: Int = 200) {
+        web.respond { _ in (status, json) }
+    }
+
+    /// Runs `open`, waits for the screen it leads to and returns that screen's row texts.
+    private func rows(after open: () -> Void) throws -> [String] {
+        let before = carPlay.topTemplate
+        open()
+        let deadline = Date().addingTimeInterval(8)
+        while carPlay.topTemplate === before, Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        // A queue load would follow the answer at once.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertFalse(carPlay.topTemplate === before, "no screen was shown")
+        XCTAssertEqual(web.requests(since: 0).filter { $0.contains("playlistcontrol") }, [], "the queue was replaced")
+        return shownRows.compactMap { $0.text }
+    }
+
+    private var shownRows: [CPListItem] {
+        ((carPlay.topTemplate as? CPListTemplate)?.sections ?? []).flatMap { $0.items }.compactMap { $0 as? CPListItem }
+    }
+
+    private func tapFirstRow() {
+        shownRows.first?.handler?(shownRows[0]) { }
+    }
+
+    func testAPlaylistThatFailsToLoadCanBeTriedAgain() throws {
+        answer("busy", status: 503)
+        XCTAssertEqual(try rows { scene.handlePlaylistSelection(playlist: playlist) }, ["Couldn't load"])
+
+        answer(#"{"result":{"count":1,"playlisttracks_loop":[{"id":1,"title":"One","playlist index":0}]}}"#)
+        XCTAssertEqual(try rows { tapFirstRow() }, ["Play All", "One"])
+        XCTAssertEqual(carPlay.templates.count, 2, "the list takes the failed page's place")
+    }
+
+    func testAnEmptyPlaylistSaysSo() throws {
+        answer(#"{"result":{"count":0}}"#)
+        XCTAssertEqual(try rows { scene.handlePlaylistSelection(playlist: playlist) }, ["No tracks"])
+    }
+
+    func testAnAlbumThatFailsToLoadCanBeTriedAgain() throws {
+        answer("busy", status: 503)
+        XCTAssertEqual(try rows { scene.playAlbum(album) }, ["Couldn't load"])
+
+        answer(#"{"result":{"count":1,"titles_loop":[{"id":1,"title":"One"}]}}"#)
+        XCTAssertEqual(try rows { tapFirstRow() }, ["Go to Artist", "One"])
+        XCTAssertEqual(carPlay.templates.count, 2, "the list takes the failed page's place")
+    }
+
+    func testAnAlbumWithoutTracksSaysSo() throws {
+        answer(#"{"result":{"count":0}}"#)
+        XCTAssertEqual(try rows { scene.playAlbum(album) }, ["No tracks"])
+    }
+}

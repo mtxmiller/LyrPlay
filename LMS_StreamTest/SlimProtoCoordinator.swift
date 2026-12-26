@@ -5897,8 +5897,6 @@ extension SlimProtoCoordinator {
         let duration: Double?          // nil = preserve existing
         let bitrate: String?           // nil = LMS has no bitrate for this source
         let artworkURL: String?        // nil = no artwork (clears the cover)
-        let playlistIndex: Int?        // nil = position not reported this response
-        let playlistTracks: Int?
     }
 
     /// A `duration` from a status playlist_loop entry. LMS sends a number for
@@ -5977,9 +5975,7 @@ extension SlimProtoCoordinator {
                     album: trackAlbum,
                     duration: serverDuration,
                     bitrate: trackBitrate,
-                    artworkURL: artworkURL,
-                    playlistIndex: result["playlist_cur_index"] as? Int,
-                    playlistTracks: result["playlist_tracks"] as? Int
+                    artworkURL: artworkURL
                 )
 
                 DispatchQueue.main.async {
@@ -5995,9 +5991,9 @@ extension SlimProtoCoordinator {
     }
 
     /// Synchronous last-write-wins apply for a parsed metadata response. Gates the
-    /// ENTIRE apply (playlist position → CarPlay buttons, bitrate → info line, and
-    /// title/artist/album/artwork) on the seq so a stale response can't push ANY
-    /// out-of-date field. Returns `true` if applied, `false` if dropped as stale.
+    /// ENTIRE apply (bitrate → info line, and title/artist/album/artwork) on the
+    /// seq so a stale response can't push ANY out-of-date field. Returns `true` if
+    /// applied, `false` if dropped as stale.
     /// Accepts only responses NEWER than the last one applied, so a failed newer
     /// fetch can't sentence an in-flight good response to "stale until next track."
     /// Must be called on the main thread.
@@ -6008,11 +6004,9 @@ extension SlimProtoCoordinator {
             return false
         }
 
-        // Update CarPlay button states based on server's playlist position
-        if let totalTracks = parsed.playlistTracks, let currentIndex = parsed.playlistIndex {
-            os_log(.info, log: logger, "🎵 Playlist position: %d/%d", currentIndex + 1, totalTracks)
-            audioManager.updatePlaylistPosition(currentIndex: currentIndex, totalTracks: totalTracks)
-        }
+        // Previous and Next stay enabled at the queue's ends: LMS wraps around
+        // there (repeat on or off), a one-item queue restarts or skips inside a
+        // station, and nothing tells us when songs are added behind the last one.
 
         // Apply LMS's authoritative bitrate to the stream-info display.
         audioManager.updateStreamBitrate(text: parsed.bitrate)
