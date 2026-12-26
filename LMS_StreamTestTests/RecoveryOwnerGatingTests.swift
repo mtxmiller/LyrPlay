@@ -1227,6 +1227,19 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         assertJump(a.jumps().first, index: 2, seconds: 30)
     }
 
+    /// Leaving the car while the server is asked: the correction must land paused.
+    func testAPauseDuringTheForgottenRestartCorrectionIsKept() {
+        connect(to: a)
+        coordinator.reconnectTarget = .init(index: 2, position: 30)
+        a.web.holdRequests(containing: #"["status",0"#)
+        coordinator.correctForgottenRestart()
+        XCTAssertTrue(runMain(upTo: 8) { self.a.web.heldCount(containing: #"["status",0"#) == 1 }, "precondition: the status is at A")
+        coordinator.sendLockScreenCommand("pause")
+        a.web.releaseHeld(with: Self.restartedAtZero)
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: LMS is moved")
+        XCTAssertTrue(AudioManager.shared.isSilentRecoveryMuted, "the correction starts audible playback")
+    }
+
     func testAForgottenRestartReplyAfterSettingsMovedSendsNoJump() {
         connect(to: a)
         coordinator.reconnectTarget = .init(index: 2, position: 30)
