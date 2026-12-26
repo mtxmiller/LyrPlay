@@ -30,6 +30,8 @@ final class ResetEndsSessionTests: XCTestCase {
         savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
         saved = (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort,
                  settings.serverWebUseHTTPS, settings.currentActiveServer)
+        // A position the host saved before (this simulator's own) is not these tests': tearDown puts it back.
+        for key in RecoveryStore.allDefaultsKeys { UserDefaults.standard.removeObject(forKey: key) }
         slim = try SlimServer()
         web = try WebServer()
         settings.currentActiveServer = .primary
@@ -492,6 +494,10 @@ final class ResetEndsSessionTests: XCTestCase {
         coordinator.connect()                     // the attempt is under way, to the server in Settings now
         settings.serverWebPort = webPort + 1      // Settings move on before it connects
         XCTAssertTrue(runMain(upTo: 5) { coordinator.isConnected }, "precondition: the socket connected")
+        // The server speaks, as LMS does within milliseconds of the HELO: the
+        // session is this socket's from then on (bd 92bz.20).
+        slim.send(Self.frame("vers", payload: Array("9.0.0".utf8)), thenClose: false)
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.connectionIsLive }, "precondition: the server spoke")
         XCTAssertNil(coordinator.serverConnectionToken, "the server's identity must not be asked at the new address for the old socket")
         XCTAssertNil(coordinator.lifeboatConnection.endpoint,
                      "the copies recorded for the new address would be exposed for a socket opened to the old one")
@@ -779,7 +785,8 @@ final class ResetEndsSessionTests: XCTestCase {
 // MARK: - Local servers
 
 /// Accepts SlimProto connections and keeps what each one sent.
-private final class SlimServer {
+/// (Not private: RecoveryOwnerGatingTests uses both servers too.)
+final class SlimServer {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "ResetEndsSessionTests.slim")
     private let lock = NSLock()
@@ -826,11 +833,16 @@ private final class SlimServer {
     }
 
     func stop() {
+        dropConnections()
+        listener.cancel()
+    }
+
+    /// Closes every connection; the listener goes on accepting.
+    func dropConnections() {
         lock.lock()
         let all = connections
         lock.unlock()
         all.forEach { $0.cancel() }
-        listener.cancel()
     }
 
     private func read(_ connection: NWConnection, index: Int) {
@@ -848,16 +860,25 @@ private final class SlimServer {
 
 /// Answers JSON-RPC requests with an empty result, holds the ones it is
 /// told to until released, and serves a few seconds of silence as a WAV.
-private final class WebServer {
+final class WebServer {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "ResetEndsSessionTests.web")
     private let lock = NSLock()
     private var bodies: [String] = []
     private var holdMarker: String?
+    private var holdSkips = 0
     private var held: [NWConnection] = []
     private var heldBodies: [String] = []
     private var streams = 0
     private var all: [NWConnection] = []
+    private var responder: ((String) -> (status: Int, json: String)?)?
+
+    /// What a request that is not held is answered with (by its body); nil: the empty result.
+    func respond(_ responder: @escaping (String) -> (status: Int, json: String)?) {
+        lock.lock()
+        self.responder = responder
+        lock.unlock()
+    }
 
     init() throws {
         listener = try NWListener(using: .tcp, on: .any)
@@ -889,10 +910,12 @@ private final class WebServer {
         return held.count
     }
 
-    /// Requests whose body contains `marker` wait for `releaseHeld`.
-    func holdRequests(containing marker: String) {
+    /// Requests whose body contains `marker` wait for `releaseHeld`;
+    /// the first `afterFirst` of them are answered as usual.
+    func holdRequests(containing marker: String, afterFirst: Int = 0) {
         lock.lock()
         holdMarker = marker
+        holdSkips = afterFirst
         lock.unlock()
     }
 
@@ -973,21 +996,30 @@ private final class WebServer {
         }
         lock.lock()
         bodies.append(body)
-        let hold = holdMarker.map { body.contains($0) } ?? false
+        var hold = holdMarker.map { body.contains($0) } ?? false
+        if hold, holdSkips > 0 {
+            holdSkips -= 1
+            hold = false
+        }
         if hold {
             held.append(connection)
             heldBodies.append(body)
         }
+        let custom = hold ? nil : responder?(body)
         lock.unlock()
-        if !hold { answer(connection, json: #"{"result":{}}"#) }
+        if let custom = custom {
+            send(connection, contentType: "application/json", body: Data(custom.json.utf8), status: custom.status)
+        } else if !hold {
+            answer(connection, json: #"{"result":{}}"#)
+        }
     }
 
     private func answer(_ connection: NWConnection, json: String) {
         send(connection, contentType: "application/json", body: Data(json.utf8))
     }
 
-    private func send(_ connection: NWConnection, contentType: String, body: Data) {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+    private func send(_ connection: NWConnection, contentType: String, body: Data, status: Int = 200) {
+        let head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Unauthorized")\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
     }
 
@@ -1003,7 +1035,7 @@ private final class WebServer {
     }
 }
 
-private func startAndWait(_ listener: NWListener, on queue: DispatchQueue) throws {
+func startAndWait(_ listener: NWListener, on queue: DispatchQueue) throws {
     let ready = DispatchSemaphore(value: 0)
     listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
     listener.start(queue: queue)

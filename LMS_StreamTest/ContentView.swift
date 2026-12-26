@@ -347,7 +347,7 @@ struct ContentView: View {
                     if slimProtoCoordinator.pendingRecoveryTrigger == .none,
                        localState == "No Stream" || localState == "Stopped",
                        settings.enableAppOpenRecovery,
-                       RecoveryStore.shared.hasTimestamp().value {
+                       RecoveryStore.shared.hasPositionToRestore {
                         os_log(.info, log: logger, "❄️ Cold launch + recovery data → setting appOpen trigger")
                         slimProtoCoordinator.pendingRecoveryTrigger = .appOpen
                         if slimProtoCoordinator.isConnected {
@@ -583,7 +583,8 @@ struct ContentView: View {
             }
 
             // Nothing saved to restore (never played, or already restored).
-            guard RecoveryStore.shared.hasTimestamp().value else {
+            // (Or one that waits for the server to say which LMS it is.)
+            guard RecoveryStore.shared.hasPositionToRestore else {
                 audioManager.cancelPreMute(reason: "no recovery data")
                 return
             }
