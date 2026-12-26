@@ -36,6 +36,13 @@ struct LoadingWatchdogTests {
         #expect(ContentProcessRecovery.decide(dismantled: false, hasPage: true) == .reload)
     }
 
+    @Test func aPageOfAnotherServerIsNotReloaded() {
+        // A switch's load had not committed when the process ended: reload()
+        // would bring back the old server's page.
+        #expect(ContentProcessRecovery.decide(dismantled: false, hasPage: true, pageIsCurrentServer: false) == .freshLoad)
+        #expect(ContentProcessRecovery.decide(dismantled: true, hasPage: true, pageIsCurrentServer: false) == .ignore)
+    }
+
     @Test func aWebViewThatNeverLoadedAPageLoadsTheURL() {
         // reload() returns nil then, and the loading screen would stay up.
         #expect(ContentProcessRecovery.decide(dismantled: false, hasPage: false) == .freshLoad)

@@ -30,5 +30,39 @@ struct MaterialURLTests {
         #expect(try server("http://192.168.1.8:9020/material/") != primary)
         #expect(try server("http://10.0.0.2:9010/material/") != primary)
         #expect(try server("https://192.168.1.8:9010/material/") != primary)
+        // WebKit reports a committed page with a lowercase host and no default port.
+        #expect(try server("http://NAS.local:80/material/") == server("http://nas.local/material/"))
+        #expect(try server("https://nas.local:443/material/") == server("https://nas.local/material/"))
+        #expect(try server("http://nas.local/material/") != server("https://nas.local/material/"))
+    }
+
+    private func target(_ text: String) throws -> MaterialURL.Target { MaterialURL.target(of: try #require(URL(string: text))) }
+
+    @Test func anotherServerLoadsWithTheCache() throws {
+        let loaded = try target("http://192.168.1.8:9010/material/")
+        #expect(MaterialURL.reload(loaded: loaded, wanted: try target("http://192.168.1.8:9020/material/")) == .cached)
+        // Also when the login differs too.
+        #expect(MaterialURL.reload(loaded: loaded, wanted: try target("http://me:pw@10.0.0.2:9010/material/")) == .cached)
+    }
+
+    @Test func theSameServerAndLoginLoadsNothing() throws {
+        let loaded = try target("http://me:pw@192.168.1.8:9010/material/?single")
+        #expect(MaterialURL.reload(loaded: loaded, wanted: try target("http://me:pw@192.168.1.8:9010/material/?topPad=59")) == .none)
+        #expect(MaterialURL.reload(loaded: try target("http://nas.local/material/"), wanted: try target("http://nas.local/material/?single")) == .none)
+    }
+
+    @Test func anotherLoginOnTheSameServerLoadsWithoutTheCache() throws {
+        // Primary and backup at one address with two logins, or the login edited:
+        // Material must not stay signed in as the other one.
+        let loaded = try target("http://me:pw@192.168.1.8:9010/material/")
+        for other in ["http://you:pw@192.168.1.8:9010/material/", "http://me:other@192.168.1.8:9010/material/",
+                      "http://192.168.1.8:9010/material/"] {
+            #expect(MaterialURL.reload(loaded: loaded, wanted: try target(other)) == .ignoringCache)
+        }
+    }
+
+    @Test func theTargetDoesNotHoldTheLoginAsText() throws {
+        let text = String(describing: try target("http://someuser:s3cretpw@192.168.1.8:9010/material/"))
+        #expect(!text.contains("someuser") && !text.contains("s3cretpw"))
     }
 }
