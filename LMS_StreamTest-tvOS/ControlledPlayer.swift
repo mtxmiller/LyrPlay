@@ -21,6 +21,8 @@ final class ControlledPlayer: ObservableObject {
     @Published private(set) var isLoadingPlayers = false
     /// Last status of the selected other player.
     @Published private(set) var status: PlayerStatus?
+    /// The selected other player's queue as the last status poll saw it (Up Next follows it).
+    @Published private(set) var queueSeen: QueueStamp?
     @Published private(set) var artwork: UIImage?
     /// True when the last status poll failed (player gone or server down).
     @Published private(set) var statusFailed = false
@@ -79,6 +81,7 @@ final class ControlledPlayer: ObservableObject {
         selectedID = choice.id
         selectedName = choice.name
         status = nil
+        queueSeen = nil
         artwork = nil
         artworkKey = nil
         statusFailed = false
@@ -94,6 +97,7 @@ final class ControlledPlayer: ObservableObject {
         selectedID = nil
         selectedName = ""
         status = nil
+        queueSeen = nil
         artwork = nil
         artworkKey = nil
         statusFailed = false
@@ -182,6 +186,8 @@ final class ControlledPlayer: ObservableObject {
         // old state; skip it, the next poll has the new one.
         guard generation == self.commandGeneration else { return }
         if self.statusFailed { self.statusFailed = false }
+        let seen = QueueStamp(playerID: selectedID, result: result)
+        if seen != self.queueSeen { self.queueSeen = seen }
         self.apply(PlayerStatus.parse(result))
     }
 

@@ -1,5 +1,4 @@
 import SwiftUI
-import os.log
 
 struct QueueView: View {
     @ObservedObject var nowPlaying: NowPlayingManager
@@ -9,31 +8,37 @@ struct QueueView: View {
     /// Queue of the chosen player (bd 9dtq): this Apple TV or another one.
     @ObservedObject var controlled: ControlledPlayer = .shared
 
-    @State private var tracks: [PlaylistTrack] = []
-    @State private var currentIndex: Int = 0
-    @State private var isLoading: Bool = false
+    @StateObject private var model: QueueModel
     @State private var scrollWorkItem: DispatchWorkItem?
-    /// The status reply `tracks` came with, nil until the first one.
-    @State private var loadedStatus: QueueStatus?
-    /// Requests are numbered so a late reply can't replace a newer one.
-    @State private var lastRequest = 0
-    @State private var lastApplied = 0
 
-    private let logger = OSLog(subsystem: "com.lmsstream", category: "QueueView")
+    init(nowPlaying: NowPlayingManager, coordinator: SlimProtoCoordinator, settings: SettingsManager, accentColor: Color) {
+        self.nowPlaying = nowPlaying
+        self.coordinator = coordinator
+        self.settings = settings
+        self.accentColor = accentColor
+        // Read when a request is sent and again when its reply arrives.
+        _model = StateObject(wrappedValue: QueueModel(runner: coordinator) {
+            QueueScope(server: settings.buildURLString(path: ""),
+                       identity: coordinator.verifiedServerIdentity,
+                       playerID: ControlledPlayer.shared.targetID)
+        })
+    }
 
     var body: some View {
         TVScreen(artwork: controlled.isRemote ? controlled.artwork : nowPlaying.currentArtwork) {
             ScrollViewReader { proxy in
                 QueueList(
-                    tracks: tracks,
-                    currentIndex: $currentIndex,
-                    showsEmptyState: tracks.isEmpty && !isLoading,
+                    tracks: model.tracks,
+                    currentIndex: $model.currentIndex,
+                    showsEmptyState: model.tracks.isEmpty && !model.isLoading,
                     accentColor: accentColor,
                     serverURL: settings.buildURLString(path: ""),
                     artworkURL: artworkURL(for:),
-                    onSelect: jumpToTrack
+                    onSelect: model.select
                 )
                 .equatable()
+                // Dimmed while the rows are being loaded again: selecting one does nothing then.
+                .opacity(model.rowsAreCurrent || model.tracks.isEmpty ? 1 : 0.5)
                 // No navigationTitle — on a tvOS List root it renders as a large
                 // title floating over the scrolled content (same pattern that
                 // dropped the "Settings" title in 5cecb18). The user opened
@@ -52,21 +57,33 @@ struct QueueView: View {
                     }
                 }
                 .onAppear {
-                    fetchPlaylist {
+                    model.start {
                         scrollToCurrent(proxy: proxy, animated: false)
                     }
                 }
+                .onDisappear { model.stop() }
                 .onChange(of: nowPlaying.currentTrackTitle) { _, _ in
-                    // Refresh contents + indicator on track change, but don't yank scroll
-                    // away from a user who is browsing past rows. Indicator moves on its own.
+                    // Move the indicator on a track change, but don't yank scroll
+                    // away from a user who is browsing past rows.
                     guard !controlled.isRemote else { return }
-                    refreshAfterTrackChange()
+                    model.trackMayHaveChanged()
                 }
                 // Another player: its polled status says when the track moves.
                 .onChange(of: controlled.status?.title) { _, _ in
                     guard controlled.isRemote else { return }
-                    refreshAfterTrackChange()
+                    model.trackMayHaveChanged()
                 }
+                // The queue itself, from the status polls that already run: an
+                // edit from another controller changes no title.
+                .onChange(of: controlled.queueSeen) { _, seen in
+                    if let seen { model.queueSeen(seen) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .lmsPlayerStatusPolled)) { note in
+                    guard !controlled.isRemote, let result = note.userInfo?["result"] as? [String: Any] else { return }
+                    model.queueSeen(QueueStamp(playerID: settings.playerMACAddress, result: result))
+                }
+                .onChange(of: settings.buildURLString(path: "")) { _, _ in model.checkScope() }
+                .onChange(of: controlled.targetID) { _, _ in model.checkScope() }
             }
         }
     }
@@ -91,7 +108,7 @@ struct QueueView: View {
     private func scrollToCurrent(proxy: ScrollViewProxy, animated: Bool) {
         // Find the array offset whose track matches the server's current playlist index.
         // Direct use of currentIndex would be wrong if parseLoop skipped any entries.
-        guard let target = tracks.firstIndex(where: { $0.playlistIndex == currentIndex }) else { return }
+        guard let target = model.tracks.firstIndex(where: { $0.playlistIndex == model.currentIndex }) else { return }
         // Cancel any in-flight scroll so rapid re-appears don't stack scroll closures.
         scrollWorkItem?.cancel()
         let work = DispatchWorkItem {
@@ -104,109 +121,6 @@ struct QueueView: View {
         scrollWorkItem = work
         // Defer a tick to give List rows time to mount before scrolling.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
-    }
-
-    // MARK: - Fetch
-
-    /// Usually only the highlight moves on a track change, so ask for the
-    /// current row alone. All rows (hundreds of KB for a long queue) are loaded
-    /// again only when they may no longer be the server's.
-    private func refreshAfterTrackChange() {
-        guard loadedStatus != nil, !tracks.isEmpty else {
-            fetchPlaylist()
-            return
-        }
-        lastRequest += 1
-        let request = lastRequest
-        let playerID = ControlledPlayer.shared.targetID
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            // Same tags as the full list: the row is compared with the loaded one.
-            "params": [playerID, ["status", "-", 1, "tags:dalcK"]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { response in
-            DispatchQueue.main.async {
-                guard request > lastApplied else { return }
-                guard let result = response["result"] as? [String: Any] else {
-                    os_log(.error, log: logger, "❌ Queue status: invalid response (keep prior list)")
-                    return
-                }
-                let status = QueueStatus(playerID: playerID, result: result)
-                guard let index = status.currentIndex,
-                      status.confirms(rows: tracks, loadedWith: loadedStatus, highlighted: currentIndex) else {
-                    fetchPlaylist()
-                    return
-                }
-                lastApplied = request
-                currentIndex = index
-                os_log(.info, log: logger, "✅ Queue: unchanged, current=%d", index)
-            }
-        }
-    }
-
-    private func fetchPlaylist(completion: (() -> Void)? = nil) {
-        isLoading = true
-        lastRequest += 1
-        let request = lastRequest
-        let playerID = ControlledPlayer.shared.targetID
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            // start=0 returns the full playlist from index 0 so array index aligns with playlist_cur_index.
-            // Using "-" as start returns tracks from the current track forward, which would offset all indices.
-            // tags: d=duration, a=artist, l=album, c=coverid (lowercase — uppercase C silently
-            // returns nothing), K=artwork_url (the real cover for remote/plugin tracks).
-            "params": [playerID, ["status", 0, 9999, "tags:dalcK"]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { response in
-            DispatchQueue.main.async {
-                isLoading = false
-                guard let result = response["result"] as? [String: Any] else {
-                    os_log(.error, log: logger, "❌ Queue fetch: invalid response (keep prior list)")
-                    completion?()
-                    return
-                }
-                guard request > lastApplied else {
-                    completion?()
-                    return
-                }
-                lastApplied = request
-
-                if let loop = result["playlist_loop"] as? [[String: Any]] {
-                    tracks = PlaylistTrack.parseLoop(loop)
-                } else {
-                    tracks = []
-                }
-
-                let status = QueueStatus(playerID: playerID, result: result)
-                loadedStatus = status
-                currentIndex = status.currentIndex ?? 0
-
-                os_log(.info, log: logger, "✅ Queue: %d tracks, current=%d", tracks.count, currentIndex)
-                completion?()
-            }
-        }
-    }
-
-    // MARK: - Tap-to-jump
-
-    private func jumpToTrack(_ track: PlaylistTrack) {
-        guard let index = track.playlistIndex else {
-            os_log(.error, log: logger, "❌ Queue: track has no playlist index, cannot jump")
-            return
-        }
-        guard index != currentIndex else { return }
-
-        os_log(.info, log: logger, "⏭️ Queue: jumping to track %d (%{public}s)", index, track.title)
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": [ControlledPlayer.shared.targetID, ["playlist", "index", index]]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { _ in
-            // Server broadcasts track-change; .onChange(currentTrackTitle) refetches and re-scrolls.
-        }
     }
 }
 
@@ -274,48 +188,6 @@ private struct QueueList: View, Equatable {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, minHeight: 400)
-    }
-}
-
-// MARK: - Queue status
-
-/// What a `status` reply says about the queue as a whole.
-struct QueueStatus {
-    let playerID: String
-    /// Changes when the queue is edited, not when the song changes. Missing for an empty queue.
-    let timestamp: Double?
-    let trackCount: Int?
-    let currentIndex: Int?
-    let isShuffled: Bool
-    /// First row of the reply: the current track when asked with "-", 1.
-    let firstRow: PlaylistTrack?
-
-    init(playerID: String, result: [String: Any]) {
-        // LMS sends these as numbers or as strings.
-        func number(_ key: String) -> Double? {
-            (result[key] as? Double) ?? (result[key] as? String).flatMap(Double.init)
-        }
-        self.playerID = playerID
-        timestamp = number("playlist_timestamp")
-        trackCount = number("playlist_tracks").flatMap { Int(exactly: $0) }
-        currentIndex = number("playlist_cur_index").flatMap { Int(exactly: $0) }
-        isShuffled = number("playlist shuffle") != 0
-        firstRow = (result["playlist_loop"] as? [[String: Any]])
-            .flatMap { PlaylistTrack.parseLoop(Array($0.prefix(1))).first }
-    }
-
-    /// True when `rows`, loaded with the `loaded` reply, are still this queue
-    /// and only the highlight has to move. Anything missing or different: false.
-    func confirms(rows: [PlaylistTrack], loadedWith loaded: QueueStatus?, highlighted: Int) -> Bool {
-        guard let loaded, playerID == loaded.playerID,
-              let timestamp, timestamp == loaded.timestamp,
-              let trackCount, trackCount == loaded.trackCount, trackCount == rows.count,
-              let currentIndex, rows.indices.contains(currentIndex) else { return false }
-        // A skip past the end can reshuffle the queue without a new timestamp
-        // (playlistJumpCommand with reshuffleOnRepeat).
-        if isShuffled && currentIndex < highlighted { return false }
-        // New radio titles and redirected streams don't change the timestamp either.
-        return firstRow == rows[currentIndex] && firstRow?.playlistIndex == currentIndex
     }
 }
 

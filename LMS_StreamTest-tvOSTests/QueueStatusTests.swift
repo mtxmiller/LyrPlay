@@ -66,9 +66,13 @@ struct QueueStatusTests {
         #expect(!confirms(reply(index: 2, ["playlist_loop": [row(3)]])))
     }
 
-    @Test func shuffledAndIndexWentDown_loadsAgain() {
-        // Skip past the end with "reshuffle on repeat": new order, old timestamp.
+    @Test func shuffledAndNotTheNextRow_loadsAgain() {
+        // A jump past the end with "reshuffle on repeat": new order, old
+        // timestamp, and the index it lands on can be lower, equal or higher.
         #expect(!confirms(reply(index: 0, shuffle: 1), highlighted: 3))
+        #expect(!confirms(reply(index: 3, shuffle: 1), highlighted: 1))
+        #expect(confirms(reply(index: 3), highlighted: 1))   // not shuffled: a plain jump
+        #expect(confirms(reply(index: 1, shuffle: 1), highlighted: 1))
     }
 
     @Test func incompleteRows_loadAgain() {

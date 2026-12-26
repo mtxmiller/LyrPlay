@@ -12,6 +12,11 @@ import AVFoundation
 
 extension Notification.Name {
     static let slimProtoDidConnect = Notification.Name("SlimProtoDidConnect")
+    #if os(tvOS)
+    /// A reply of the 3 s status poll for this player, as userInfo["result"]
+    /// (Up Next follows the queue from it instead of polling itself).
+    static let lmsPlayerStatusPolled = Notification.Name("LMSPlayerStatusPolled")
+    #endif
     /// Settings changed the player's ReplayGain mode; `userInfo["mode"]` is the
     /// raw value. The offline copies' gain follows (bd i1qs).
     static let replayGainModeChanged = Notification.Name("LyrPlayReplayGainModeChanged")
@@ -4703,6 +4708,9 @@ extension SlimProtoCoordinator {
             }
             
             noteQueueTimestamp(result)
+            #if os(tvOS)
+            NotificationCenter.default.post(name: .lmsPlayerStatusPolled, object: self, userInfo: ["result": result])
+            #endif
 
             // Extract REAL server time from server response
             let serverTime = result["time"] as? Double ?? 0.0
