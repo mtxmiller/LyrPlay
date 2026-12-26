@@ -1483,6 +1483,8 @@ class SlimProtoCoordinator: ObservableObject {
         // This is when we should send STMs (track started playing)
         // Only after RESP and STMc have been sent
         sendPlaybackEvent("STMs")
+        // As in handleDecoderDidStartPlayback.
+        if holdUnpauseForPendingUserPause() { audioManager.pause() }
     }
     
     deinit {
@@ -5007,6 +5009,7 @@ extension SlimProtoCoordinator {
             resumeInPlaceCheck = nil
             remotePlayIntent = nil
             copyFallbackForPlay = nil
+            sendJSONRPCPlayGeneration += 1   // no late retry of a failed Play
         }
 
         if command.lowercased() != "pause" {
@@ -5763,6 +5766,7 @@ extension SlimProtoCoordinator {
             return
         }
         let playerID = settings.playerMACAddress
+        let intent = userPauseIntent
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
@@ -5778,6 +5782,7 @@ extension SlimProtoCoordinator {
 
                     if mode == "pause" || mode == "stop" {
                         os_log(.info, log: self.logger, "✅ Server confirmed paused (mode: %{public}s)", mode)
+                        self.userPauseConfirmed(byMode: mode, intent: intent)
                         completion?(true)
                         return
                     }
@@ -6425,6 +6430,7 @@ extension SlimProtoCoordinator {
         let played = reconnectTargetTrack
         let anyTrack = reconnectTargetFromLifeboat
         let pausedOffline = lifeboatPausedLocally
+        let pauseBefore = userPauseIntent
         // Muted: no need to let the restart run long (it only has to be playing).
         // Paused offline: nothing to wait for, the silent recovery lands paused.
         let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : 3.0)
@@ -6442,6 +6448,8 @@ extension SlimProtoCoordinator {
                 DispatchQueue.main.async {
                     guard let self = self, self.currentSessionEpoch == epoch else { return }
                     guard self.stillOnItsConnection(operation) else { self.liftLifeboatRestartMute(); return }
+                    // A pause pressed since the correction started wins.
+                    let pausedOffline = pausedOffline || (self.userPauseIntent != nil && self.userPauseIntent != pauseBefore)
                     let result = response["result"] as? [String: Any]
                     if result == nil && !pausedOffline { self.liftLifeboatRestartMute(); return }
                     let time = (result?["time"] as? Double) ?? 0
@@ -8486,16 +8494,20 @@ extension SlimProtoCoordinator {
         ]
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
             DispatchQueue.main.async {
-                // A recovery's jump may still start playback under this pause.
-                guard let self = self, !self.isRecoveryInProgress,
-                      self.userPausePendingSince != nil, self.userPauseIntent == intent,
-                      let mode = (response["result"] as? [String: Any])?["mode"] as? String,
+                guard let mode = (response["result"] as? [String: Any])?["mode"] as? String,
                       mode == "pause" || mode == "stop" else { return }
-                os_log(.default, log: self.logger, "⏸️ LMS confirmed the user's pause (mode %{public}s)", mode)
-                self.userPausePendingSince = nil
-                self.outputUnderrunReportedAt = nil
+                self?.userPauseConfirmed(byMode: mode, intent: intent)
             }
         }
+    }
+
+    /// LMS's status, asked under the pause `intent`, says it is not playing.
+    private func userPauseConfirmed(byMode mode: String, intent: UUID?) {
+        // A recovery's jump may still start playback under this pause.
+        guard !isRecoveryInProgress, userPausePendingSince != nil, userPauseIntent == intent else { return }
+        os_log(.default, log: logger, "⏸️ LMS confirmed the user's pause (mode %{public}s)", mode)
+        userPausePendingSince = nil
+        outputUnderrunReportedAt = nil
     }
 
     /// strm 'u', or a song that starts by itself, while the user's pause awaits LMS: keep the engine paused and

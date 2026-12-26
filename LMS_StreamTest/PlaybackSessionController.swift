@@ -573,6 +573,8 @@ final class PlaybackSessionController {
     }
 
     private func handleCarPlayDisconnected() {
+        // The end of a call must not start the music on the phone.
+        interruptionContext = nil
         guard !shouldThrottleCarPlayEvent() else { return }
         os_log(.default, log: logger, "🚗 CarPlay disconnected - BASS auto-switching from CarPlay route")
         wasPlayingBeforeCarPlayDetach = playbackController?.isPlaying ?? false

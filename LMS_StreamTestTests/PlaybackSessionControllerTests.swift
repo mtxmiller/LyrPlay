@@ -166,6 +166,43 @@ final class PlaybackSessionControllerTests: XCTestCase {
         }
     }
 
+    /// The call goes on over the phone; its end must not start the music there.
+    func testLeavingTheCarDuringACallDropsTheResume() {
+        fakePlaybackController.isPlayingStub = true
+        fakeAudioSession.currentOutputsStub = [.carAudio]
+        postRouteChange(.newDeviceAvailable)
+        pass(0.7)
+        postInterruption(.began)
+        fakePlaybackController.isPlayingStub = false
+        fakeAudioSession.currentOutputsStub = [.builtInReceiver]
+        postRouteChange(.oldDeviceUnavailable)
+        pass(0.3)
+        postInterruption(.ended)
+        fakeAudioSession.currentOutputsStub = [.builtInSpeaker]
+        postRouteChange(.categoryChange)
+        pass(1)
+        XCTAssertFalse(fakeSlimProto.commandsSent.contains("play"), "\(fakeSlimProto.commandsSent)")
+    }
+
+    func testACallThatEndsInTheCarResumes() {
+        fakePlaybackController.isPlayingStub = true
+        fakeAudioSession.currentOutputsStub = [.carAudio]
+        postRouteChange(.newDeviceAvailable)
+        pass(0.7)
+        postInterruption(.began)
+        fakePlaybackController.isPlayingStub = false
+        postRouteChange(.categoryChange)
+        pass(0.3)
+        postInterruption(.ended)
+        pass(0.5)
+        XCTAssertEqual(fakeSlimProto.commandsSent, ["pause", "play"])
+    }
+
+    private func postInterruption(_ type: AVAudioSession.InterruptionType) {
+        notificationCenter.post(name: AVAudioSession.interruptionNotification, object: nil,
+                                userInfo: [AVAudioSessionInterruptionTypeKey: type.rawValue])
+    }
+
     private func leaveTheCar() {
         fakeSlimProto.holdsPauseCompletion = true
         fakeAudioSession.currentOutputsStub = [.carAudio]
