@@ -181,9 +181,8 @@ final class JiveItemClassifierTests: XCTestCase {
 
     func testHasLeafHint_PresetParamsFavoritesUrl_returnsTrue() {
         // Bandcamp Weekly leaf pattern: item carries presetParams with a
-        // favorites_url. No style:itemplay, no touchToPlay, no type=audio —
-        // presetParams is the only leaf signal the server provides.
-        let item = makeItem(presetParams: [
+        // favorites_url and a goAction. No style:itemplay, no touchToPlay, no type=audio.
+        let item = makeItem(goAction: "playControl", presetParams: [
             "favorites_title": "Mainframe",
             "favorites_type": "audio",
             "favorites_url": "https://bandcamp.com/stream_redirect?enc=mp3-128&track_id=1178320498"
@@ -205,6 +204,7 @@ final class JiveItemClassifierTests: XCTestCase {
         type: String? = nil,
         style: String? = nil,
         params: [String: Any] = [:],
+        goAction: String? = nil,
         presetParams: [String: Any]? = nil
     ) -> JiveItem {
         JiveItem(
@@ -214,7 +214,7 @@ final class JiveItemClassifierTests: XCTestCase {
             icon: nil,
             actions: [:],
             params: params,
-            goAction: nil,
+            goAction: goAction,
             addAction: nil,
             nextWindow: nil,
             type: type,
