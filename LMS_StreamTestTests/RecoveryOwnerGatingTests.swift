@@ -474,6 +474,33 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertEqual(b.jumps(), [])
     }
 
+    /// The user's own switch (Settings › Switch) and back.
+    func testTheUsersSwitchAndBackKeepsEachServersPositionAndCopies() {
+        settings.backupServerHost = "127.0.0.1"
+        settings.backupServerSlimProtoPort = b.slim.port
+        settings.backupServerWebPort = b.web.port
+        settings.isBackupServerEnabled = true
+        connect(to: a)
+        savePosition()
+
+        for (server, identity) in [(b!, Self.uuidB), (a!, Self.uuidA)] {
+            let before = server.slim.connectionCount
+            coordinator.switchToOtherServer()
+            XCTAssertTrue(runMain(upTo: 5) { server.slim.helo(ofConnection: before) != nil && self.coordinator.isConnected })
+            speak(server)
+            XCTAssertTrue(runMain(upTo: 8) { self.coordinator.serverVerification == .verified(identity) },
+                          "not verified (\(coordinator.serverVerification.logDescription))")
+            XCTAssertEqual(coordinator.savedCopiesServer, identity)
+            if server === b {
+                XCTAssertFalse(store.resumeUnit().hasTimestamp, "the primary's position is exposed on the backup")
+                savePosition(index: 5, position: 50)
+            }
+        }
+        assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
+        assertSet(of: Self.uuidB, index: 5, position: 50, timestamp: true)
+        XCTAssertEqual(a.jumps() + b.jumps(), [])
+    }
+
     // MARK: - The reconnect HELO and the session's server
 
     private func playAndPause(on server: Server) {

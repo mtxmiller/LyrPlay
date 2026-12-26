@@ -631,6 +631,7 @@ private struct OfflineDownloadRing: View {
 }
 
 struct ServerSettingsView: View {
+    @EnvironmentObject private var coordinator: SlimProtoCoordinator
     @StateObject private var settings = SettingsManager.shared
     @State private var showingConnectionTest = false
     @State private var showingMACInfo = false
@@ -678,7 +679,7 @@ struct ServerSettingsView: View {
                         Text(settings.currentActiveServer.displayName)
                             .foregroundColor(.secondary)
                         Button("Switch") {
-                            settings.switchToOtherServer()
+                            coordinator.switchToOtherServer()
                         }
                         .buttonStyle(.bordered)
                         .disabled(settings.backupServerHost.isEmpty)

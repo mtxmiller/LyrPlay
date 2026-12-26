@@ -1314,6 +1314,14 @@ class SlimProtoCoordinator: ObservableObject {
         os_log(.info, log: logger, "Server settings updated and tracked - Host: %{public}s, Port: %d", host, port)
     }
 
+    /// Settings › Switch: the user's own change of server. (An automatic
+    /// failover connects by itself, see connectionManagerShouldReconnect.)
+    func switchToOtherServer() {
+        settings.switchToOtherServer()
+        updateServerSettings(host: settings.activeServerHost, port: UInt16(settings.activeServerSlimProtoPort))
+        Task { await restartConnection() }
+    }
+
     func resetConnectionManager() {
         // Reset ALL reconnection tracking to prevent failover interference when user manually changes servers
         connectionManager.resetAllReconnectionTracking()
@@ -2956,7 +2964,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
             followSavedCopiesServer()
 
             // Update client with backup server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
@@ -2980,7 +2988,7 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
             followSavedCopiesServer()
 
             // Update client with primary server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
