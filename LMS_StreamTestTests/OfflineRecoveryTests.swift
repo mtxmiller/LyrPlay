@@ -272,8 +272,8 @@ final class OfflineRecoveryTests: XCTestCase {
     }
 
     /// LMS forgot the player: it loads its queue in another order and starts it from the top.
-    private func lmsStartsTheQueueAgain(autostart: Character = "1") throws -> StallingStream {
-        let first = try StallingStream(audioSeconds: 60, ofSeconds: 60)
+    private func lmsStartsTheQueueAgain(autostart: Character = "1", answersAfter delay: TimeInterval = 0) throws -> StallingStream {
+        let first = try StallingStream(audioSeconds: 60, ofSeconds: 60, answersAfter: delay)
         coordinator.didStartDirectStream(url: first.url, format: "WAV", startTime: 0, replayGain: 1, autostart: autostart.asciiValue!)
         return first
     }
@@ -290,13 +290,13 @@ final class OfflineRecoveryTests: XCTestCase {
     }
 
     /// Paused at about 3 s while offline, then LMS starts its queue again.
-    private func pauseOfflineThenLMSForgets(autostart: Character = "1") throws -> StallingStream {
+    private func pauseOfflineThenLMSForgets(autostart: Character = "1", answersAfter delay: TimeInterval = 0) throws -> StallingStream {
         try playSong600OfflineAndReconnect(offline: {
             self.pass(3)
             self.coordinator.offlinePlayerCommand("pause")
         })
         XCTAssertTrue(coordinator.lifeboatPausedLocally, "precondition: paused offline")
-        let first = try lmsStartsTheQueueAgain(autostart: autostart)
+        let first = try lmsStartsTheQueueAgain(autostart: autostart, answersAfter: delay)
         XCTAssertTrue(audio.isSilentRecoveryMuted, "precondition: taken for a forgotten player's restart")
         return first
     }
@@ -306,6 +306,38 @@ final class OfflineRecoveryTests: XCTestCase {
         let first = try pauseOfflineThenLMSForgets(autostart: autostart)
         defer { first.stop() }
         return runMain(upTo: seconds) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
+    }
+
+    /// A jump while the restart's request is still out would lose its stream to that request.
+    func testAForgottenPlayerPausedOfflineIsMovedOnceLMSsRestartHasOpened() throws {
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        let first = try pauseOfflineThenLMSForgets(answersAfter: 2)
+        defer { first.stop() }
+        XCTAssertFalse(runMain(upTo: 1.5) { !self.jumps().isEmpty }, "jumped while the restart was still opening")
+        XCTAssertTrue(runMain(upTo: 3) { !self.jumps().isEmpty }, "LMS was not moved to the paused song")
+        XCTAssertTrue(audio.isSilentRecoveryMuted, "a paused listener heard music")
+        assertOneJump(to: 600, at: 3)
+    }
+
+    /// The restart's 'u' comes as the jump goes out: LMS takes a pause sent for
+    /// that song before the jump, and then plays the jump's song.
+    func testAForgottenPlayerPausedOfflineIsPausedOnceTheJumpsSongPlays() throws {
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        let first = try pauseOfflineThenLMSForgets(autostart: "0")
+        defer { first.stop() }
+        XCTAssertTrue(runMain(upTo: 5) { !self.jumps().isEmpty }, "LMS was not moved to the paused song")
+        strm("u")
+        strm("q")
+        pass(0.3)
+        let pauses = { self.web.requests(since: 0).filter { $0.contains(#"["pause","1"]"#) } }
+        let restored = try lmsStartsTheQueueAgain(autostart: "0")
+        defer { restored.stop() }
+        pass(1)
+        XCTAssertEqual(pauses(), [], "paused before the jump's song played")
+        XCTAssertTrue(audio.isSilentRecoveryMuted, "a paused listener heard music")
+        strm("u")
+        XCTAssertTrue(runMain(upTo: 3) { !pauses().isEmpty }, "LMS was not paused")
+        XCTAssertTrue(audio.isSilentRecoveryMuted, "a paused listener heard music")
     }
 
     /// However long the search through LMS's queue takes, its restart stays
@@ -524,7 +556,7 @@ private final class StallingStream {
     private let queue = DispatchQueue(label: "OfflineRecoveryTests.stream")
     private var connections: [NWConnection] = []
 
-    init(audioSeconds: Int, ofSeconds: Int) throws {
+    init(audioSeconds: Int, ofSeconds: Int, answersAfter delay: TimeInterval = 0) throws {
         let whole = WebServer.silentWAV(seconds: ofSeconds)
         let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: \(whole.count)\r\n\r\n"
         let start = Data(head.utf8) + whole.prefix(audioSeconds * 44_100 * 4)
@@ -534,7 +566,7 @@ private final class StallingStream {
             self.connections.append(connection)
             connection.start(queue: self.queue)
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
-                connection.send(content: start, completion: .idempotent)
+                self.queue.asyncAfter(deadline: .now() + delay) { connection.send(content: start, completion: .idempotent) }
             }
         }
         try startAndWait(listener, on: queue)

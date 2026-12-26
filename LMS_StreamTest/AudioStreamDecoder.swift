@@ -178,6 +178,8 @@ class AudioStreamDecoder {
 
     /// The current decoder stream as the control plane may see it.
     struct StreamState: Equatable {
+        /// The current start got its stream (false while its request is still out, and after a stop).
+        var opened: Bool
         /// The HTTP download is still open.
         var connected: Bool
         /// The decode ended at the end of its data (STMd was due).
@@ -194,7 +196,8 @@ class AudioStreamDecoder {
         // decodeCompletedNaturally is consumed by the drain (handleBufferEnd);
         // lastDecodeEndSeconds survives it, so a drained natural end still reads
         // as one here and isn't taken for a cut (rig O13: a jump to the end).
-        return StreamState(connected: statStreamConnected,
+        return StreamState(opened: isDecoding || lastDecodeEndSeconds != nil,
+                           connected: statStreamConnected,
                            completedNaturally: decodeCompletedNaturally || lastDecodeEndSeconds != nil,
                            decodedEndSeconds: lastDecodeEndSeconds,
                            decodingAhead: trackBoundaryPosition != nil)

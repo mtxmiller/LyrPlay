@@ -6545,11 +6545,14 @@ extension SlimProtoCoordinator {
                     // silent recovery mutes, jumps and pauses; it owns the mute now).
                     os_log(.info, log: self.logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
                            target.index, target.position)
-                    self.lifeboatRestartMuted = false
-                    self.userPausePendingSince = nil  // the silent recovery needs its own 'u'
-                    RecoveryStore.shared.save(index: target.index, position: target.position, at: Date())
-                    // LMS's restart says "play": still land paused (review H5).
-                    self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
+                    self.whenLMSsRestartHasOpened(operation, epoch: epoch) { [weak self] in
+                        guard let self = self else { return }
+                        self.lifeboatRestartMuted = false
+                        self.userPausePendingSince = nil  // the silent recovery needs its own 'u'
+                        RecoveryStore.shared.save(index: target.index, position: target.position, at: Date())
+                        // LMS's restart says "play": still land paused (review H5).
+                        self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
+                    }
                     return
                 }
                 guard Self.forgottenRestartNeedsJump(serverIndex: index, serverTime: time, mode: mode,
@@ -6590,6 +6593,19 @@ extension SlimProtoCoordinator {
                     DispatchQueue.main.async { self?.liftLifeboatRestartMute(after: 1.0) }
                 }
             }
+        }
+    }
+
+    /// LMS gives a player's stream to whichever request comes first: a jump
+    /// while the restart's request is still out loses its stream to that one,
+    /// the open fails and LMS skips to the next song. After 5 s it goes anyway.
+    private func whenLMSsRestartHasOpened(_ operation: RecoveryOperation, epoch: Int, checksLeft: Int = 50,
+                                          then jump: @escaping () -> Void) {
+        guard currentSessionEpoch == epoch else { return }
+        guard stillOnItsConnection(operation) else { liftLifeboatRestartMute(); return }
+        if checksLeft == 0 || audioManager.pushStreamState().opened { jump(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.whenLMSsRestartHasOpened(operation, epoch: epoch, checksLeft: checksLeft - 1, then: jump)
         }
     }
 
@@ -8403,6 +8419,7 @@ extension SlimProtoCoordinator {
     }
 
     func handleDecoderDidStartPlayback() {
+        let started = lastServerStreamStartAt   // read here: the next stream may arrive before main runs
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.streamPlaybackStarted = true
@@ -8410,7 +8427,10 @@ extension SlimProtoCoordinator {
             // server's playback coming back: keep the hold (and the reconnects).
             if self.lifeboatHoldsSession { return }
             self.endOutageHold(reason: "playback started")
-            if let generation = self.silentRecoveryPauseGeneration {
+            // Only for the jump's own stream: a pause sent as the stream before it
+            // starts is undone by the jump, and the music plays.
+            if let generation = self.silentRecoveryPauseGeneration,
+               let started = started, let sent = self.silentRecoveryJumpSentAt, started >= sent {
                 self.sendSilentRecoveryPause(generation: generation, reason: "silent stream playing")
             }
         }
