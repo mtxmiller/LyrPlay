@@ -73,7 +73,7 @@ final class CarPlayOpenListTests: XCTestCase {
         return bodies.filter { body in
             let json = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
             guard let command = (json?["params"] as? [Any])?.last as? [Any], let name = command.first as? String else { return false }
-            return ["playlistcontrol", "playlist", "play", "button", "stop"].contains(name) && command.last as? String != "?"
+            return ["playlistcontrol", "playlist", "play", "button", "stop", "hitsplaylist"].contains(name) && command.last as? String != "?"
         }
     }
 
@@ -162,6 +162,93 @@ final class CarPlayOpenListTests: XCTestCase {
         _ = try rows { scene.playAlbum(album) }
         try switchServer()
         XCTAssertEqual(try rows { tap("One") }, ["The server changed"])
+    }
+
+    /// Shows an artist's albums, with the Hits rows, from the first server.
+    private func openArtist() throws {
+        settings.serverWebPort = web.port
+        web.respond { body in
+            if body.contains(#""can""#) { return (200, #"{"result":{"_can":1}}"#) }
+            if body.contains("artistinfo") {
+                return (200, #"{"result":{"item_loop":[{"text":"Hits","actions":{"go":{"params":{"item_id":"5"}}}}]}}"#)
+            }
+            return (200, #"{"result":{"count":0}}"#)
+        }
+        let shown = try rows { scene.showArtistAlbums(artist: Artist(id: "3", name: "Someone", albumCount: nil), server: settings.serverToken) }
+        XCTAssertTrue(shown.contains("Play Hits + Similar"), "precondition: \(shown)")
+    }
+
+    private func waitForHeldRequest(at server: WebServer) {
+        let deadline = Date().addingTimeInterval(4)
+        while server.heldCount == 0, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertEqual(server.heldCount, 1, "precondition: the request is waiting for its answer")
+    }
+
+    func testHitsOfAnotherServersArtistAreNotPlayed() throws {
+        for text in ["Play Hits", "Play Hits + Similar"] {
+            try openArtist()
+            try switchServer()
+            XCTAssertEqual(try rows { tap(text) }, ["The server changed"], text)
+            carPlay.popToRootTemplate(animated: false, completion: nil)
+        }
+
+        // Between the requests of Hits + Similar.
+        try openArtist()
+        web.holdRequests(containing: "artistinfo")
+        tap("Play Hits + Similar")
+        waitForHeldRequest(at: web)
+        try switchServer()
+        let menu = #"{"result":{"item_loop":[{"text":"Hits","actions":{"go":{"params":{"item_id":"5"}}}}]}}"#
+        XCTAssertEqual(try rows { web.releaseHeld(with: menu) }, ["The server changed"])
+        carPlay.popToRootTemplate(animated: false, completion: nil)
+
+        // While the artist's screen still asks for the plugin.
+        settings.serverWebPort = web.port
+        web.holdRequests(containing: #""can""#)
+        scene.showArtistAlbums(artist: Artist(id: "3", name: "Someone", albumCount: nil), server: settings.serverToken)
+        waitForHeldRequest(at: web)
+        try switchServer()
+        XCTAssertEqual(try rows { web.releaseHeld(with: #"{"result":{"_can":1}}"#) }, ["The server changed"])
+
+        XCTAssertEqual(otherServers.flatMap { $0.requests(since: 0) }.filter { $0.contains("artist_id") }, [], "the other server was asked")
+    }
+
+    func testAListIsNotAskedFromAnotherServerEvenIfTheFirstOneReturns() throws {
+        let opens = [
+            ("More (8 remaining)", "tracks", { self.scene.handlePlaylistSelection(playlist: self.playlist) }),
+            ("Couldn't load", "tracks", { self.scene.handlePlaylistSelection(playlist: self.playlist) }),
+            ("Couldn't load", "titles", { self.scene.playAlbum(self.album) })
+        ]
+        for (text, marker, open) in opens {
+            settings.serverWebPort = web.port
+            if text == "Couldn't load" {
+                answer("busy", status: 503)
+            } else {
+                answer(#"{"result":{"count":9,"playlisttracks_loop":[{"id":1,"title":"One","playlist index":0}]}}"#)
+            }
+            XCTAssertTrue(try rows(after: open).contains(text), "precondition")
+            try switchServer()
+            let other = try XCTUnwrap(otherServers.last)
+            XCTAssertEqual(try rows {
+                other.holdRequests(containing: marker)
+                tap(text)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+                settings.serverWebPort = web.port
+                other.releaseHeld(with: #"{"result":{"count":1,"titles_loop":[{"id":1,"title":"Wrong"}],"playlisttracks_loop":[{"id":1,"title":"Wrong","playlist index":0}]}}"#)
+            }, ["The server changed"], text)
+            carPlay.popToRootTemplate(animated: false, completion: nil)
+        }
+
+        // A reload nobody asked for leaves the page alone.
+        settings.serverWebPort = web.port
+        answer(#"{"result":{"count":1,"playlisttracks_loop":[{"id":1,"title":"One","playlist index":0}]}}"#)
+        XCTAssertEqual(try rows { scene.handlePlaylistSelection(playlist: playlist) }, ["Play All", "One"])
+        try switchServer()
+        scene.sessionConfiguration(CPSessionConfiguration(delegate: scene), limitedUserInterfacesChanged: .lists)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(shownRows.map { $0.text }, ["Play All", "One"])
+
+        XCTAssertEqual(otherServers.flatMap { $0.requests(since: 0) }.filter { $0.contains("tracks") || $0.contains("titles") }, [], "the other server was asked")
     }
 
     func testTheTryAgainRowIsBusyUntilTheAnswer() throws {

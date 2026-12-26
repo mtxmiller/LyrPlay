@@ -1438,6 +1438,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         guard let coordinator = AudioManager.shared.slimClient else { return }
         // The screen the tap came from; a reply after the user left it is dropped.
         let tappedFrom = interfaceController?.topTemplate
+        let server = SettingsManager.shared.serverToken
         let playerID = SettingsManager.shared.playerMACAddress
 
         // tag "a" = artist name, "s" = artist_id (absent for radio and other streams).
@@ -1480,7 +1481,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 // rebuild as home, Now Playing, artist (like Up Next), so the artist
                 // and an album opened from it stay below the cap (at most 4).
                 guard depth >= CarPlaySceneDelegate.maxTemplateDepth - 2 else {
-                    self.showArtistAlbums(artist: artist, from: top)
+                    self.showArtistAlbums(artist: artist, server: server, from: top)
                     return
                 }
                 let nowPlaying = CPNowPlayingTemplate.shared
@@ -1493,7 +1494,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                    error?.localizedDescription ?? "refused")
                         }
                         // Above whatever is really on top, so the list is never dropped here.
-                        self.showArtistAlbums(artist: artist, from: self.interfaceController?.topTemplate)
+                        self.showArtistAlbums(artist: artist, server: server, from: self.interfaceController?.topTemplate)
                     }
                 }
             }
@@ -2215,6 +2216,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             "params": ["", ["artists", offset, pageSize, "role_id:ALBUMARTIST"]]
         ]
 
+        let server = SettingsManager.shared.serverToken
         let generation = existing.map { beginReload($0) }
         coordinator.sendJSONRPCCommandDirect(fetchCommand) { [weak self] response in
             DispatchQueue.main.async {
@@ -2247,7 +2249,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     )
 
                     item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                        self?.showArtistAlbums(artist: artist)
+                        self?.showArtistAlbums(artist: artist, server: server)
                         completion()
                     }
 
@@ -2389,6 +2391,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     private func showRandomArtists() {
         os_log(.info, log: logger, "🎤 Fetching random artists for CarPlay")
 
+        let server = SettingsManager.shared.serverToken
         fetchRandomArtists { [weak self] artists in
             guard let self = self else { return }
 
@@ -2410,7 +2413,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 )
 
                 item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                    self?.showArtistAlbums(artist: artist)
+                    self?.showArtistAlbums(artist: artist, server: server)
                     completion()
                 }
 
@@ -2428,7 +2431,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// `from`: the screen it's opened from; the list shows only if that is still on top.
-    private func showArtistAlbums(artist: Artist, replacing: CPTemplate? = nil, from: CPTemplate? = nil) {
+    /// `server`: the server the artist came from (`serverToken`).
+    func showArtistAlbums(artist: Artist, server: String, replacing: CPTemplate? = nil, from: CPTemplate? = nil) {
         let from = replacing == nil ? (from ?? interfaceController?.topTemplate) : nil
         os_log(.info, log: logger, "🎤 Fetching albums for artist: %{public}s", artist.name)
 
@@ -2438,10 +2442,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             // Built on each load, so a reload after a style change recolors the icons.
             let leading: () -> [CPListSection] = { [weak self] in
                 guard let self = self, hitsAvailable else { return [] }
-                return [CPListSection(items: self.hitsItems(for: artist))]
+                return [CPListSection(items: self.hitsItems(for: artist, server: server))]
             }
 
-            self.showPagedList(title: artist.name, leadingSections: leading, usesIcons: hitsAvailable,
+            self.showPagedList(title: artist.name, server: server, leadingSections: leading, usesIcons: hitsAvailable,
                                emptyText: "No albums", replacing: replacing, from: from) { [weak self] offset, limit, done in
                 guard let self = self else { return }
                 self.fetchArtistAlbums(artistId: artist.id, offset: offset, limit: limit) { [weak self] albums, total in
@@ -2480,6 +2484,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                answered: @escaping () -> Void = {},
                                fetchPage: @escaping (_ offset: Int, _ limit: Int,
                                                      _ completion: @escaping ([CPListItem]?, Int) -> Void) -> Void) {
+        // Asked before the request and again with its answer: the server may
+        // change, and change back, in between. A reload the user didn't ask for
+        // keeps the page; a tap on it tells them.
+        func mayShow(from: CPTemplate?) -> Bool {
+            existing == nil ? isStillOn(server, title: title, replacing: replacing, from: from)
+                            : server == SettingsManager.shared.serverToken
+        }
         let limit = listRowLimit
         let leadingRows = offset == 0 ? leadingSections().reduce(0) { $0 + $1.items.count } : 0
         // The screen this list is opened from: the caller's (taken at tap time)
@@ -2487,17 +2498,17 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         // dropped. More pages and reloads have their own screen to replace.
         let origin = (existing == nil && replacing == nil) ? (from ?? interfaceController?.topTemplate) : nil
         let room = max(2, limit - leadingRows)
+        guard mayShow(from: origin) else {
+            answered()
+            return
+        }
         let generation = existing.map { beginReload($0) }
 
         fetchPage(offset, room) { [weak self] rows, total in
             answered()
             guard let self = self else { return }
-            if let existing = existing {
-                // A reload the user didn't ask for keeps the page; a tap on it tells them.
-                guard self.isCurrentReload(existing, generation), server == SettingsManager.shared.serverToken else { return }
-            } else {
-                guard self.isStillOn(server, title: title, replacing: replacing, from: origin) else { return }
-            }
+            if let existing = existing, !self.isCurrentReload(existing, generation) { return }
+            guard mayShow(from: origin) else { return }
             guard let rows = rows else {
                 os_log(.error, log: self.logger, "❌ No page for %{public}s (offset %d)", title, offset)
                 guard existing == nil else { return }
@@ -2735,7 +2746,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    private func hitsItems(for artist: Artist) -> [CPListItem] {
+    private func hitsItems(for artist: Artist, server: String) -> [CPListItem] {
         let hitsItem = CPListItem(
             text: "Play Hits",
             detailText: "This artist's top tracks in your library",
@@ -2744,7 +2755,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             accessoryType: .none
         )
         hitsItem.handler = { [weak self] item, completion in
-            self?.playHits(artist: artist, item: item as? CPListItem, completion: completion)
+            self?.playHits(artist: artist, server: server, item: item as? CPListItem, completion: completion)
         }
 
         let similarItem = CPListItem(
@@ -2755,7 +2766,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             accessoryType: .none
         )
         similarItem.handler = { [weak self] item, completion in
-            self?.playHitsWithSimilar(artist: artist, item: item as? CPListItem, completion: completion)
+            self?.playHitsWithSimilar(artist: artist, server: server, item: item as? CPListItem, completion: completion)
         }
 
         return [hitsItem, similarItem]
@@ -2772,7 +2783,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         return nil
     }
 
-    private func playHits(artist: Artist, item: CPListItem?, completion: @escaping () -> Void) {
+    private func playHits(artist: Artist, server: String, item: CPListItem?, completion: @escaping () -> Void) {
+        guard isStillOn(server, title: artist.name, replacing: interfaceController?.topTemplate) else {
+            completion()
+            return
+        }
         guard let coordinator = AudioManager.shared.slimClient else {
             completion()
             return
@@ -2812,7 +2827,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// plugin's artist menu (Hits > Expand with similar artists > Play all), the
     /// same rows Material shows. Walk that menu by label. Item ids are positional
     /// and depend on which other plugins add artist menu rows, so never hardcode them.
-    private func playHitsWithSimilar(artist: Artist, item: CPListItem?, completion: @escaping () -> Void) {
+    private func playHitsWithSimilar(artist: Artist, server: String, item: CPListItem?, completion: @escaping () -> Void) {
+        let artistScreen = interfaceController?.topTemplate
         os_log(.info, log: logger, "🔥 Play Hits + Similar for %{public}s", artist.name)
 
         let steps: [(String) -> Bool] = [
@@ -2828,6 +2844,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
 
         func walk(step: Int, itemID: String?) {
+            guard isStillOn(server, title: artist.name, replacing: artistScreen) else {
+                completion()
+                return
+            }
             artistInfoItems(artistID: artist.id, itemID: itemID) { [weak self] items in
                 guard let self = self else { return }
                 guard let items = items else {
@@ -2901,7 +2921,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
     /// Opens the album's artist. Looks the artist up from the album, since the
     /// album lists don't carry an artist id.
-    private func goToArtist(album: Album, completion: @escaping () -> Void) {
+    private func goToArtist(album: Album, server: String, completion: @escaping () -> Void) {
+        guard isStillOn(server, title: album.name, replacing: interfaceController?.topTemplate) else {
+            completion()
+            return
+        }
         guard let coordinator = AudioManager.shared.slimClient else {
             completion()
             return
@@ -2930,7 +2954,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 let artistIDs = "\(rawID)"
                 let primaryID = artistIDs.split(separator: ",").first.map(String.init) ?? artistIDs
                 let name = (first["artist"] as? String) ?? album.artist
-                self.showArtistAlbums(artist: Artist(id: primaryID, name: name, albumCount: nil), replacing: albumScreen)
+                self.showArtistAlbums(artist: Artist(id: primaryID, name: name, albumCount: nil),
+                                      server: server, replacing: albumScreen)
             }
         }
     }
@@ -3296,6 +3321,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         // Fetch album tracks and show track list (similar to playlist behavior)
         let openedFrom = interfaceController?.topTemplate
+        guard isStillOn(server, title: album.name, replacing: replacing, from: openedFrom) else {
+            answered()
+            return
+        }
         fetchAlbumTracks(album: album) { [weak self] tracks in
             answered()
             guard let self = self else { return }
@@ -3422,7 +3451,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 accessoryType: .disclosureIndicator
             )
             goToArtistItem.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                self?.goToArtist(album: album, completion: completion)
+                self?.goToArtist(album: album, server: server, completion: completion)
             }
             return [CPListSection(items: [goToArtistItem])]
         }
