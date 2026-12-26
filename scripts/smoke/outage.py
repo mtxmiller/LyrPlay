@@ -49,7 +49,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O17 | phase 2: as O16, killed 6s after the seek (the 3s time poll has caught up) | as O16 |
 | O18 | phase 2: 120s offline, back for 2s, 25s offline again (during the reconnect jump) | as O6 (±8s) |
 | O19 | phase 2: 240s offline; meanwhile another controller inserts an album after the current track | LMS on the song played offline (found by id), at the time played there (±8s) |
-| O20 | phase 2: offline Pause, 330s outage (LMS forgets the player) | LMS paused afterwards, time not moving |
+| O20 | phase 2: offline Pause, 330s outage (LMS forgets the player) | LMS paused afterwards at the track and time where Pause was pressed (±5s), time not moving |
 | O21 | phase 2: as O13 with a 330s outage (LMS forgets the player) | as O13 |
 | O22 | phase 2: the next track's copy deleted (failed download), outage across that boundary | offline playback stops there; LMS back at the end of that track or the start of the next, never replaying what was heard |
 | O23 | phase 2: 150s offline; LyrPlay backgrounded (Settings app in front) 30s and foregrounded meanwhile | as O6 (±8s); screenshot of the offline player saved |
@@ -789,22 +789,26 @@ def o19_queue_edited_offline(oracle, album_id):
 
 def o20_paused_offline_forgotten(oracle, album_id):
     # Offline Pause, then LMS forgets the player (> 300s). Back: LMS must be
-    # paused at the paused time, not playing LMS's own restart.
-    fresh_start(oracle, album_id, settle=25)
+    # paused where Pause was pressed, not playing LMS's own restart.
+    s0, w0 = fresh_start(oracle, album_id, settle=25), time.time()
+    durations = oracle.playlist_durations()
     fault("/kill?scope=http")
     fault("/outage?secs=330&after=drop")
     print("   … outage 330s (after=drop)", flush=True)
     t0 = time.time()
     time.sleep(20); press("pause")
+    idx, at = expected_position(durations, s0["index"], s0["time"], time.time() - w0)
     time.sleep(max(0, 330 - (time.time() - t0)))
     deadline = time.time() + 45
     while time.time() < deadline and not connected(oracle):
         time.sleep(1)
     time.sleep(12)
     s = oracle.status()
-    print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s")
+    print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s; Pause was pressed at track {idx} {at:.1f}s")
     if s["mode"] != "pause":
         raise CheckFailed(f"LMS mode {s['mode']} after a pause made offline and a 330s outage, expected pause")
+    if s["index"] != idx or abs(s["time"] - at) > 5:
+        raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected the paused place: track {idx} {at:.1f}±5s")
     t = s["time"]
     time.sleep(3)
     if abs(oracle.status()["time"] - t) > 0.5:
