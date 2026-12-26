@@ -29,6 +29,11 @@ struct LoginCarryTests {
         #expect(carry(to: " nas.local ", 9000) == .keep)
     }
 
+    @Test func anIPv6AddressWithBracketsIsTheSameServer() {
+        #expect(SettingsManager.loginCarry(savedHost: "fd00::1", savedWebPort: 9000,
+                                           newHost: "[FD00::1]", newWebPort: 9000) == .keep)
+    }
+
     @Test func firstServerAfterResetForgetsALeftoverLogin() {
         // No saved server (fresh install, the Keychain survived a reinstall).
         #expect(SettingsManager.loginCarry(savedHost: "", savedWebPort: 9000,
@@ -235,6 +240,13 @@ struct ServerEditorLoginTests {
         #expect(editor().fields == savedLogin)
         #expect(editor().transport == https)
         #expect(!editor().savedLoginIsSetAside)
+    }
+
+    @Test func typingBracketsAroundTheSavedIPv6AddressKeepsTheLogin() {
+        var form = ServerEditorLogin(saved: .init(host: "fd00::1", webPort: 9000, login: savedLogin, transport: https))
+        for typed in ["", "[", "[fd00::1", "[fd00::1]"] { form.endpointChanged(host: typed, webPort: 9000) }
+        #expect(form.fields == savedLogin)
+        #expect(form.login(forHost: "[fd00::1]", webPort: 9000) == savedLogin)
     }
 
     // MARK: B2: login and HTTPS settings travel together

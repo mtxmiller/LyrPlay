@@ -82,7 +82,7 @@ class SlimProtoCoordinator: ObservableObject {
     // only (all fetch sites dispatch to main), so no atomics needed. The accept
     // decision lives in MonotonicGate so it is unit-testable in isolation —
     // applyParsedMetadata depends on AudioManager and isn't unit-testable.
-    private var metadataFetchSeq: Int = 0
+    private(set) var metadataFetchSeq: Int = 0
     private var metadataGate = MonotonicGate()
     // Same guard for the 3 s status poll, plus the server and connection it was sent on.
     private var statusPollGate = StatusPollGate()
@@ -5855,7 +5855,11 @@ extension SlimProtoCoordinator {
             return
         }
         
-        var request = URLRequest(url: URL(string: settings.buildURLString(path: "/jsonrpc.js"))!)
+        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")) else {
+            os_log(.error, log: logger, "Invalid server URL for the metadata request")
+            return
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
