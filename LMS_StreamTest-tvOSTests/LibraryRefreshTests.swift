@@ -89,7 +89,7 @@ final class LibraryRefreshTests: XCTestCase {
     private func showLibrary() throws -> UIWindow {
         let coordinator = AudioManager.shared.slimClient ?? SlimProtoCoordinator(audioManager: AudioManager.shared)
         let library = LibraryView(coordinator: coordinator, nowPlaying: AudioManager.shared.getNowPlayingManager(),
-                                  settings: settings, retryDelay: 1_000_000_000)
+                                  settings: settings, retryDelay: 250_000_000, repeatDelay: 1_000_000_000)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: NavigationStack { library })
@@ -102,10 +102,18 @@ final class LibraryRefreshTests: XCTestCase {
         web.respond { $0.contains(#""home-extra","#) ? (500, "") : nil }
         let window = try showLibrary()
         XCTAssertTrue(runMain(upTo: 5) { self.shelfRequests() == 1 }, "precondition: the shelves were asked for", file: file, line: line)
-        runMain(upTo: 0.5) { false }   // the failure has arrived; its repeat waits 2 s
+        runMain(upTo: 0.5) { false }   // the failure has arrived; its repeat waits 1 s
         change(window)
-        runMain(upTo: 4) { false }
+        runMain(upTo: 2) { false }
         XCTAssertEqual(shelfRequests(), 1, "the shelves were asked for again", file: file, line: line)
+    }
+
+    /// What the app ships with: the tests above and below use shorter ones.
+    func testTheAppsOwnWaits() {
+        let coordinator = AudioManager.shared.slimClient ?? SlimProtoCoordinator(audioManager: AudioManager.shared)
+        let library = LibraryView(coordinator: coordinator, nowPlaying: AudioManager.shared.getNowPlayingManager(), settings: settings)
+        XCTAssertEqual(library.retryDelay, 30_000_000_000)
+        XCTAssertEqual(library.repeatDelay, 2_000_000_000)
     }
 
     func testAFailedRefreshIsNotRepeatedOnceTheScreenIsLeft() throws {

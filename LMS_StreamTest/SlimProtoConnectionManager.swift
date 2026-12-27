@@ -628,12 +628,14 @@ class SlimProtoConnectionManager {
         return true
     }
     
+    static var reconnectDelay: TimeInterval = 2
+
     private func scheduleReconnection() {
         cancelScheduledReconnection()
 
         // Fast retry for responsive failover to backup server; back off when
         // persisting through a long outage (bd 6lvg).
-        let delay: TimeInterval = (persistForPlayback && totalConsecutiveFailures >= 4) ? 10.0 : 2.0
+        let delay: TimeInterval = (persistForPlayback && totalConsecutiveFailures >= 4) ? 10.0 : Self.reconnectDelay
 
         os_log(.info, log: logger, "🔄 Scheduling reconnection in %.0f seconds", delay)
 

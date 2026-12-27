@@ -14,6 +14,7 @@ final class OpenAfterCarPlayTests: XCTestCase {
     private var savedDefaults: [String: Any]?
     private var saved: (host: String, slimPort: Int, webPort: Int, https: Bool, active: SettingsManager.ServerType, configured: Bool)?
     private var savedBackup: (host: String, slimPort: Int, webPort: Int, on: Bool, failover: Bool)?
+    private let waits = AppWaits()
     private var slim: SlimServer!
     private var backup: SlimServer?
     private var window: UIWindow?
@@ -34,6 +35,7 @@ final class OpenAfterCarPlayTests: XCTestCase {
     }
 
     override func tearDown() {
+        waits.putBack()
         window?.isHidden = true
         window = nil
         AudioManager.shared.slimClient?.endSessionForReset()
@@ -73,7 +75,12 @@ final class OpenAfterCarPlayTests: XCTestCase {
         AudioManager.shared.setSlimClient(coordinator)
         if !coordinator.isConnected { coordinator.connect() }
         XCTAssertTrue(runMain(upTo: 5) { coordinator.isConnected }, "precondition: connected")
-        runMain(upTo: 2) { false }   // a restart by the host's own screen is over
+        // A restart by the host's own screen (it takes 0.5 s) is over.
+        var steady = (connections: slim.connectionCount, since: Date())
+        XCTAssertTrue(runMain(upTo: 10) {
+            if !coordinator.isConnected || self.slim.connectionCount != steady.connections { steady = (self.slim.connectionCount, Date()) }
+            return Date().timeIntervalSince(steady.since) > 1.2
+        }, "precondition: one connection that stays")
         return coordinator
     }
 
@@ -99,9 +106,10 @@ final class OpenAfterCarPlayTests: XCTestCase {
     }
 
     func testOpeningThePhoneScreenConnectsWhenNothingIsConnected() throws {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         let coordinator = connectedCoordinator()
         coordinator.endSessionForReset()   // unlike disconnect(), no reconnect follows
-        runMain(upTo: 3) { false }
+        runMain(upTo: 1.5) { false }
         XCTAssertFalse(coordinator.isConnected, "precondition: nothing else connects")
         let before = slim.connectionCount
         try openThePhoneScreen()
@@ -175,6 +183,7 @@ final class OpenAfterCarPlayTests: XCTestCase {
     }
 
     func testAnAutomaticFailoverAndTheReturnKeepTheirFirstConnection() throws {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         let backup = try useBackup(automaticFailover: true)
         let coordinator = connectedCoordinator()
         try openThePhoneScreen()

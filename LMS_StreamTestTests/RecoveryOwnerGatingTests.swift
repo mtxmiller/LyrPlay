@@ -83,6 +83,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     private var savedDefaults: [String: Any]?
     private var saved: (host: String, slim: Int, web: Int, https: Bool, active: SettingsManager.ServerType,
                         backupHost: String, backupSlim: Int, backupWeb: Int, backupOn: Bool, failover: Bool)?
+    private let waits = AppWaits()
     private var a: Server!
     private var b: Server!
 
@@ -107,8 +108,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     }
 
     override func tearDown() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 5
-        SlimProtoCoordinator.pendingResumeLifetime = 60
+        waits.putBack()
         settings.enableAppOpenRecovery = true
         AudioManager.shared.slimClient?.endSessionForReset()
         a?.stop()
@@ -294,6 +294,22 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         pass(0.3)
     }
 
+    // MARK: - The app's own waits
+
+    /// Tests shorten these for themselves. What the app ships with:
+    func testTheAppsOwnWaits() {
+        XCTAssertEqual(SlimProtoCoordinator.staleListingWindow, 20)
+        XCTAssertEqual(SlimProtoCoordinator.identityWaitForPlay, 10)
+        XCTAssertEqual(SlimProtoCoordinator.undecidedReprobeInterval, 5)
+        XCTAssertEqual(SlimProtoCoordinator.pendingResumeLifetime, 60)
+        XCTAssertEqual(SlimProtoCoordinator.silentStreamChecks, 16)
+        XCTAssertEqual(SlimProtoCoordinator.forgottenRestartWait, 3)
+        XCTAssertEqual(SlimProtoCoordinator.forgottenRestartMuteLimit, 8)
+        XCTAssertEqual(SlimProtoCoordinator.queueLookupLimit, 10)
+        XCTAssertEqual(SlimProtoCoordinator.recentStreamWindow, 15)
+        XCTAssertEqual(SlimProtoConnectionManager.reconnectDelay, 2)
+    }
+
     // MARK: - One server: resume works as before
 
     func testAReconnectToTheSameServerJumpsToTheSavedPosition() {
@@ -431,6 +447,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// recorded as the first LMS, in conflict, until the other one has
     /// listed us twice, `staleListingWindow` apart, on one connection.
     func testAnAddressIsRecordedAsAnotherLMSOnlyAfterASecondListing() {
+        SlimProtoCoordinator.staleListingWindow = 4
         connect(to: a)
         savePosition()
         disconnect()
@@ -584,6 +601,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// another address where nothing speaks SlimProto (a tunnel or proxy
     /// with no LMS behind it, bd 92bz.20) takes the session from nobody.
     func testTheReconnectHeloIsOnlyForTheServerThatHasTheSession() {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         connect(to: a)
         playAndPause(on: a)
         XCTAssertEqual(coordinator.sessionServer, a.sessionName)
@@ -616,6 +634,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// The other server does speak: the session is its own from then on, and
     /// going back to the first is a new session there.
     func testASessionOnAnotherServerEndsTheFirstOnesReconnect() {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         connect(to: a)
         playAndPause(on: a)
         usePrimary(b)
@@ -720,6 +739,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// LMS's: the jump cannot be unsent, but nothing of it is saved as that
     /// LMS's, and the old one's position is kept.
     func testAnIdentityThatArrivesAfterTheJumpKeepsTheOldServersPosition() {
+        SlimProtoCoordinator.silentStreamChecks = 7   // 3.5 s: outlasts the checks before the reconnect
         connect(to: a)
         savePosition()
         disconnect()
@@ -790,7 +810,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// it is, and the resume is not lost: the app keeps asking, and the
     /// position is restored (silently, ending paused) when it answers.
     func testAPositionAtAnUnrecordedAddressIsRestoredOnceTheServerSaysWhichLMSItIs() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         XCTAssertFalse(store.resumeUnit().hasTimestamp)
         XCTAssertTrue(store.hasUndecidedPosition)
@@ -840,14 +860,14 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// The same, and the user presses Pause meanwhile: that wins. Nothing is
     /// restored behind their back later. (Play: see the round 2 tests.)
     func testAUserPauseEndsThePendingResume() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         recoverSilently()
         XCTAssertTrue(runMain(upTo: 8) { self.coordinator.silentResumeAwaitingIdentity != nil && !self.coordinator.silentRecoveryOwnsMute })
         coordinator.sendLockScreenCommand("pause")
         XCTAssertNil(coordinator.silentResumeAwaitingIdentity)
         b.asksForALogin = false
-        pass(4)
+        pass(2)
         XCTAssertEqual(b.jumps(), [], "a position was restored after the user's own command")
         // Kept, for the next time the app opens.
         XCTAssertTrue(store.hasPositionToRestore)
@@ -857,7 +877,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// The same address, and it turns out to be ANOTHER LMS: no jump, ever,
     /// and the first one's position stays its own.
     func testAnUnrecordedAddressThatTurnsOutToBeAnotherLMSGetsNoJump() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         connect(to: a)
         savePosition()
         disconnect()
@@ -870,7 +890,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
         b.asksForALogin = false
         XCTAssertTrue(runMain(upTo: 10) { self.coordinator.serverVerification.answered == Self.uuidB })
-        pass(2)
+        pass(1)
         XCTAssertEqual(b.jumps(), [], "A's position was applied to B")
         XCTAssertNil(coordinator.silentResumeAwaitingIdentity)
         XCTAssertFalse(store.hasPositionToRestore)
@@ -883,6 +903,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// Nothing is sent to that server; the recovery goes on when commands
     /// reach the position's server again.
     func testADelayedStatusReplyDoesNotSendTheJumpToTheServerSettingsMovedTo() {
+        SlimProtoCoordinator.silentStreamChecks = 4
         connect(to: a)
         savePosition()
         a.web.holdRequests(containing: #"["status","-",1]"#)
@@ -892,7 +913,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         let markB = b.web.requestCount
         usePrimary(b)
         a.web.releaseHeld(with: #"{"result":{"mode":"pause"}}"#)
-        pass(2)
+        pass(1)
         XCTAssertEqual(b.jumps(), [], "A's position was sent to B")
         XCTAssertEqual(b.pauses(since: markB), [])
         XCTAssertEqual(a.jumps(), [])
@@ -918,7 +939,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 8) { self.a.web.heldCount(containing: #"["status","-",1]"#) >= 1 })
         coordinator.disconnect()
         a.web.releaseHeld(with: #"{"result":{"mode":"pause"}}"#)
-        pass(2)
+        pass(1)
         XCTAssertEqual(a.jumps(), [], "a jump went out on a connection that was being closed")
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
     }
@@ -960,13 +981,14 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// is locked) does not erase which LMS the web port answered as on this
     /// connection, and with it this server's own saved position.
     func testAFailedLaterProbeKeepsTheIdentityAlreadyObserved() {
+        SlimProtoCoordinator.staleListingWindow = 2
         connect(to: a)
         disconnect()
         a.identity = Self.uuidB
         connect(to: a, verified: false)
         XCTAssertTrue(runMain(upTo: 5) { self.coordinator.serverVerification == .conflict(Self.uuidB) })
         savePosition(index: 4, position: 44)
-        a.asksForALogin = true                     // the second look, 20 s later, is refused
+        a.asksForALogin = true                     // the second look is refused
         let asked = a.web.requests(since: 0).filter { $0.contains("serverstatus") }.count
         XCTAssertTrue(runMain(upTo: SlimProtoCoordinator.staleListingWindow + 8) {
             self.a.web.requests(since: 0).filter { $0.contains("serverstatus") }.count > asked
@@ -982,6 +1004,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// reconnects), with the position written by the real writers: the 1 Hz
     /// save while playing and the save when the connection is lost.
     func testAnAutomaticFailoverKeepsThePrimarysPositionAndSavesTheBackupsOwn() {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         settings.backupServerHost = "127.0.0.1"
         settings.backupServerSlimProtoPort = b.slim.port
         settings.backupServerWebPort = b.web.port
@@ -1032,7 +1055,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         let mark = b.web.requestCount
         coordinator.sendLockScreenCommand("play")
-        pass(SlimProtoCoordinator.identityAnswerWait + 2.5)
+        pass(SlimProtoCoordinator.identityAnswerWait + 1)
         XCTAssertEqual(b.plainPlays(since: mark), [], "a plain play went out while it was not known whose position this is")
         XCTAssertEqual(b.jumps(), [])
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true, "while the play waits")
@@ -1049,7 +1072,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         let mark = b.web.requestCount
         coordinator.performPlaylistRecovery(shouldPlay: true)
-        pass(SlimProtoCoordinator.identityAnswerWait + 2.5)
+        pass(SlimProtoCoordinator.identityAnswerWait + 1)
         XCTAssertEqual(b.plainPlays(since: mark), [], "a plain play went out while it was not known whose position this is")
         b.asksForALogin = false
         XCTAssertTrue(runMain(upTo: 6) { !self.b.jumps().isEmpty }, "the resume did not jump once the server said which LMS it is")
@@ -1061,6 +1084,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// gets the plain play after the recovery's wait for a server, and the
     /// position stays stored.
     func testAPlayThatWaitedAsLongAsItMayGoesAheadAsAPlainPlay() {
+        SlimProtoCoordinator.identityWaitForPlay = 3
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         let mark = b.web.requestCount
         let started = Date()
@@ -1097,6 +1121,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// the old value got there (here: an automatic failover with the
     /// primary's 42 s still on the clock).
     func testASaveRightAfterAChangeOfServerSavesNothingOfTheOldClock() {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         settings.backupServerHost = "127.0.0.1"
         settings.backupServerSlimProtoPort = b.slim.port
         settings.backupServerWebPort = b.web.port
@@ -1156,6 +1181,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// player, and the connection is lost and made again while it plays on.
     private func playOnAThenReconnect(push: Bool, answeringAs identity: ServerIdentity,
                                       file: StaticString = #filePath, line: UInt = #line) {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         connect(to: a)
         store.setIndex(2)
         if push {
@@ -1219,6 +1245,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// R6: the reconnect's own jumps (here the forgotten-restart correction)
     /// go to the server and over the connection their status was asked on.
     func testTheForgottenRestartCorrectionJumpsOnTheServerItAsked() {
+        SlimProtoCoordinator.forgottenRestartWait = 0.3
         connect(to: a)
         coordinator.reconnectTarget = .init(index: 2, position: 30)
         a.statusReply = Self.restartedAtZero
@@ -1229,6 +1256,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// Leaving the car while the server is asked: the correction must land paused.
     func testAPauseDuringTheForgottenRestartCorrectionIsKept() {
+        SlimProtoCoordinator.forgottenRestartWait = 0.3
         connect(to: a)
         coordinator.reconnectTarget = .init(index: 2, position: 30)
         a.web.holdRequests(containing: #"["status",0"#)
@@ -1241,6 +1269,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     }
 
     func testAForgottenRestartReplyAfterSettingsMovedSendsNoJump() {
+        SlimProtoCoordinator.forgottenRestartWait = 0.3
         connect(to: a)
         coordinator.reconnectTarget = .init(index: 2, position: 30)
         a.web.holdRequests(containing: #"["status",0"#)
@@ -1249,12 +1278,14 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         usePrimary(b)                               // Settings name B; the store has not seen a new server yet
         let markB = b.web.requestCount
         a.web.releaseHeld(with: Self.restartedAtZero)
-        pass(2)
+        pass(1)
         XCTAssertEqual(b.jumps(since: markB), [], "the correction for A's queue was sent to B")
         XCTAssertEqual(a.jumps(), [])
     }
 
     func testAForgottenRestartReplyOnALaterConnectionSendsNoJump() {
+        SlimProtoCoordinator.forgottenRestartWait = 0.3
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         connect(to: a)
         coordinator.reconnectTarget = .init(index: 2, position: 30)
         a.web.holdRequests(containing: #"["status",0"#)
@@ -1266,7 +1297,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         speak(a)
         XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionIsLive })
         a.web.releaseHeld(with: Self.restartedAtZero)
-        pass(2)
+        pass(1)
         XCTAssertEqual(a.jumps(), [], "a reply asked on the connection before sent a jump on this one")
     }
 
@@ -1289,7 +1320,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
             return self.coordinator.serverVerification.answered == Self.uuidA
         }, "precondition: the server said which LMS it is", file: file, line: line)
         XCTAssertTrue(store.resumeUnit().hasTimestamp, "precondition: the position is this server's now", file: file, line: line)
-        pass(3)
+        pass(1)   // a restore is three requests to the local server, one after the other
         XCTAssertEqual(b.jumps(), [], "the position was restored \(why)", file: file, line: line)
         XCTAssertNil(coordinator.silentResumeAwaitingIdentity, file: file, line: line)
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true, why, file: file, line: line)
@@ -1316,16 +1347,16 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// R4: the pending resume is not for ever.
     func testThePendingResumeExpires() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
-        SlimProtoCoordinator.pendingResumeLifetime = 1.5
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
+        SlimProtoCoordinator.pendingResumeLifetime = 1
         aSilentResumeWaitsForTheServersIdentity()
-        pass(2)
+        pass(1.2)
         assertNothingWasRestored("after the resume's time was up")
     }
 
     /// R4: a stream the server starts over the URL player ends it, as one over the push stream does.
     func testAURLStreamTheServerStartsEndsThePendingResume() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         aSilentResumeWaitsForTheServersIdentity()
         coordinator.didStartStream(url: b.streamURL, format: "WAV", startTime: 0, replayGain: 1)
         XCTAssertTrue(runMain(upTo: 5) { self.coordinator.silentResumeAwaitingIdentity == nil }, "the stream did not end the pending resume")
@@ -1333,7 +1364,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     }
 
     func testAPushStreamTheServerStartsEndsThePendingResume() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         aSilentResumeWaitsForTheServersIdentity()
         coordinator.didStartDirectStream(url: b.streamURL, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
         XCTAssertTrue(runMain(upTo: 5) { self.coordinator.silentResumeAwaitingIdentity == nil }, "the stream did not end the pending resume")
@@ -1343,7 +1374,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// R4: another controller moved the player or changed its queue while
     /// the resume waited (the app saw no stream of it: it is paused there).
     func testAnotherControllersChangeEndsThePendingResume() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         b.statusReply = #"{"result":{"mode":"pause","time":30,"playlist_cur_index":2,"playlist_tracks":9,"playlist_timestamp":100}}"#
         aSilentResumeWaitsForTheServersIdentity()
         b.statusReply = #"{"result":{"mode":"pause","time":0,"playlist_cur_index":5,"playlist_tracks":12,"playlist_timestamp":200}}"#
@@ -1352,7 +1383,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// R4: the same server state, and it IS restored (the check above is not what stops everything).
     func testAnUnchangedPlayerIsRestoredOnceTheServerSaysWhichLMSItIs() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         b.statusReply = #"{"result":{"mode":"pause","time":30,"playlist_cur_index":2,"playlist_tracks":9,"playlist_timestamp":100}}"#
         aSilentResumeWaitsForTheServersIdentity()
         b.asksForALogin = false
@@ -1362,7 +1393,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// R4: "Resume position on app open" switched off while it waited.
     func testSwitchingAppOpenRecoveryOffEndsThePendingResume() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         aSilentResumeWaitsForTheServersIdentity()
         settings.enableAppOpenRecovery = false
         assertNothingWasRestored("with app-open recovery switched off")
@@ -1370,12 +1401,12 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// R4: Settings name another server while it waited.
     func testAnotherServerInSettingsEndsThePendingResume() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         aSilentResumeWaitsForTheServersIdentity()
         let waited = b
         usePrimary(a)
         waited?.asksForALogin = false
-        pass(4)
+        pass(2)
         XCTAssertEqual(b.jumps() + a.jumps(), [], "the position was restored after Settings moved to another server")
         XCTAssertNil(coordinator.silentResumeAwaitingIdentity)
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
@@ -1383,12 +1414,12 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// R4/R10: Reset All Settings while it waited.
     func testAResetEndsThePendingResume() {
-        SlimProtoCoordinator.undecidedReprobeInterval = 1
+        SlimProtoCoordinator.undecidedReprobeInterval = 0.25
         aSilentResumeWaitsForTheServersIdentity()
         let mark = b.web.requestCount
         coordinator.endSessionForReset()
         b.asksForALogin = false
-        pass(4)
+        pass(2)
         XCTAssertEqual(b.jumps(), [], "a position was restored after Reset All Settings")
         XCTAssertEqual(b.pauses(since: mark), [])
         XCTAssertFalse(AudioManager.shared.isSilentRecoveryMuted)
@@ -1468,7 +1499,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         b.web.holdRequests(containing: "nothing more")
         b.asksForALogin = false
         b.web.releaseHeld(with: #"{"result":{"uuid":"\#(Self.uuidB.uuid)"}}"#)
-        pass(2)
+        pass(1)
         XCTAssertEqual(b.jumps(), [], "A's position was applied to B")
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
     }
@@ -1494,7 +1525,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         cancel()
         b.web.holdRequests(containing: "nothing more")
         b.web.release(containing: Self.playerStatus, with: Self.pausedOnTrack2)
-        pass(3)
+        pass(1)
         XCTAssertEqual(b.jumps(), [], "the position was restored after it was cancelled", file: file, line: line)
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true, file: file, line: line)
         XCTAssertTrue(runMain(upTo: 12) { !AudioManager.shared.isSilentRecoveryMuted }, "left muted", file: file, line: line)
@@ -1527,7 +1558,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         savePosition(index: 4, position: 44)
         b.web.holdRequests(containing: "nothing more")
         b.web.release(containing: Self.playerStatus, with: Self.pausedOnTrack2)
-        pass(3)
+        pass(1)
         XCTAssertEqual(b.jumps(), [], "the resume jumped although a position was saved after it was put off")
         assertSet(of: Self.uuidA, index: 4, position: 44, timestamp: true)
     }
@@ -1535,6 +1566,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// S1: the wait's time is up while yet another identity request is
     /// under way (the web port does not answer at all): the play goes ahead.
     func testAPlayGoesAheadWhenItsWaitEndsDuringAnIdentityRequest() {
+        SlimProtoCoordinator.identityWaitForPlay = 3
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         b.web.holdRequests(containing: "serverstatus")
         let mark = b.web.requestCount
@@ -1562,29 +1594,31 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     /// S3: Play pressed again during the wait joins it: one wait, one play at its end.
     func testASecondPlayDuringTheWaitJoinsIt() {
+        SlimProtoCoordinator.identityWaitForPlay = 3.5
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         let mark = b.web.requestCount
         let started = Date()
         coordinator.sendLockScreenCommand("play")
-        pass(3)
+        pass(2)
         coordinator.sendLockScreenCommand("play")
         let limit = SlimProtoCoordinator.identityWaitForPlay
         XCTAssertTrue(runMain(upTo: limit + 8) { !self.b.plainPlays(since: mark).isEmpty }, "the play never went ahead")
-        XCTAssertLessThan(Date().timeIntervalSince(started), limit + 2.5, "the second Play started the wait over")
-        pass(5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), limit + 1.5, "the second Play started the wait over")
+        pass(4)   // a wait of its own would have ended 2 s after the first
         XCTAssertEqual(b.plainPlays(since: mark).count, 1, "two waits ran side by side")
         XCTAssertEqual(b.jumps(), [])
     }
 
     /// S3: Pause during the wait ends it.
     func testAPauseDuringThePlaysWaitCancelsIt() {
+        SlimProtoCoordinator.identityWaitForPlay = 2.5
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         let mark = b.web.requestCount
         coordinator.sendLockScreenCommand("play")
-        pass(2)
+        pass(1)
         coordinator.sendLockScreenCommand("pause")
         b.asksForALogin = false
-        pass(SlimProtoCoordinator.identityWaitForPlay + 3)
+        pass(SlimProtoCoordinator.identityWaitForPlay + 1)
         XCTAssertEqual(b.plainPlays(since: mark), [], "the play went ahead after Pause")
         XCTAssertEqual(b.jumps(), [], "the play jumped after Pause")
     }
@@ -1682,7 +1716,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         b.web.holdRequests(containing: "nothing more")
         b.web.release(containing: Self.playerStatus,
                       with: #"{"result":{"mode":"pause","time":0,"playlist_cur_index":5,"playlist_tracks":12,"playlist_timestamp":200}}"#)
-        pass(3)
+        pass(1)
         XCTAssertEqual(b.jumps(), [], "the position was restored over what another controller did")
         assertSet(of: Self.uuidA, index: 2, position: 30, timestamp: true)
         XCTAssertTrue(runMain(upTo: 12) { !AudioManager.shared.isSilentRecoveryMuted }, "left muted")
@@ -1693,7 +1727,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     func testAPlayAfterAResetDoesNotJoinTheWaitOfTheSessionBefore() {
         onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
         coordinator.sendLockScreenCommand("play")
-        pass(1.5)
+        pass(0.6)
         coordinator.endSessionForReset()
         pass(0.3)
         b.asksForALogin = false                    // the new session has nothing to wait for

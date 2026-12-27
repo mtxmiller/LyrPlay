@@ -277,7 +277,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// with our MAC is listed too: an address recorded as one LMS is only
     /// recorded as another after it listed us twice, this far apart, on one
     /// connection.
-    static let staleListingWindow: TimeInterval = 20
+    static var staleListingWindow: TimeInterval = 20
     /// The first listing by another LMS than the address is recorded as.
     private var changedAddressListing: (token: ServerIdentityProbe.Token, identity: ServerIdentity, at: Date)?
     /// The address the connection LMS's current stream arrived on was opened to.
@@ -1700,6 +1700,8 @@ class SlimProtoCoordinator: ObservableObject {
         }
     }
 
+    /// How many times `pauseSilentRecoveryWhenPlaying` looks, 0.5 s apart.
+    static var silentStreamChecks = 16
     /// Fallback for streams that don't report playback start: pause once the
     /// player says Playing. A pause sent before the stream starts is a no-op on
     /// the server (Pause while buffering), so don't send it early. Checks every
@@ -1844,7 +1846,7 @@ class SlimProtoCoordinator: ObservableObject {
     static let serverWaitInterval: TimeInterval = 0.25
     static let serverWaitAttempts = 40
     /// How long a play waits for the server to say which LMS it is.
-    static let identityWaitForPlay: TimeInterval = 10
+    static var identityWaitForPlay: TimeInterval = 10
     /// A play waits for the server's identity until then (one wait at a time).
     private var playIdentityWaitUntil: Date?
     /// A recovery was decided on and starts within this time.
@@ -2398,7 +2400,7 @@ class SlimProtoCoordinator: ObservableObject {
                 // report it, so also watch the player state.
                 if !shouldPlay {
                     os_log(.info, log: self.logger, "⏸️ App foreground recovery: pausing once the silent stream plays")
-                    self.pauseSilentRecoveryWhenPlaying(generation: generation, checksLeft: 16)
+                    self.pauseSilentRecoveryWhenPlaying(generation: generation, checksLeft: Self.silentStreamChecks)
                 }
 
                 // Clear recovery flag after completion
@@ -6333,7 +6335,7 @@ extension SlimProtoCoordinator {
     /// How many rows of the queue to read at a time when looking for a song by its id.
     private static let queueLookupPage = 500
     /// How long all the pages may take together.
-    private static let queueLookupLimit: TimeInterval = 10
+    static var queueLookupLimit: TimeInterval = 10
 
     /// Look for the song `id` in LMS's queue: around `index` first, then page
     /// by page from the start. On main: LMS's last status answer (nil: a page
@@ -6458,6 +6460,7 @@ extension SlimProtoCoordinator {
         return abs(serverTime - target.position) > tolerance
     }
 
+    static var forgottenRestartMuteLimit: TimeInterval = 8
     /// LMS forgot us during the outage (> 300s) and restarts where it lost us
     /// (strm q, then s, right after the HELO), far behind the copies we
     /// played. Mute before the restart's stream is created; the correction
@@ -6468,7 +6471,7 @@ extension SlimProtoCoordinator {
               let connected = lastConnectedAt, Date().timeIntervalSince(connected) < 3 else { return }
         audioManager.enableSilentRecoveryMode()
         lifeboatRestartMuted = true
-        liftLifeboatRestartMute(after: 8)  // ceiling, should the correction never run
+        liftLifeboatRestartMute(after: Self.forgottenRestartMuteLimit)  // ceiling, should the correction never run
         os_log(.info, log: logger, "🛟 LMS restarted a forgotten player over our downloaded copies - muted until we move it")
         // A pause offline ended the outage hold, so no recovery trigger will call it.
         if lifeboatPausedLocally {
@@ -6489,6 +6492,8 @@ extension SlimProtoCoordinator {
         }
     }
 
+    /// How long a restart from LMS runs before `correctForgottenRestart` asks where it is.
+    static var forgottenRestartWait: TimeInterval = 3
     /// (Not private, like `reconnectTarget` and `lifeboatPausedLocally`: tests.)
     func correctForgottenRestart() {
         dropRecoveryTargetsOfAnotherServer()
@@ -6504,7 +6509,7 @@ extension SlimProtoCoordinator {
         if pausedOffline { lifeboatJumpConnection = lastConnectedAt }  // the one move on this connection
         // Muted: no need to let the restart run long (it only has to be playing).
         // Paused offline: nothing to wait for, the silent recovery lands paused.
-        let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : 3.0)
+        let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : Self.forgottenRestartWait)
         // Paused offline this goes on without an answer from the server, so an
         // ended session (Reset All Settings) has to stop it here.
         let epoch = currentSessionEpoch
@@ -8103,11 +8108,12 @@ extension SlimProtoCoordinator {
         }
     }
 
+    static var recentStreamWindow: TimeInterval = 15
     /// A server stream start in the last 15s means a restart may still be
     /// opening; a recovery jump now would collide with it.
     private var serverStartedStreamRecently: Bool {
         guard let started = lastServerStreamStartAt else { return false }
-        return Date().timeIntervalSince(started) < 15
+        return Date().timeIntervalSince(started) < Self.recentStreamWindow
     }
 
     /// The same, minus a stream whose download was cut (a recovery replaces

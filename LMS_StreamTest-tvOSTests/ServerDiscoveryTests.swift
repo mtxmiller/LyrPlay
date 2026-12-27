@@ -74,8 +74,11 @@ struct ServerDiscoveryTests {
         return data
     }
 
-    private func search(_ responder: Responder, targets: [String] = ["127.0.0.1"]) -> ServerDiscoveryManager {
-        ServerDiscoveryManager(targets: targets, port: responder.port)
+    /// The searches here run at this share of the app's times.
+    private static let pace = 0.3
+
+    private func search(_ responder: Responder, targets: [String] = ["127.0.0.1"], pace: Double = Self.pace) -> ServerDiscoveryManager {
+        ServerDiscoveryManager(targets: targets, port: responder.port, pace: pace)
     }
 
     /// Seconds until `condition` holds, or nil after `limit`.
@@ -92,6 +95,13 @@ struct ServerDiscoveryTests {
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
     }
 
+    @Test func theAppsOwnTimes() {
+        #expect(ServerDiscoveryManager().pace == 1)
+        #expect(ServerDiscoveryManager.sendTimes == [0, 0.5, 1.5, 3, 5])
+        #expect(ServerDiscoveryManager.listenTime == 6)
+        #expect(ServerDiscoveryManager.maxListenTime == 10)
+    }
+
     @Test func aServerIsListedWhileTheSearchGoesOn() async {
         let responder = Responder { _ in [.init(data: Self.answer("A", 9010))] }
         // Several addresses reaching the same server, and every resend: one row.
@@ -104,7 +114,7 @@ struct ServerDiscoveryTests {
         let id = discovery.discoveredServers.first?.id
 
         let end = await wait(8) { !discovery.isDiscovering }
-        #expect((end ?? 0) > 4)
+        #expect((end ?? 0) > 4 * Self.pace)
         #expect(responder.requests >= 8)
         #expect(discovery.discoveredServers.map(\.name) == ["A"])
         #expect(discovery.discoveredServers.first?.id == id)
@@ -118,7 +128,7 @@ struct ServerDiscoveryTests {
         discovery.stopDiscovery()
     }
 
-    @Test(arguments: [0.3, 3.0])
+    @Test(arguments: [0.3 * pace, 3.0 * pace])
     func aLateReplyIsListed(delay: TimeInterval) async {
         let responder = Responder { $0 == 0 ? [.init(delay: delay, data: Self.answer("A", 9010))] : [] }
         let discovery = search(responder)
@@ -128,9 +138,9 @@ struct ServerDiscoveryTests {
         discovery.stopDiscovery()
     }
 
-    /// Asleep for the first 6 s: only the last request is answered.
+    /// Asleep for the search's normal time: only the last request is answered.
     @Test func aServerThatWakesAfterTheNormalTimeIsStillFound() async {
-        let responder = Responder { $0 == 4 ? [.init(delay: 1, data: Self.answer("A", 9010))] : [] }
+        let responder = Responder { $0 == 4 ? [.init(delay: Self.pace, data: Self.answer("A", 9010))] : [] }
         let discovery = search(responder)
         discovery.startDiscovery()
         #expect(await wait(9) { !discovery.discoveredServers.isEmpty } != nil)
@@ -187,7 +197,7 @@ struct ServerDiscoveryTests {
         let discovery = search(responder)
         discovery.startDiscovery()
         let end = await wait(13) { !discovery.isDiscovering }
-        #expect((end ?? 0) > 9)
+        #expect((end ?? 0) > 9 * Self.pace)
         #expect(discovery.discoveredServers.isEmpty)
         #expect(responder.requests == 5)
     }
@@ -200,7 +210,7 @@ struct ServerDiscoveryTests {
 
     @Test func stopEndsTheSearch() async {
         let responder = Responder { _ in [.init(delay: 0.3, data: Self.answer("A", 9010))] }
-        let discovery = search(responder)
+        let discovery = search(responder, pace: 1)
         discovery.startDiscovery()
         #expect(await wait(2) { responder.requests == 1 } != nil)
         discovery.stopDiscovery()
@@ -213,17 +223,17 @@ struct ServerDiscoveryTests {
     @Test func aRestartDoesNotMixWithTheOldSearch() async {
         final class Flag { var restarted = false }
         let flag = Flag()
-        // The old search is answered at once, and again 3 s later: after the restart.
+        // The old search is answered at once, and again 3 of the app's seconds later: after the restart.
         let responder = Responder { _ in
             flag.restarted ? [.init(data: Self.answer("New", 9020))]
-                           : [.init(data: Self.answer("Old", 9010)), .init(delay: 3, data: Self.answer("Late", 9030))]
+                           : [.init(data: Self.answer("Old", 9010)), .init(delay: 3 * Self.pace, data: Self.answer("Late", 9030))]
         }
         let discovery = search(responder)
         let started = Date()
         discovery.startDiscovery()
         // The old search has an answer, so its end time is set.
         #expect(await wait(2) { discovery.discoveredServers.map(\.name) == ["Old"] } != nil)
-        await pause(2 - Date().timeIntervalSince(started))
+        await pause(2 * Self.pace - Date().timeIntervalSince(started))
         discovery.stopDiscovery()
         flag.restarted = true
         let restarted = Date()
@@ -233,19 +243,19 @@ struct ServerDiscoveryTests {
         #expect(await wait(2) { !discovery.discoveredServers.isEmpty } != nil)
 
         // Past the old search's end time: this one still runs, with only its own server.
-        await pause(ServerDiscoveryManager.listenTime + 0.5 - Date().timeIntervalSince(started))
+        await pause((ServerDiscoveryManager.listenTime + 0.5) * Self.pace - Date().timeIntervalSince(started))
         #expect(discovery.isDiscovering)
         #expect(discovery.discoveredServers.map(\.name) == ["New"])
 
         // It ends at its own time.
         #expect(await wait(ServerDiscoveryManager.listenTime) { !discovery.isDiscovering } != nil)
-        #expect(Date().timeIntervalSince(restarted) > ServerDiscoveryManager.listenTime - 0.3)
+        #expect(Date().timeIntervalSince(restarted) > (ServerDiscoveryManager.listenTime - 0.3) * Self.pace)
         #expect(discovery.discoveredServers.map(\.name) == ["New"])
     }
 
     @Test func aSearchWhoseScreenIsGoneSendsNoMore() async {
         let responder = Responder { _ in [] }
-        var discovery: ServerDiscoveryManager? = search(responder)
+        var discovery: ServerDiscoveryManager? = search(responder, pace: 1)
         weak let released = discovery
         discovery?.startDiscovery()
         #expect(await wait(2) { responder.requests == 1 } != nil)

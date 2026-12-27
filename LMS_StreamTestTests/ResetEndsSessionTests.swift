@@ -19,6 +19,8 @@ final class ResetEndsSessionTests: XCTestCase {
 
     private let settings = SettingsManager.shared
     private var saved: (host: String, slimPort: Int, webPort: Int, https: Bool, active: SettingsManager.ServerType)?
+    private let waits = AppWaits()
+    private var lastStart = Date.distantPast
     private var slim: SlimServer!
     private var web: WebServer!
     private let bundleID = Bundle.main.bundleIdentifier ?? "elm.LMS-StreamTest"
@@ -42,6 +44,7 @@ final class ResetEndsSessionTests: XCTestCase {
     }
 
     override func tearDown() {
+        waits.putBack()
         // The host's coordinator must not stay connected to a listener that is going away.
         AudioManager.shared.slimClient?.endSessionForReset()
         slim?.stop()
@@ -493,7 +496,7 @@ final class ResetEndsSessionTests: XCTestCase {
         let webPort = web.port
         coordinator.connect()                     // the attempt is under way, to the server in Settings now
         settings.serverWebPort = webPort + 1      // Settings move on before it connects
-        XCTAssertTrue(runMain(upTo: 5) { coordinator.isConnected }, "precondition: the socket connected")
+        XCTAssertTrue(runMain(upTo: 5) { coordinator.isConnected && self.slim.helo(ofConnection: 0) != nil }, "precondition: the socket connected")
         // The server speaks, as LMS does within milliseconds of the HELO: the
         // session is this socket's from then on (bd 92bz.20).
         slim.send(Self.frame("vers", payload: Array("9.0.0".utf8)), thenClose: false)
@@ -672,12 +675,21 @@ final class ResetEndsSessionTests: XCTestCase {
         coordinator.clearSavedMusic()
         // A stream start asks for the song's metadata 1 s and 2 s later,
         // whatever happened since: let those go out to this test's server.
-        runMain(upTo: 2.2) { false }
+        runMain(upTo: 2.2) { Date().timeIntervalSince(self.lastStart) > 2.2 }
+    }
+
+    /// The app opens at most 6 connections to a server. The requests held
+    /// for no answer (the polls, the plan) would take them all, and the one
+    /// the test waits for would never leave the app.
+    private func closeOtherHeldRequests() {
+        web.closeHeld { !$0.contains("serverstatus") && !$0.contains(Self.strmStatus) }
     }
 
     /// LMS's strm 's' for track 0, and its `status - 2` answered: the song
     /// plays, from the stream or from the copy.
     private func strm(_ coordinator: SlimProtoCoordinator) {
+        closeOtherHeldRequests()
+        lastStart = Date()
         let asked = web.heldCount(containing: Self.strmStatus)
         coordinator.didStartDirectStream(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "WAV", startTime: 0,
                                          replayGain: 1, autostart: UInt8(ascii: "1"))
@@ -710,6 +722,7 @@ final class ResetEndsSessionTests: XCTestCase {
         coordinator.disconnect()
         XCTAssertTrue(runMain(upTo: 5) { !coordinator.isConnected })
         drainMain()
+        closeOtherHeldRequests()
         try connect(coordinator, expectedConnections: 2)
         XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount(containing: "serverstatus") >= 1 },
                       "precondition: the probe of the new connection is out")
@@ -793,7 +806,8 @@ final class ResetEndsSessionTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 5) { !coordinator.isConnected })
         coordinator.sendLockScreenCommand("pause")
         XCTAssertTrue(coordinator.lifeboatPausedLocally, "precondition: paused offline")
-        runMain(upTo: 15) { false }   // no move is sent within 15 s of a stream LMS started
+        SlimProtoCoordinator.recentStreamWindow = 1
+        runMain(upTo: 1.2) { false }   // no move is sent that soon after a stream LMS started
         coordinator.sendLockScreenCommand("play")
         XCTAssertTrue(runMain(upTo: 5) { AudioManager.shared.getPlayerState() == "Playing" }, "precondition: plays offline")
 
@@ -819,6 +833,7 @@ final class ResetEndsSessionTests: XCTestCase {
     /// The copies stay those of the server of the session (Play must still
     /// find them); the user's own switch to the backup is taken at once.
     func testAFailoverThatReachesNoServerKeepsTheSessionsCopies() throws {
+        SlimProtoConnectionManager.reconnectDelay = 0.3
         let a = try XCTUnwrap(ServerIdentity(uuid: Self.serverA))
         let before = (settings.backupServerHost, settings.backupServerSlimProtoPort, settings.backupServerWebPort,
                       settings.isBackupServerEnabled, settings.automaticFailoverEnabled)
@@ -842,6 +857,33 @@ final class ResetEndsSessionTests: XCTestCase {
 
         settings.switchToBackupServer()   // the user's own choice
         XCTAssertNil(coordinator.savedCopiesServer, "the user's switch to the other server was not followed")
+    }
+}
+
+/// The app's waits a test may shorten, as they were before it.
+struct AppWaits {
+    private let staleListingWindow = SlimProtoCoordinator.staleListingWindow
+    private let identityWaitForPlay = SlimProtoCoordinator.identityWaitForPlay
+    private let undecidedReprobeInterval = SlimProtoCoordinator.undecidedReprobeInterval
+    private let pendingResumeLifetime = SlimProtoCoordinator.pendingResumeLifetime
+    private let silentStreamChecks = SlimProtoCoordinator.silentStreamChecks
+    private let forgottenRestartWait = SlimProtoCoordinator.forgottenRestartWait
+    private let forgottenRestartMuteLimit = SlimProtoCoordinator.forgottenRestartMuteLimit
+    private let queueLookupLimit = SlimProtoCoordinator.queueLookupLimit
+    private let recentStreamWindow = SlimProtoCoordinator.recentStreamWindow
+    private let reconnectDelay = SlimProtoConnectionManager.reconnectDelay
+
+    func putBack() {
+        SlimProtoCoordinator.staleListingWindow = staleListingWindow
+        SlimProtoCoordinator.identityWaitForPlay = identityWaitForPlay
+        SlimProtoCoordinator.undecidedReprobeInterval = undecidedReprobeInterval
+        SlimProtoCoordinator.pendingResumeLifetime = pendingResumeLifetime
+        SlimProtoCoordinator.silentStreamChecks = silentStreamChecks
+        SlimProtoCoordinator.forgottenRestartWait = forgottenRestartWait
+        SlimProtoCoordinator.forgottenRestartMuteLimit = forgottenRestartMuteLimit
+        SlimProtoCoordinator.queueLookupLimit = queueLookupLimit
+        SlimProtoCoordinator.recentStreamWindow = recentStreamWindow
+        SlimProtoConnectionManager.reconnectDelay = reconnectDelay
     }
 }
 
@@ -1034,6 +1076,17 @@ final class WebServer {
         heldBodies = rest.map { $0.1 }
         lock.unlock()
         waiting.forEach { answer($0, json: body) }
+    }
+
+    /// Closes the held requests whose body matches, without an answer.
+    func closeHeld(where matches: (String) -> Bool) {
+        lock.lock()
+        let closing = zip(held, heldBodies).filter { matches($0.1) }.map { $0.0 }
+        let rest = zip(held, heldBodies).filter { !matches($0.1) }
+        held = rest.map { $0.0 }
+        heldBodies = rest.map { $0.1 }
+        lock.unlock()
+        closing.forEach { $0.cancel() }
     }
 
     /// How often the audio stream was fetched.

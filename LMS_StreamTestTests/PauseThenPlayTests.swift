@@ -22,6 +22,7 @@ final class PauseThenPlayTests: XCTestCase {
         private var pausesToDrop = 0
         private var pauses = 0
         private var startsBeforeThisSong: Int?   // set while buffering
+        private var lastStart = Date()
 
         init() throws {
             slim = try SlimServer()
@@ -57,6 +58,7 @@ final class PauseThenPlayTests: XCTestCase {
         }
 
         private func strm(_ command: Character, autostart: Character = "0", request: String = "") {
+            if command == "s" || command == "u" { lastStart = Date() }
             let frame = Data([command.asciiValue!, autostart.asciiValue!, UInt8(ascii: "w")]) + Data(count: 21) + Data(request.utf8)
             slim.send(Data([0, UInt8(frame.count + 4)]) + Data("strm".utf8) + frame, thenClose: false)
         }
@@ -66,6 +68,9 @@ final class PauseThenPlayTests: XCTestCase {
             strm("s", autostart: autostart, request: "GET /stream.wav HTTP/1.0\r\nHost: 127.0.0.1:\(web.port)\r\n\r\n")
         }
 
+        /// Since a song was started or resumed.
+        var secondsPlayed: TimeInterval { lock.lock(); defer { lock.unlock() }; return Date().timeIntervalSince(lastStart) }
+        func songStarted() { lock.lock(); lastStart = Date(); lock.unlock() }
         func dropPauses(_ count: Int) { lock.lock(); pausesToDrop = count; lock.unlock() }
         func setAnswersStatus(_ answers: Bool) { lock.lock(); answersStatus = answers; lock.unlock() }
         var pauseCount: Int { lock.lock(); defer { lock.unlock() }; return pauses }
@@ -85,6 +90,7 @@ final class PauseThenPlayTests: XCTestCase {
     private let bundleID = Bundle.main.bundleIdentifier ?? "elm.LMS-StreamTest"
     private var savedDefaults: [String: Any]?
     private var saved: (host: String, slimPort: Int, webPort: Int, https: Bool, active: SettingsManager.ServerType)!
+    private let waits = AppWaits()
     private var lms: LMS!
     private var coordinator: SlimProtoCoordinator!
 
@@ -112,13 +118,15 @@ final class PauseThenPlayTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionIsLive }, "precondition: the connection is live")
         coordinator.didStartDirectStream(url: "http://127.0.0.1:\(lms.web.port)/stream.wav", format: "WAV", startTime: 0,
                                          replayGain: 1, autostart: UInt8(ascii: "1"))
+        lms.songStarted()
         XCTAssertTrue(runMain(upTo: 10) { self.isPlaying }, "precondition: the song plays")
     }
 
     override func tearDown() {
+        waits.putBack()
         coordinator?.didStopStream()
         coordinator?.endSessionForReset()
-        runMain(upTo: 2.2) { false }   // the metadata requests a stream start queued
+        runMain(upTo: 2.2) { self.lms.secondsPlayed > 2.2 }   // the metadata requests a stream start queued
         lms?.slim.stop()
         lms?.web.stop()
         (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort,
@@ -139,9 +147,8 @@ final class PauseThenPlayTests: XCTestCase {
     }
 
     func testPauseThenPlayAtOnceEndsWithAudioPlaying() {
-        runMain(upTo: 2) { false }
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.getCurrentTimeForSaving() > 1 }, "precondition: a position to save")
         let position = coordinator.getCurrentTimeForSaving()
-        XCTAssertGreaterThan(position, 0, "precondition: a position to save")
         coordinator.sendLockScreenCommand("pause")
         XCTAssertFalse(isPlaying)
         XCTAssertEqual(RecoveryStore.shared.position().value, position, accuracy: 0.3)
@@ -158,7 +165,7 @@ final class PauseThenPlayTests: XCTestCase {
         lms.press("pause")
         XCTAssertTrue(runMain(upTo: 3) { !self.isPlaying })
         coordinator.sendLockScreenCommand("pause")
-        runMain(upTo: 3) { false }
+        runMain(upTo: 1) { false }
 
         lms.press("play")
         XCTAssertTrue(runMain(upTo: 3) { self.isPlaying }, "Play from Material was held")
@@ -270,7 +277,8 @@ final class PauseThenPlayTests: XCTestCase {
     /// not taken the pause yet.
     func testAPlayOnThePhoneEndsThePauseRetries() {
         RecoveryStore.shared.setIndex(0)
-        runMain(upTo: 15) { false }   // no jump is sent within 15 s of a stream LMS started
+        SlimProtoCoordinator.recentStreamWindow = 1
+        runMain(upTo: 1.2) { false }   // no jump is sent that soon after a stream LMS started
         lms.slim.send(Data([0, 9]) + Data("vers9.0.0".utf8), thenClose: false)
         XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionIsLive }, "precondition: the connection is live")
         lms.setAnswersStatus(false)
