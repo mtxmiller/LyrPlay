@@ -90,8 +90,8 @@ final class PauseLeftoverTests: XCTestCase {
     }
 
     /// Autostart 1: an ordinary song. 3: a direct stream.
-    private func sendSong(autostart: Character) {
-        strm("s", autostart: autostart, request: "GET /stream.wav HTTP/1.0\r\nHost: 127.0.0.1:\(web.port)\r\n\r\n")
+    private func sendSong(autostart: Character, path: String = "/stream.wav") {
+        strm("s", autostart: autostart, request: "GET \(path) HTTP/1.0\r\nHost: 127.0.0.1:\(web.port)\r\n\r\n")
     }
 
     // MARK: - Play after a Pause LMS never got (it still says "play" and ignores the Play)
@@ -151,18 +151,75 @@ final class PauseLeftoverTests: XCTestCase {
         }
     }
 
+    /// The status request 3 s after Play is on its way.
+    private func waitUntilLMSIsAsked() {
+        web.holdRequests(containing: Self.statusRequest)
+        XCTAssertTrue(runMain(upTo: 4) { self.web.heldCount(containing: Self.statusRequest) > 0 }, "precondition: LMS is asked")
+    }
+
     /// LMS answered "play" just before someone paused it in Material.
     func testAPauseMadeElsewhereWhileLMSIsAskedWins() {
         assertStaysSilent {
-            web.holdRequests(containing: Self.statusRequest)
-            XCTAssertTrue(runMain(upTo: 4) { self.web.heldCount(containing: Self.statusRequest) > 0 }, "precondition: LMS is asked")
+            waitUntilLMSIsAsked()
             strm("p")
             runMain(upTo: 0.3) { false }
             web.releaseHeld(with: Self.playing)
         }
     }
 
+    /// The old server's "play" comes after the change to another one.
+    func testAnAnswerFromTheServerBeforeStartsNothing() throws {
+        let slim2 = try SlimServer(), web2 = try WebServer()
+        let backup = (settings.backupServerHost, settings.backupServerWebPort, settings.backupServerSlimProtoPort,
+                      settings.backupServerWebUseHTTPS, settings.isBackupServerEnabled)
+        defer {
+            slim2.stop()
+            web2.stop()
+            (settings.backupServerHost, settings.backupServerWebPort, settings.backupServerSlimProtoPort,
+             settings.backupServerWebUseHTTPS, settings.isBackupServerEnabled) = backup
+        }
+        (settings.backupServerHost, settings.backupServerWebPort, settings.backupServerSlimProtoPort,
+         settings.backupServerWebUseHTTPS, settings.isBackupServerEnabled) = ("127.0.0.1", web2.port, slim2.port, false, true)
+        assertStaysSilent {
+            waitUntilLMSIsAsked()
+            coordinator.switchToOtherServer()
+            XCTAssertTrue(runMain(upTo: 1.5) { slim2.helo(ofConnection: 0) != nil }, "precondition: on the other server")
+            web.releaseHeld(with: Self.playing)
+        }
+    }
+
+    /// Pause is pressed while LMS is asked; then `answer` arrives.
+    private func assertAPauseWhileLMSIsAskedWins(answer: String, line: UInt = #line) {
+        assertStaysSilent({
+            waitUntilLMSIsAsked()
+            coordinator.sendLockScreenCommand("pause")
+            web.releaseHeld(with: answer)
+            XCTAssertFalse(runMain(upTo: 2) { self.coordinator.connectionManager.persistForPlayback },
+                           "a recovery started", line: line)
+        }, line: line)
+    }
+
+    func testAPauseWinsOverALatePausedAnswer() {
+        assertAPauseWhileLMSIsAskedWins(answer: #"{"result":{"mode":"pause","player_connected":1}}"#)
+    }
+
+    func testAPauseWinsOverALateStoppedAnswer() {
+        assertAPauseWhileLMSIsAskedWins(answer: #"{"result":{"mode":"stop","player_connected":1}}"#)
+    }
+
+    func testAPauseWinsOverAFailedAnswer() {
+        assertAPauseWhileLMSIsAskedWins(answer: "")
+    }
+
     // MARK: - A direct stream after an ordinary song
+
+    func testASongPlaysOnWhenTheDirectStreamAfterItDoesNotOpen() {
+        XCTAssertTrue(runMain(upTo: 10) { self.slim.count(of: "STMd") > 0 }, "precondition: the song is decoded")
+        sendSong(autostart: "3", path: "/nothing")
+        XCTAssertTrue(runMain(upTo: 10) { self.slim.count(of: "STMn") > 0 }, "precondition: the stream does not open")
+        runMain(upTo: 0.5) { false }
+        XCTAssertTrue(AudioManager.shared.hasPushStream() && isPlaying, "the song was cut")
+    }
 
     private func assertThePlayerThatSoundsIsControlled(line: UInt = #line) {
         XCTAssertTrue(runMain(upTo: 5) { self.urlPlayerState == "Playing" }, "precondition: the URL player plays", line: line)

@@ -623,6 +623,8 @@ class AudioManager: NSObject, ObservableObject {
         let action = AudioPlayer.openedStreamAction(epochAtStart: epoch, epochNow: outputEpoch,
                                                     suspendedNow: outputSuspendedLocked)
         outputLock.unlock()
+        // Before it plays: pause, play and volume act on the push stream while there is one.
+        if action == .keep { streamDecoder.cleanup() }
         return action
     }
 
