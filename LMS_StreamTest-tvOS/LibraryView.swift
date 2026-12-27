@@ -63,6 +63,8 @@ struct LibraryView: View {
 
     /// Wait before a failed fetch is tried again. Internal for tests.
     var retryDelay: UInt64 = 30_000_000_000
+    /// And before the one repeat within a fetch.
+    var repeatDelay: UInt64 = 2_000_000_000
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "tvOSLibraryView")
 
@@ -221,7 +223,7 @@ struct LibraryView: View {
         if result == nil, token == settings.serverToken {
             os_log(.info, log: logger, "🔁 home-extra: no response — retrying once before fallback")
             // Cancelled when the screen was left: coming back refreshes.
-            guard (try? await Task.sleep(nanoseconds: 2_000_000_000)) != nil else { return }
+            guard (try? await Task.sleep(nanoseconds: repeatDelay)) != nil else { return }
             if token == settings.serverToken { result = await fetchHomeExtra() }
         }
 

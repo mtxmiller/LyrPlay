@@ -17,6 +17,8 @@ final class PauseLeftoverTests: XCTestCase {
     private let bundleID = Bundle.main.bundleIdentifier ?? "elm.LMS-StreamTest"
     private var savedDefaults: [String: Any]?
     private var saved: (host: String, slimPort: Int, webPort: Int, https: Bool, active: SettingsManager.ServerType)!
+    private let waits = AppWaits()
+    private var lastStart = Date()
     private var slim: SlimServer!
     private var web: WebServer!
     private var coordinator: SlimProtoCoordinator!
@@ -33,6 +35,7 @@ final class PauseLeftoverTests: XCTestCase {
     private static let statusRequest = #"["status","-",1]"#
 
     override func setUpWithError() throws {
+        SlimProtoCoordinator.resumedInPlaceWait = 1
         savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
         saved = (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort,
                  settings.serverWebUseHTTPS, settings.currentActiveServer)
@@ -61,9 +64,10 @@ final class PauseLeftoverTests: XCTestCase {
     }
 
     override func tearDown() {
+        waits.putBack()
         coordinator?.didStopStream()
         coordinator?.endSessionForReset()
-        runMain(upTo: 2.2) { false }   // the metadata requests a stream start queued
+        runMain(upTo: 2.2) { Date().timeIntervalSince(self.lastStart) > 2.2 }   // the metadata requests a stream start queued
         slim?.stop()
         web?.stop()
         (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort,
@@ -85,6 +89,7 @@ final class PauseLeftoverTests: XCTestCase {
     }
 
     private func strm(_ command: Character, autostart: Character = "0", request: String = "") {
+        if command == "s" || command == "u" { lastStart = Date() }
         let frame = Data([command.asciiValue!, autostart.asciiValue!, UInt8(ascii: "w")]) + Data(count: 21) + Data(request.utf8)
         slim.send(Data([0, UInt8(frame.count + 4)]) + Data("strm".utf8) + frame, thenClose: false)
     }
@@ -107,6 +112,7 @@ final class PauseLeftoverTests: XCTestCase {
         pauseThatLMSNeverGets()
         coordinator.sendLockScreenCommand("play")
         XCTAssertTrue(runMain(upTo: 7) { self.isPlaying }, "silent after Play")
+        lastStart = Date()
         XCTAssertTrue(coordinator.getCurrentInterpolatedTime().playing)
         runMain(upTo: 2) { false }
         XCTAssertTrue(isPlaying)
@@ -115,18 +121,20 @@ final class PauseLeftoverTests: XCTestCase {
     func testPressingPlayAgainInTheSilenceStillEndsInSound() {
         pauseThatLMSNeverGets()
         coordinator.sendLockScreenCommand("play")
-        runMain(upTo: 1.5) { false }
+        runMain(upTo: 0.5) { false }
         coordinator.sendLockScreenCommand("play")
         XCTAssertTrue(runMain(upTo: 7) { self.isPlaying }, "silent after the second Play")
+        lastStart = Date()
     }
 
     /// Lost pause, Play, then `during` the silence: the phone stays silent.
+    /// Watched past the check 1 s after Play and the 2 s LMS has to answer it.
     private func assertStaysSilent(_ during: () -> Void, line: UInt = #line) {
         pauseThatLMSNeverGets()
         coordinator.sendLockScreenCommand("play")
-        runMain(upTo: 1) { false }
+        runMain(upTo: 0.4) { false }
         during()
-        XCTAssertFalse(runMain(upTo: 6) { self.isPlaying }, "music started", line: line)
+        XCTAssertFalse(runMain(upTo: 3) { self.isPlaying }, "music started", line: line)
     }
 
     func testAPauseAfterThatPlayWins() {
@@ -151,7 +159,7 @@ final class PauseLeftoverTests: XCTestCase {
         }
     }
 
-    /// The status request 3 s after Play is on its way.
+    /// The status request after Play is on its way.
     private func waitUntilLMSIsAsked() {
         web.holdRequests(containing: Self.statusRequest)
         XCTAssertTrue(runMain(upTo: 4) { self.web.heldCount(containing: Self.statusRequest) > 0 }, "precondition: LMS is asked")
@@ -203,7 +211,7 @@ final class PauseLeftoverTests: XCTestCase {
             waitUntilLMSIsAsked()
             coordinator.sendLockScreenCommand("pause")
             web.releaseHeld(with: answer)
-            XCTAssertFalse(runMain(upTo: 2) { self.coordinator.connectionManager.persistForPlayback },
+            XCTAssertFalse(runMain(upTo: 1) { self.coordinator.connectionManager.persistForPlayback },
                            "a recovery started", line: line)
         }, line: line)
     }
@@ -258,7 +266,7 @@ final class PauseLeftoverTests: XCTestCase {
     /// LMS sends the next song while the last seconds of the one before still play.
     func testADirectStreamFollowingASongInTheQueueIsControlled() {
         XCTAssertTrue(runMain(upTo: 10) { self.slim.count(of: "STMd") > 0 }, "precondition: the song is decoded")
-        sendSong(autostart: "3")
+        sendSong(autostart: "3", path: "/short/stream.wav")
         assertThePlayerThatSoundsIsControlled()
 
         // The song after it, with no stop in between.

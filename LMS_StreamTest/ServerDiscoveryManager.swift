@@ -26,9 +26,11 @@ class ServerDiscoveryManager: ObservableObject {
     /// Where requests go: nil = the broadcast addresses of this device. Tests pass a localhost responder.
     private let targets: [String]?
     private let port: UInt16
+    /// The times below are multiplied by this: 1 in the app, less in tests.
+    let pace: Double
 
     /// When requests go out, in seconds from the start. Wi-Fi drops UDP, so ask more than once.
-    private static let sendTimes: [TimeInterval] = [0, 0.5, 1.5, 3, 5]
+    static let sendTimes: [TimeInterval] = [0, 0.5, 1.5, 3, 5]
     /// A search that found something listens this long, for slower servers:
     /// a second past the last request, so a server that hears only that one is still listed.
     static let listenTime: TimeInterval = 6
@@ -42,9 +44,10 @@ class ServerDiscoveryManager: ObservableObject {
     private var searchID = 0
     private var searchStarted = DispatchTime.now()
 
-    init(targets: [String]? = nil, port: UInt16 = 3483) {
+    init(targets: [String]? = nil, port: UInt16 = 3483, pace: Double = 1) {
         self.targets = targets
         self.port = port
+        self.pace = pace
     }
 
     deinit {
@@ -207,7 +210,7 @@ class ServerDiscoveryManager: ObservableObject {
     /// Runs `action` on the main thread unless this search has ended by then.
     private func afterDelay(_ delay: TimeInterval, _ action: @escaping (ServerDiscoveryManager) -> Void) {
         let id = searchID
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay * pace) { [weak self] in
             guard let self, self.searchID == id else { return }
             action(self)
         }
@@ -300,7 +303,7 @@ class ServerDiscoveryManager: ObservableObject {
         os_log(.info, log: logger, "✅ Found LMS server: %{public}s at %{public}s", server.name, serverIP)
         if discoveredServers.isEmpty {
             // Found one: end at the normal time, but leave others a second to answer too.
-            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - searchStarted.uptimeNanoseconds) / 1e9
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - searchStarted.uptimeNanoseconds) / 1e9 / pace
             afterDelay(max(Self.listenTime - elapsed, 1)) { $0.endSearch() }
         }
         discoveredServers.append(server)
