@@ -6141,12 +6141,13 @@ extension SlimProtoCoordinator {
             let connection = self.lastConnectedAt
             let command: [String: Any] = ["id": 1, "method": "slim.request",
                                           "params": [self.settings.playerMACAddress, ["status", "-", 1, "tags:"]]]
-            self.volumeQuestion?.task = self.sendJSONRPCCommandDirect(command, timeout: 5) { [weak self] response in
+            self.volumeQuestion?.task = self.sendJSONRPCCommandDirect(command, timeout: 5, sameOriginOnly: true) { [weak self] response in
                 DispatchQueue.main.async {
+                    let result = response["result"] as? [String: Any]
                     // A frame since then made the answer old.
                     guard let self = self, self.volumeQuestion?.id == id,
                           self.volumeSource == source, self.lastConnectedAt == connection,
-                          let volume = (response["result"] as? [String: Any])?["mixer volume"],
+                          Self.statusPlayerConnected(result) == true, let volume = result?["mixer volume"],
                           let number = (volume as? NSNumber)?.doubleValue ?? (volume as? String).flatMap(Double.init) else { return }
                     self.listenerVolume = ListenerVolume(source: source, volume: number)
                 }
@@ -7606,7 +7607,7 @@ extension SlimProtoCoordinator {
     /// Play on the phone from the paused buffer, then the copies: LMS isn't
     /// asked (it can't be reached). `offer`: where the caller found the saved music goes on.
     private func resumeOfflineFromPause(_ offer: SavedMusicOffer? = nil) {
-        if audioManager.songAudioDropped, let index = offer?.index ?? RecoveryStore.shared.index().value,
+        if audioManager.songAudioDropped, lifeboatEnabled, let index = offer?.index ?? RecoveryStore.shared.index().value,
            playLifeboatTrackNow(index: index, from: offer?.position ?? getCurrentTimeForSaving()) {
             os_log(.default, log: logger, "📴 Offline: the paused audio was dropped - playing the copy of track %d", index)
             return

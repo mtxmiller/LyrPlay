@@ -447,6 +447,18 @@ final class OfflineRecoveryTests: XCTestCase {
         assertTheSongGoesOnFrom5s()
     }
 
+    /// Our place offline would move every player of the group.
+    func testInASyncGroupADroppedSongIsNotReplacedByItsCopy() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        settings.saveSyncGroupID("1234567890")
+        coordinator.lifeboatPausedLocally = true
+        coordinator.offlinePlayerCommand("play")
+        pass(1)
+        XCTAssertTrue(audio.songAudioDropped, "the copy was started")
+    }
+
     func testANextSongOnlyQueuedLeavesThePausedOneDropped() throws {
         try playFor5s()
         pauseOnline()
@@ -540,7 +552,7 @@ final class OfflineRecoveryTests: XCTestCase {
         try playFor5s()
         let other = try WebServer()
         defer { other.stop() }
-        other.respond { _ in (200, #"{"result":{"mixer volume":100}}"#) }
+        other.respond { _ in (200, #"{"result":{"player_connected":1,"mixer volume":100}}"#) }
         settings.serverWebPort = other.port
         lmsVolume(nil, 65536, 65536)
         XCTAssertTrue(other.requests(since: 0).contains { $0.contains(#""tags:"]"#) }, "precondition: the other server was asked")
@@ -548,6 +560,15 @@ final class OfflineRecoveryTests: XCTestCase {
         audg(0)
         strm("p")
         XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Paused" && self.outputVolume == 0 }, "precondition: paused, muted")
+        assertOfflinePlayIsHeard(at: 0)
+    }
+
+    /// LMS that no longer has our player answers with what it saved for it once.
+    func testAVolumeFromAnLMSWithoutOurPlayerIsNotUsed() throws {
+        try playFor5s()
+        queueReply = { body in body.contains(#""tags:"]"#) ? #"{"result":{"player_connected":0,"mixer volume":100}}"# : nil }
+        lmsVolume(nil, 3840, 3840)
+        pauseFade()
         assertOfflinePlayIsHeard(at: 0)
     }
 
