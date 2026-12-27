@@ -1,5 +1,4 @@
 // File: AudioSessionManager.swift
-// Enhanced with interruption handling integration
 import Foundation
 import AVFoundation
 import UIKit
@@ -19,29 +18,17 @@ class AudioSessionManager: ObservableObject {
     // MARK: - Background Management
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     
-    // MARK: - Interruption Integration
-    var interruptionManager: InterruptionManager?
-    
     // MARK: - Delegation
     weak var delegate: AudioSessionManagerDelegate?
     
     // MARK: - Initialization
     init() {
         setupBackgroundObservers()
-        setupInterruptionManager()
         #if DEBUG
         os_log(.info, log: logger, "Enhanced AudioSessionManager initialized")
         #endif
     }
     
-    // MARK: - Interruption Manager Setup
-    private func setupInterruptionManager() {
-        interruptionManager = InterruptionManager()
-        #if DEBUG
-        os_log(.info, log: logger, "✅ Interruption manager stub initialized")
-        #endif
-    }
-
     // MARK: - Background Observers
     private func setupBackgroundObservers() {
         NotificationCenter.default.addObserver(
