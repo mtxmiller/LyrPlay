@@ -5260,7 +5260,7 @@ extension SlimProtoCoordinator {
                     // A pause, a stop or a newer command while LMS was asked wins.
                     guard let self = self, self.resumeInPlaceCheck == check else { return }
                     self.resumeInPlaceCheck = nil
-                    guard self.currentSessionEpoch == epoch,
+                    guard self.currentSessionEpoch == epoch, operation.destination == self.settingsTarget?.endpoint,
                           !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else { return }
                     let result = response["result"] as? [String: Any]
                     let mode = result?["mode"] as? String

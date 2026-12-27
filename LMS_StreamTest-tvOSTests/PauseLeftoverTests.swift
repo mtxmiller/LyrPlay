@@ -167,8 +167,16 @@ final class PauseLeftoverTests: XCTestCase {
         }
     }
 
-    /// The old server's "play" comes after the change to another one.
-    func testAnAnswerFromTheServerBeforeStartsNothing() throws {
+    /// The old server's answer comes after the change to another one.
+    func testAPlayingAnswerFromTheServerBeforeStartsNothing() throws {
+        try assertAnAnswerFromTheServerBeforeStartsNothing(Self.playing)
+    }
+
+    func testAStoppedAnswerFromTheServerBeforeStartsNothing() throws {
+        try assertAnAnswerFromTheServerBeforeStartsNothing(#"{"result":{"mode":"stop","player_connected":1}}"#)
+    }
+
+    private func assertAnAnswerFromTheServerBeforeStartsNothing(_ answer: String) throws {
         let slim2 = try SlimServer(), web2 = try WebServer()
         let backup = (settings.backupServerHost, settings.backupServerWebPort, settings.backupServerSlimProtoPort,
                       settings.backupServerWebUseHTTPS, settings.isBackupServerEnabled)
@@ -184,7 +192,8 @@ final class PauseLeftoverTests: XCTestCase {
             waitUntilLMSIsAsked()
             coordinator.switchToOtherServer()
             XCTAssertTrue(runMain(upTo: 1.5) { slim2.helo(ofConnection: 0) != nil }, "precondition: on the other server")
-            web.releaseHeld(with: Self.playing)
+            web.releaseHeld(with: answer)
+            XCTAssertFalse(runMain(upTo: 1) { self.coordinator.connectionManager.persistForPlayback }, "a recovery started")
         }
     }
 
