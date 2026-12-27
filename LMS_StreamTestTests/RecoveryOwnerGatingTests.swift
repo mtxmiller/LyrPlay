@@ -307,6 +307,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertEqual(SlimProtoCoordinator.forgottenRestartMuteLimit, 8)
         XCTAssertEqual(SlimProtoCoordinator.queueLookupLimit, 10)
         XCTAssertEqual(SlimProtoCoordinator.recentStreamWindow, 15)
+        XCTAssertEqual(SlimProtoCoordinator.resumedInPlaceWait, 3)
         XCTAssertEqual(SlimProtoConnectionManager.reconnectDelay, 2)
     }
 

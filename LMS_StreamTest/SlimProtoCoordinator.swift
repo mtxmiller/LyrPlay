@@ -5188,6 +5188,7 @@ extension SlimProtoCoordinator {
 
     private static var audioOutputs: [String] { AVAudioSession.sharedInstance().currentRoute.outputs.map(\.uid) }
 
+    static var resumedInPlaceWait: TimeInterval = 3
     /// A plain unpause should have audio within a moment. If it doesn't (the
     /// socket died just after the liveness check, or LMS had stopped the
     /// player), recover. Cancelled by any pause or stop meanwhile.
@@ -5195,7 +5196,7 @@ extension SlimProtoCoordinator {
         let check = UUID()
         resumeInPlaceCheck = check
         let operation = beginRecoveryOperation()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.resumedInPlaceWait) { [weak self] in
             guard let self = self, self.resumeInPlaceCheck == check else { return }
             let state = self.audioManager.getPlayerState()
             guard state != "Playing", state != "Buffering",

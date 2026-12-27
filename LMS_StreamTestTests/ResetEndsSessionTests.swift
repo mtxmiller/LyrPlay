@@ -871,6 +871,7 @@ struct AppWaits {
     private let forgottenRestartMuteLimit = SlimProtoCoordinator.forgottenRestartMuteLimit
     private let queueLookupLimit = SlimProtoCoordinator.queueLookupLimit
     private let recentStreamWindow = SlimProtoCoordinator.recentStreamWindow
+    private let resumedInPlaceWait = SlimProtoCoordinator.resumedInPlaceWait
     private let reconnectDelay = SlimProtoConnectionManager.reconnectDelay
 
     func putBack() {
@@ -883,6 +884,7 @@ struct AppWaits {
         SlimProtoCoordinator.forgottenRestartMuteLimit = forgottenRestartMuteLimit
         SlimProtoCoordinator.queueLookupLimit = queueLookupLimit
         SlimProtoCoordinator.recentStreamWindow = recentStreamWindow
+        SlimProtoCoordinator.resumedInPlaceWait = resumedInPlaceWait
         SlimProtoConnectionManager.reconnectDelay = reconnectDelay
     }
 }
@@ -1133,7 +1135,7 @@ final class WebServer {
             lock.lock()
             streams += 1
             lock.unlock()
-            send(connection, contentType: "audio/wav", body: Self.silentWAV(seconds: 20))
+            send(connection, contentType: "audio/wav", body: Self.silentWAV(seconds: head.contains("short") ? 4 : 20))
             return
         }
         lock.lock()
