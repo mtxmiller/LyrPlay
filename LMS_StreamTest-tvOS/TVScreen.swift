@@ -11,12 +11,9 @@ import SwiftUI
 ///
 /// Adopt at screen roots ONLY: `NowPlayingView`, `SearchView`, `LibraryView`,
 /// `SettingsView`, `ArtistDetailView`, `QueueView`. Child views rendered inside
-/// a screen root (`FavoritesView`, `AlbumListView`, `PlaylistsView`) must NOT
+/// a screen root (`FavoritesFolderView`, `AlbumListView`, `PlaylistsView`) must NOT
 /// wrap their own `TVScreen` — they would nest a second backdrop inside the
 /// parent's. Per-list-row opacity is `TVList`'s job, not this.
-///
-/// Replaces the per-view `background` ZStack that `NowPlayingView`, `QueueView`,
-/// and `LibraryView` each carried as a near-duplicate.
 struct TVScreen<Content: View>: View {
     /// Now-playing artwork for the blurred backdrop. When `nil`, the backdrop is
     /// solid black — the correct treatment for browse/search screens that have

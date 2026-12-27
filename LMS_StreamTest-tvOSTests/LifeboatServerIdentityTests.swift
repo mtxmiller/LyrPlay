@@ -116,8 +116,12 @@ private final class Rig {
     /// Download number `n` comes back with `count` bytes of `byte`.
     /// `answeredBy`: the URL the answer came from, when not the one asked (a redirect).
     func finish(_ n: Int, byte: UInt8, count: Int = 20_000, status: Int = 200, answeredBy: URL? = nil) async {
+        await finish(n, file: Data(repeating: byte, count: count), status: status, answeredBy: answeredBy)
+    }
+
+    func finish(_ n: Int, file: Data, status: Int = 200, answeredBy: URL? = nil) async {
         let incoming = base.appendingPathComponent("incoming-\(UUID().uuidString)")
-        try? Data(repeating: byte, count: count).write(to: incoming)
+        try? file.write(to: incoming)
         let response = HTTPURLResponse(url: answeredBy ?? started[n].request.url!, statusCode: status, httpVersion: nil, headerFields: nil)
         started[n].finish(incoming, response, nil)
         try? FileManager.default.removeItem(at: incoming)   // as URLSession does with its temporary file
@@ -140,6 +144,51 @@ private final class Rig {
     }
 
     static func audio(_ byte: UInt8) -> Data { Data(repeating: byte, count: 20_000) }
+
+    /// Silence, 8 kHz 16-bit mono.
+    static func wav(seconds: Double) -> Data {
+        let size = UInt32(seconds * 8000) * 2
+        var file = Data()
+        func add<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { file.append(contentsOf: $0) } }
+        file.append(Data("RIFF".utf8)); add(size + 36)
+        file.append(Data("WAVEfmt ".utf8)); add(UInt32(16))
+        add(UInt16(1)); add(UInt16(1)); add(UInt32(8000)); add(UInt32(16000)); add(UInt16(2)); add(UInt16(16))
+        file.append(Data("data".utf8)); add(size)
+        file.append(Data(count: Int(size)))
+        return file
+    }
+
+    /// Ogg Opus in pages of one second and 34 KB, as LMS makes them.
+    static func opus(seconds: Int) -> Data {
+        var file = Data()
+        func page(_ packets: [Data], granule: UInt64, flags: UInt8, number: UInt32) {
+            var page = Data("OggS".utf8)
+            func add<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { page.append(contentsOf: $0) } }
+            var sizes: [UInt8] = []
+            for packet in packets {
+                sizes += [UInt8](repeating: 255, count: packet.count / 255) + [UInt8(packet.count % 255)]
+            }
+            add(UInt8(0)); add(flags); add(granule); add(UInt32(1)); add(number); add(UInt32(0))
+            add(UInt8(sizes.count)); page.append(contentsOf: sizes)
+            for packet in packets { page.append(packet) }
+            var crc: UInt32 = 0
+            for byte in page {
+                crc ^= UInt32(byte) << 24
+                for _ in 0..<8 { crc = crc & 0x8000_0000 != 0 ? (crc << 1) ^ 0x04C1_1DB7 : crc << 1 }
+            }
+            for i in 0..<4 { page[22 + i] = UInt8(truncatingIfNeeded: crc >> UInt32(8 * i)) }
+            file.append(page)
+        }
+        // Mono, no pre-skip, 48 kHz; then an empty vendor and no comments.
+        page([Data("OpusHead".utf8) + Data([1, 1, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0])], granule: 0, flags: 2, number: 0)
+        page([Data("OpusTags".utf8) + Data(count: 8)], granule: 0, flags: 0, number: 1)
+        let packet = Data([0xF8]) + Data(repeating: 0x55, count: 679)   // 20 ms
+        for second in 1...seconds {
+            page([Data](repeating: packet, count: 50), granule: UInt64(second) * 48_000,
+                 flags: second == seconds ? 4 : 0, number: UInt32(second + 1))
+        }
+        return file
+    }
 
     private func children(_ url: URL) -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []).sorted()
@@ -1104,6 +1153,69 @@ struct LifeboatServerIdentityTests {
         let playing = Decision.PlayingCopy(id: "42", position: 61)
         if case .handback = decide(verified: false, time: 60, playing: playing, handback: handback) {} else {
             Issue.record("a playing copy was not kept on the server last verified at this address")
+        }
+    }
+
+    // MARK: - Transcodes cut short
+
+    /// A plan of one FLAC song streamed as Opus, whose downloads bring `seconds` of audio each.
+    private func download(_ seconds: [Double], ofSongLasting duration: Double) async -> (rig: Rig, cache: LifeboatCache) {
+        _ = AudioManager.shared   // BASS is started
+        let rig = Rig()
+        let cache = rig.cache()
+        rig.settings(Rig.primary)
+        rig.verify(Rig.a)
+        rig.plan(cache, [Rig.track(0, id: "42", duration: duration, type: "flc")], flacStreamsAs: "Opus")
+        for (n, length) in seconds.enumerated() where n < rig.started.count {
+            await rig.finish(n, file: Rig.wav(seconds: length))
+        }
+        return (rig, cache)
+    }
+
+    /// LMS ends the answer normally when its transcoder dies.
+    @Test func aSongCutShortIsFetchedAgainAndTheCompleteOneKept() async throws {
+        let (rig, cache) = await download([12], ofSongLasting: 60)
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(rig.staged.isEmpty)
+        try #require(rig.started.count == 2)
+        await rig.finish(1, file: Rig.wav(seconds: 60))
+        #expect(rig.bytes(cache, index: 0) == Rig.wav(seconds: 60))
+        #expect(rig.started.count == 2)
+    }
+
+    /// The server's duration is wrong: the song must not be fetched for ever.
+    @Test func aSongThatEndsAtTheSamePlaceTwiceIsComplete() async {
+        let (rig, cache) = await download([50, 50], ofSongLasting: 60)
+        #expect(rig.bytes(cache, index: 0) == Rig.wav(seconds: 50))
+        #expect(rig.started.count == 2)
+    }
+
+    @Test func aSongCutShortTwiceIsNotKeptNorAskedForAgain() async {
+        let (rig, cache) = await download([12, 30], ofSongLasting: 60)
+        rig.plan(cache, [Rig.track(0, id: "42", duration: 60, type: "flc")], flacStreamsAs: "Opus")
+        #expect(cache.fileURL(forIndex: 0) == nil)
+        #expect(rig.staged.isEmpty)
+        #expect(rig.started.count == 2)
+    }
+
+    @Test func aSongAboutAsLongAsLMSSaysOrOfUnknownLengthIsKeptAtOnce() async {
+        for duration in [61.5, 58, 0] {
+            let (rig, cache) = await download([60], ofSongLasting: duration)
+            #expect(cache.fileURL(forIndex: 0) != nil)
+            #expect(rig.started.count == 1)
+        }
+    }
+
+    /// A dead transcoder can stop anywhere, also at the end of a large page.
+    @Test func theLengthOfACutOggFileIsFoundWhereverItStops() throws {
+        _ = AudioManager.shared   // BASS is started
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let song = Rig.opus(seconds: 10)
+        for (missing, seconds) in [(0, 10.0), (100, 9.0), (1_000, 9.0), (16_000, 9.0), (33_000, 9.0)] {
+            try song.dropLast(missing).write(to: file)
+            let found = try #require(LifeboatCache.secondsOfAudio(atPath: file.path), "\(missing) bytes missing")
+            #expect(abs(found - seconds) < 0.1, "\(missing) bytes missing")
         }
     }
 }

@@ -1,5 +1,4 @@
 // File: SlimProtoClient.swift
-// Fixed to properly identify as LyrPlay app instead of AppleCoreMedia
 import Foundation
 import AVFoundation
 import CocoaAsyncSocket
@@ -88,23 +87,6 @@ struct SlimProtoOfflineEvents {
 struct SlimProtoCommand {
     let type: String
     let payload: Data
-    
-    // Stream command details
-    var streamCommand: UInt8? {
-        guard type == "strm", payload.count >= 1 else { return nil }
-        return payload[0]
-    }
-    
-    var streamFormat: UInt8? {
-        guard type == "strm", payload.count >= 3 else { return nil }
-        return payload[2]
-    }
-    
-    var httpRequest: String? {
-        guard type == "strm", payload.count > 24 else { return nil }
-        let httpData = payload.subdata(in: 24..<payload.count)
-        return String(data: httpData, encoding: .utf8)
-    }
 }
 
 // MARK: - Framing
@@ -236,9 +218,6 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     // MARK: - Socket Setup
     private func setupSocket() {
         socket = GCDAsyncSocket(delegate: self, delegateQueue: DispatchQueue(label: "com.lmsstream.socket"))
-        #if DEBUG
-        os_log(.info, log: logger, "Socket initialized")
-        #endif
     }
     
     // MARK: - Connection Management
@@ -400,7 +379,6 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // (All I/O in these callbacks is on `sock`, the socket they are for:
         // `self.socket` belongs to main and may already be a newer one.)
         sock.readData(toLength: 2, withTimeout: 30, tag: 0)
-        os_log(.info, log: logger, "Read data initiated after connect - expecting 2-byte length header")
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -529,12 +507,12 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         }
     }
     
-    // MARK: - FIXED: Protocol Messages with proper device identification
+    // MARK: - Protocol Messages with proper device identification
     private func sendHelo(reconnect: SlimProtoHeloReconnect) {
         os_log(.info, log: logger, "Sending HELO message as LyrPlay for iOS (reconnect: %{public}s, bytes: %llu)",
                reconnect.isReconnect ? "YES" : "NO", reconnect.bytesReceived)
 
-        // Device ID 12 = squeezelite — well-recognized by LMS. Prevents the
+        // Device ID 12 = squeezeplay — well-recognized by LMS. Prevents the
         // "AppleCoreMedia" identification issue.
         let deviceID: UInt8 = 12
         let revision: UInt8 = 0   // Standard revision
@@ -547,7 +525,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
 
         var helloData = Data()
 
-        // Device ID (1 byte) - 12 = squeezelite
+        // Device ID (1 byte) - 12 = squeezeplay
         helloData.append(deviceID)
 
         // Revision (1 byte)
@@ -797,7 +775,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // sample_rate). Without this, BASS_ChannelGetPosition reports samples consumed
         // by the BASS mixer — the iOS HAL ring buffer that sits between BASS and the
         // speaker is invisible, so STAT elapsed_ms is consistently ahead of where
-        // audio has actually been heard. Fixes Bug 4 in the sync drift plan.
+        // audio has actually been heard.
         let position: Double
         if let commandHandler = commandHandler {
             position = commandHandler.getCurrentAudioTime()
@@ -847,11 +825,6 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         return statusData
     }
 
-    // MARK: - Public Interface
-    var connectionState: String {
-        return isConnected ? "Connected" : "Disconnected"
-    }
-    
     // MARK: - Raw Message Sending (for SETD responses)
     func sendRawMessage(_ message: Data) {
         guard isConnected else {

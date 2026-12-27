@@ -4,7 +4,6 @@
 import Foundation
 import AVFoundation
 import Combine
-import MediaPlayer
 import os.log
 
 protocol AudioPlayerDelegate: AnyObject {
@@ -78,9 +77,7 @@ class AudioPlayer: NSObject, ObservableObject {
     // MARK: - Output Device Info
     struct OutputDeviceInfo {
         let deviceName: String
-        let deviceType: String
         let outputSampleRate: Int
-        let outputChannels: Int
         let latency: Int  // milliseconds
         /// tvOS: BASS's mix rate when it differs from the session's output
         /// rate (the OS then resamples the mix; GH #150). nil elsewhere.
@@ -143,20 +140,17 @@ class AudioPlayer: NSObject, ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "AudioPlayer")
     private let settings = SettingsManager.shared
     
-    // MARK: - State Management (UPDATED with track end protection)
+    // MARK: - State Management
     private var lastReportedTime: Double = 0
     private var isIntentionallyPaused = false
     private var isIntentionallyStopped = false
     private var metadataDuration: TimeInterval = 0.0
 
-    // Track timing (for reference only - track end detection now handled by NowPlayingManager with server time)
-    private var trackStartTime: Date = Date()
-
     // Synchronized playback state and monitoring
     private var playbackState: PlaybackState = .stopped
     private var startAtMonitorTimer: Timer?
 
-    // PauseForInterval for sync correction (Fix 2 in sync drift plan)
+    // PauseForInterval for sync correction
     private var pendingResumeWorkItem: DispatchWorkItem?
     var hasPendingResume: Bool { pendingResumeWorkItem != nil }
     private var pauseGeneration: Int = 0
@@ -165,10 +159,6 @@ class AudioPlayer: NSObject, ObservableObject {
     weak var delegate: AudioPlayerDelegate?
     
     // MARK: - State Tracking
-    private var lastTimeUpdateReport: Date = Date()
-    private let minimumTimeUpdateInterval: TimeInterval = 1.0  // Max 1 update per second
-
-    private var currentStreamURL: String = ""
     private var currentStreamFormat: String = "UNKNOWN"
     private var pendingReplayGain: Float = 0.0  // ReplayGain to apply after stream creation
     private var currentReplayGain: Float = 1.0  // Active ReplayGain value (for restore after muting)
@@ -234,11 +224,8 @@ class AudioPlayer: NSObject, ObservableObject {
         // BASS_DEVICE_FREQ flag enables DAC to output at higher rates when content matches
         guard initOutputDevice() == BASS_OK else { return }
 
-        // REMOVED: Excessive 1MB verification window was potentially blocking transcoded streams
+        // No larger window: 1MB was potentially blocking transcoded streams
         // Use BASS defaults instead: VERIFY=16KB, VERIFY_NET=4KB (25% of VERIFY)
-        // let verifyBytes = DWORD(1024 * 1024)
-        // BASS_SetConfig(DWORD(BASS_CONFIG_VERIFY), verifyBytes)
-        // BASS_SetConfig(DWORD(BASS_CONFIG_VERIFY_NET), verifyBytes)
         os_log(.info, log: logger, "✅ Using BASS default verification (16KB local, 4KB network)")
 
         // BASS PLUGIN LOADING (per Ian@un4seen recommendation)
@@ -276,9 +263,6 @@ class AudioPlayer: NSObject, ObservableObject {
         // JSON-RPC, and every stream is proxied by LMS, so nothing needs the tags.
         BASS_SetConfig(DWORD(BASS_CONFIG_NET_META), 0)
 
-        // Network buffer configuration - optimized for both LAN and mobile streaming
-        //BASS_SetConfig(DWORD(BASS_CONFIG_NET_BUFFER), DWORD(10000))  // 10s buffer (balanced for LAN/cellular)
-        //os_log(.info, log: logger, "📡 Network buffer: 10s (balanced for LAN/mobile streaming)")
         #if DEBUG
         os_log(.info, log: logger, "✅ BASS configured with automatic iOS session management")
         os_log(.info, log: logger, "✅ CBass configured - Version: %08X", BASS_GetVersion())
@@ -409,18 +393,12 @@ class AudioPlayer: NSObject, ObservableObject {
         os_log(.info, log: logger, "🎵 Playing stream with CBass: %{public}s", urlString.maskingURLCredentials)
         clearMetadataDuration()
 
-        // Track current URL for potential recovery scenarios
-        currentStreamURL = urlString
-        
         // If no format was explicitly set, try to detect from URL as fallback
         if currentStreamFormat == "UNKNOWN" {
             os_log(.info, log: logger, "⚠️ No format set - using generic stream creation")
         }
         
         prepareForNewStream()
-        
-        // Track timing for reference
-        trackStartTime = Date()
         
         // CBass configured for streaming FLAC tolerance (like squeezelite)
         // TESTING v1.6.2: BASS_STREAM_BLOCK for better transcoded stream compatibility
@@ -429,7 +407,7 @@ class AudioPlayer: NSObject, ObservableObject {
         //                 DWORD(BASS_STREAM_AUTOFREE) |   // auto-free when stopped
          //                DWORD(BASS_SAMPLE_FLOAT) |      // use float samples (like squeezelite)
 
-        // FORMAT-SPECIFIC stream creation - CRITICAL FIX for Opus seeking
+        // FORMAT-SPECIFIC stream creation, for Opus seeking
         currentStream = createStreamForFormat(urlString: urlString, streamFlags: streamFlags)
 
         guard currentStream != 0 else {
@@ -721,7 +699,7 @@ class AudioPlayer: NSObject, ObservableObject {
     ///
     /// Replaces the previous BASS_ChannelSetPosition(currentPos + duration) approach
     /// which was a forward seek (i.e. skipAhead) — the OPPOSITE of what the server
-    /// wanted, making drift compound instead of converge (Bug 2 in sync drift plan).
+    /// wanted, making drift compound instead of converge.
     func playSilence(duration: TimeInterval) {
         guard currentStream != 0 else {
             os_log(.error, log: logger, "❌ playSilence() called with no active stream")
@@ -841,12 +819,6 @@ class AudioPlayer: NSObject, ObservableObject {
         return duration.isFinite && duration > 0 ? duration : 0.0
     }
     
-    func getPosition() -> Float {
-        let duration = getDuration()
-        let currentTime = getCurrentTime()
-        return duration > 0 ? Float(currentTime / duration) : 0.0
-    }
-    
     func getPlayerState() -> String {
         guard currentStream != 0 else { return "No Stream" }
         
@@ -875,16 +847,6 @@ class AudioPlayer: NSObject, ObservableObject {
         }
 
         BASS_ChannelSetAttribute(currentStream, DWORD(BASS_ATTRIB_VOL), clampedVolume)
-    }
-
-    func getVolume() -> Float {
-        // While instant-muted the attribute reads 0; report the stored server
-        // volume so UI sync doesn't echo a transient 0 back to the server.
-        guard currentStream != 0, !outputMuted else { return currentOutputVolume }
-
-        var volume: Float = 1.0
-        BASS_ChannelGetAttribute(currentStream, DWORD(BASS_ATTRIB_VOL), &volume)
-        return volume
     }
 
     /// Instant output-stage mute for the app-foreground pre-mute (bd 34l).
@@ -990,9 +952,6 @@ class AudioPlayer: NSObject, ObservableObject {
         isIntentionallyPaused = false
         isIntentionallyStopped = false
         lastReportedTime = 0
-        
-        // Reset track timing
-        trackStartTime = Date()
     }
     
     private func cleanup() {
@@ -1167,7 +1126,7 @@ class AudioPlayer: NSObject, ObservableObject {
 
         #if os(iOS)
         // On iOS, BASS uses the default device (-1) and routing is managed by iOS
-        // Query AVAudioSession for the actual device name and type
+        // Query AVAudioSession for the actual device name
         let audioSession = AVAudioSession.sharedInstance()
         let currentRoute = audioSession.currentRoute
 
@@ -1178,16 +1137,13 @@ class AudioPlayer: NSObject, ObservableObject {
             return
         }
 
-        // Extract device name and type from iOS audio route
+        // Extract device name from iOS audio route
         let deviceName = output.portName  // e.g., "AirPods Pro", "Speaker", "USB Audio Device"
-        let deviceType = deviceTypeFromPortType(output.portType)
 
         // Create output device info with BASS specs + iOS device info
         let outputInfo = OutputDeviceInfo(
             deviceName: deviceName,
-            deviceType: deviceType,
             outputSampleRate: Int(info.freq),
-            outputChannels: Int(info.speakers),
             latency: Int(info.latency)
         )
 
@@ -1202,9 +1158,7 @@ class AudioPlayer: NSObject, ObservableObject {
         let sessionRate = Int(session.sampleRate)
         var outputInfo = OutputDeviceInfo(
             deviceName: port?.portName ?? "HDMI",
-            deviceType: port?.portType.rawValue ?? "HDMI",
             outputSampleRate: sessionRate > 0 ? sessionRate : Int(info.freq),
-            outputChannels: Int(info.speakers),
             latency: Int(info.latency)
         )
         if sessionRate > 0 && Int(info.freq) != sessionRate {
@@ -1215,40 +1169,6 @@ class AudioPlayer: NSObject, ObservableObject {
         #endif
     }
 
-    #if os(iOS)
-    private func deviceTypeFromPortType(_ portType: AVAudioSession.Port) -> String {
-        // Map iOS AVAudioSession port types to human-readable device types
-        switch portType {
-        case .builtInSpeaker:
-            return "Built-in Speaker"
-        case .builtInReceiver:
-            return "Built-in Receiver"
-        case .headphones:
-            return "Headphones"
-        case .bluetoothA2DP:
-            return "Bluetooth Audio"
-        case .bluetoothLE:
-            return "Bluetooth LE"
-        case .bluetoothHFP:
-            return "Bluetooth Hands-Free"
-        case .carAudio:
-            return "CarPlay"
-        case .airPlay:
-            return "AirPlay"
-        case .HDMI:
-            return "HDMI"
-        case .usbAudio:
-            return "USB Audio"
-        case .lineOut:
-            return "Line Out"
-        case .headsetMic:
-            return "Headset"
-        default:
-            return "Audio Output"
-        }
-    }
-    #endif
-    
     // MARK: - BASS Callbacks (MINIMAL)
     private func setupCallbacks() {
         guard currentStream != 0 else { return }

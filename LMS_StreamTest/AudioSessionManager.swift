@@ -1,5 +1,4 @@
 // File: AudioSessionManager.swift
-// Enhanced with interruption handling integration
 import Foundation
 import AVFoundation
 import UIKit
@@ -8,9 +7,6 @@ import os.log
 protocol AudioSessionManagerDelegate: AnyObject {
     func audioSessionDidEnterBackground()
     func audioSessionDidEnterForeground()
-    func audioSessionWasInterrupted(shouldPause: Bool)
-    func audioSessionInterruptionEnded(shouldResume: Bool)
-    func audioSessionRouteChanged(shouldPause: Bool)
 }
 
 class AudioSessionManager: ObservableObject {
@@ -22,29 +18,17 @@ class AudioSessionManager: ObservableObject {
     // MARK: - Background Management
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     
-    // MARK: - Interruption Integration
-    var interruptionManager: InterruptionManager?
-    
     // MARK: - Delegation
     weak var delegate: AudioSessionManagerDelegate?
     
     // MARK: - Initialization
     init() {
         setupBackgroundObservers()
-        setupInterruptionManager()
         #if DEBUG
         os_log(.info, log: logger, "Enhanced AudioSessionManager initialized")
         #endif
     }
     
-    // MARK: - Interruption Manager Setup
-    private func setupInterruptionManager() {
-        interruptionManager = InterruptionManager()
-        #if DEBUG
-        os_log(.info, log: logger, "✅ Interruption manager stub initialized")
-        #endif
-    }
-
     // MARK: - Background Observers
     private func setupBackgroundObservers() {
         NotificationCenter.default.addObserver(
@@ -106,36 +90,6 @@ class AudioSessionManager: ObservableObject {
             backgroundTaskID = .invalid
             os_log(.info, log: logger, "🏁 Background task ended")
         }
-    }
-    
-    // MARK: - Audio Session Information
-    func getCurrentAudioRoute() -> String {
-        return interruptionManager?.getCurrentAudioRoute() ?? "Unknown"
-    }
-    
-    func isOtherAudioPlaying() -> Bool {
-        return AVAudioSession.sharedInstance().isOtherAudioPlaying
-    }
-    
-    func getInterruptionStatus() -> String {
-        return interruptionManager?.getInterruptionStatus() ?? "Unknown"
-    }
-    
-    // MARK: - Audio Session State
-    func logCurrentAudioSessionState() {
-        let audioSession = AVAudioSession.sharedInstance()
-        
-        os_log(.info, log: logger, "🔍 Current Audio Session State:")
-        os_log(.info, log: logger, "  Category: %{public}s", audioSession.category.rawValue)
-        os_log(.info, log: logger, "  Mode: %{public}s", audioSession.mode.rawValue)
-        os_log(.info, log: logger, "  Options: %{public}s", String(describing: audioSession.categoryOptions))
-        os_log(.info, log: logger, "  Sample Rate: %.0f Hz", audioSession.sampleRate)
-        os_log(.info, log: logger, "  Preferred Sample Rate: %.0f Hz", audioSession.preferredSampleRate)
-        os_log(.info, log: logger, "  IO Buffer Duration: %.3f ms", audioSession.ioBufferDuration * 1000)
-        os_log(.info, log: logger, "  Preferred IO Buffer Duration: %.3f ms", audioSession.preferredIOBufferDuration * 1000)
-        os_log(.info, log: logger, "  Other Audio Playing: %{public}s", audioSession.isOtherAudioPlaying ? "YES" : "NO")
-        os_log(.info, log: logger, "  Current Route: %{public}s", getCurrentAudioRoute())
-        os_log(.info, log: logger, "  Interruption Status: %{public}s", getInterruptionStatus())
     }
     
     // MARK: - Cleanup

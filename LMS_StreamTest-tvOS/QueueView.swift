@@ -206,7 +206,6 @@ private struct QueueRow: View {
             secondary: track.artist,
             artworkURL: artworkURL,
             isHighlighted: isCurrent,
-            accentColor: accentColor,
             trailing: { trailing }
         )
         .accessibilityElement(children: .combine)

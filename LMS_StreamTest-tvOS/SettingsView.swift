@@ -124,9 +124,7 @@ struct SettingsView: View {
 // MARK: - Player name
 
 /// Edits the player name. Saving stores it and renames the player in LMS
-/// right away (`<player> name <new>`), so no reconnect is needed. Before,
-/// the name was only stored when another setting saved, and LMS only saw it
-/// at the next connect.
+/// right away (`<player> name <new>`), so no reconnect is needed.
 private struct PlayerNameView: View {
     @ObservedObject var settings: SettingsManager
     @Environment(\.dismiss) private var dismiss

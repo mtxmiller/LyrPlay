@@ -7,7 +7,7 @@ import os.log
 /// "tags:daltcj"]` — CarPlay `:2235` pattern) or a saved playlist
 /// (`["playlists", "tracks", 0, N, "playlist_id:X", "tags:dalcj"]` — CarPlay
 /// `:755` pattern). Select on a track plays from that index with one atomic
-/// JSON-RPC (`Source.playCommand`); no two-command race.
+/// JSON-RPC load (`Source.play`); no two-command race.
 ///
 /// Reached from three different push mechanisms (the same view, different
 /// hosts):
@@ -46,13 +46,15 @@ struct BuiltinTrackListView: View {
 
         /// Replaces the queue and starts at `index` of the list shown. That
         /// list is the whole library's, but `playlistcontrol` leaves out what
-        /// the player's virtual library hides, which moves every later song.
-        /// `library_id:-1` (all) turns that off for an album; for a playlist
-        /// only `loadtracks` does.
-        func playCommand(at index: Int) -> [Any] {
+        /// the player's virtual library hides, which moves every later song:
+        /// `library_id:-1` (all) turns that off for an album.
+        func play(at index: Int, player: String, on coordinator: SlimProtoCoordinator) {
             switch self {
-            case .album: return ["playlistcontrol", "cmd:load", idParam, "play_index:\(index)", "library_id:-1"]
-            case .playlist(let id, _): return ["playlist", "loadtracks", "playlist.id=\(id)", "", "", index]
+            case .album:
+                let command: [Any] = ["playlistcontrol", "cmd:load", idParam, "play_index:\(index)", "library_id:-1"]
+                coordinator.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [player, command]]) { _ in }
+            case .playlist(let id, _):
+                coordinator.playSavedPlaylist(id: id, at: index, player: player)
             }
         }
 
@@ -245,15 +247,7 @@ struct BuiltinTrackListView: View {
     /// Load the album or playlist and start at the tapped track in one shot.
     private func playFromHere(track: Track) {
         os_log(.info, log: logger, "▶️ Play from here: %{public}s [%d]", track.title, track.index)
-        let cmd: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": [
-                ControlledPlayer.shared.targetID,
-                source.playCommand(at: track.index)
-            ]
-        ]
-        coordinator.sendJSONRPCCommandDirect(cmd) { _ in }
+        source.play(at: track.index, player: ControlledPlayer.shared.targetID, on: coordinator)
     }
 
     /// Replace the queue with just this one track. Distinct from the tap

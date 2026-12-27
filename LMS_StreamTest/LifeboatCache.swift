@@ -312,6 +312,9 @@ final class LifeboatCache {
         var unavailable: Set<String> = []
         /// "id|variant" downloads that failed or came back too short: not again this launch.
         var failed: Set<String> = []
+        /// "id|variant" transcodes that ended before the song does, with
+        /// their length in seconds: fetched a second time (`isCutShort`).
+        var short: [String: Double] = [:]
         /// File names of copies that could not be played in place of their
         /// stream (format): not tried again.
         var unusable: Set<String> = []
@@ -871,14 +874,6 @@ final class LifeboatCache {
         return sum
     }
 
-    /// Delete all downloaded copies (the setting was turned off).
-    static func clearStorage() {
-        let dir = defaultRoot
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
-        }
-    }
-
     /// Everything goes: every server's folder, the staged downloads,
     /// addresses.json, anything else in the cache folder, what this launch
     /// learned about failed downloads. A plan reply, download or cover that
@@ -993,6 +988,51 @@ final class LifeboatCache {
         bytes < max(16_000, Int64(duration * 2_000))
     }
 
+    /// The transcode ends before the song does: LMS ends the answer as if all
+    /// were well when the transcoder dies. Only transcodes: an original comes
+    /// with its size, so a cut one fails as a request.
+    ///
+    /// Complete transcodes are at most 0.05 s off (MP3 padding), so 2 s leaves
+    /// room without missing a cut anyone would notice. LMS's duration itself
+    /// can be wrong (a FLAC without a length in its header: an estimate), so a
+    /// short one is only a suspect: it is fetched once more, and kept if it
+    /// ends at the same place again.
+    static func isCutShort(seconds: Double, duration: Double) -> Bool {
+        seconds < duration - 2
+    }
+
+    /// Length of the audio in a file; nil if BASS can't tell. PRESCAN: the
+    /// MP3 transcodes are VBR without a header, a guess from the size is up
+    /// to a quarter off.
+    static func secondsOfAudio(atPath path: String) -> Double? {
+        // BASS looks for the last complete Ogg page in the last 64 KB only. LMS's
+        // Opus pages are about 34 KB, so a file cut near the end of one has none
+        // there: then up to where the cut page starts.
+        seconds(ofFirst: 0, atPath: path) ?? startOfLastOggPage(atPath: path).flatMap { seconds(ofFirst: $0, atPath: path) }
+    }
+
+    /// `bytes` 0: the whole file.
+    private static func seconds(ofFirst bytes: UInt64, atPath path: String) -> Double? {
+        let stream = BASS_StreamCreateFile(DWORD(BASS_FILE_NAME), path, 0, QWORD(bytes), DWORD(BASS_STREAM_DECODE | BASS_STREAM_PRESCAN))
+        guard stream != 0 else { return nil }
+        defer { BASS_StreamFree(stream) }
+        let length = BASS_ChannelGetLength(stream, DWORD(BASS_POS_BYTE))
+        guard length != QWORD.max else { return nil }
+        let seconds = BASS_ChannelBytes2Seconds(stream, length)
+        return seconds >= 0 ? seconds : nil
+    }
+
+    private static func startOfLastOggPage(atPath path: String) -> UInt64? {
+        guard let file = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd() else { return nil }
+        let start = size - min(size, 65_307)  // the largest an Ogg page can be
+        guard (try? file.seek(toOffset: start)) != nil, let tail = try? file.readToEnd(),
+              let page = tail.range(of: Data("OggS".utf8), options: .backwards) else { return nil }
+        let offset = start + UInt64(page.lowerBound - tail.startIndex)
+        return offset > 0 ? offset : nil
+    }
+
     /// What the phone would free for important data (purgeable space counts).
     private func freeSpace() -> Int64 {
         #if os(tvOS)
@@ -1079,6 +1119,7 @@ final class LifeboatCache {
             // Move the file before returning: the temporary one is deleted afterwards.
             var staged: URL?
             var tooSmall: Int64?
+            var cutShort: Double?
             var status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if !Self.answeredByServerAsked(url, response) {
                 status = -2  // another server's answer (a redirect): never kept
@@ -1097,6 +1138,10 @@ final class LifeboatCache {
                     do {
                         try FileManager.default.moveItem(at: location, to: part)
                         staged = part
+                        if usedVariant != .original, let seconds = Self.secondsOfAudio(atPath: part.path),
+                           Self.isCutShort(seconds: seconds, duration: track.duration) {
+                            cutShort = seconds
+                        }
                     } catch {
                         status = -1
                     }
@@ -1123,6 +1168,26 @@ final class LifeboatCache {
                     self.launchRecords[token.server, default: LaunchRecord()].failed.insert("\(track.id)|\(usedVariant.rawValue)")
                     self.downloadNext()
                     return
+                }
+                if let seconds = cutShort, let part = staged {
+                    let key = "\(track.id)|\(usedVariant.rawValue)"
+                    let before = self.launchRecords[token.server]?.short[key]
+                    if let before = before, abs(before - seconds) < 0.1 {
+                        os_log(.info, log: self.logger, "🛟 Track %{public}s ends at %.1fs again (LMS says %.1fs) - kept",
+                               track.id, seconds, track.duration)
+                    } else {
+                        os_log(.error, log: self.logger, "🛟 Download of track %{public}s ends at %.1fs of %.1fs - not kept",
+                               track.id, seconds, track.duration)
+                        try? FileManager.default.removeItem(at: part)
+                        if before == nil {
+                            self.launchRecords[token.server, default: LaunchRecord()].short[key] = seconds
+                            self.queue.append(track)
+                        } else {
+                            self.launchRecords[token.server, default: LaunchRecord()].failed.insert(key)
+                        }
+                        self.downloadNext()
+                        return
+                    }
                 }
                 var stored: URL?
                 if let staged = staged {

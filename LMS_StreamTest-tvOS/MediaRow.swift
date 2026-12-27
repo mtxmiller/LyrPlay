@@ -14,7 +14,6 @@ struct MediaRow<Trailing: View>: View {
     let artworkURL: URL?
     let placeholderSymbol: String
     let isHighlighted: Bool
-    let accentColor: Color
     @ViewBuilder let trailing: () -> Trailing
 
     init(
@@ -23,7 +22,6 @@ struct MediaRow<Trailing: View>: View {
         artworkURL: URL?,
         placeholderSymbol: String = "music.note",
         isHighlighted: Bool = false,
-        accentColor: Color = .accentColor,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) {
         self.primary = primary
@@ -31,7 +29,6 @@ struct MediaRow<Trailing: View>: View {
         self.artworkURL = artworkURL
         self.placeholderSymbol = placeholderSymbol
         self.isHighlighted = isHighlighted
-        self.accentColor = accentColor
         self.trailing = trailing
     }
 
@@ -110,16 +107,14 @@ extension MediaRow where Trailing == EmptyView {
         secondary: String? = nil,
         artworkURL: URL?,
         placeholderSymbol: String = "music.note",
-        isHighlighted: Bool = false,
-        accentColor: Color = .accentColor
+        isHighlighted: Bool = false
     ) {
         self.init(
             primary: primary,
             secondary: secondary,
             artworkURL: artworkURL,
             placeholderSymbol: placeholderSymbol,
-            isHighlighted: isHighlighted,
-            accentColor: accentColor
+            isHighlighted: isHighlighted
         ) {
             EmptyView()
         }

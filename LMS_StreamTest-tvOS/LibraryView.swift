@@ -11,7 +11,7 @@ import os.log
 /// - **Material installed + library empty** → "Library is empty" hint.
 /// - **Material absent** → `BrowseLibraryView` skin-agnostic browse.
 ///
-/// ## Fetch sequence (plan-eng-review build 9)
+/// ## Fetch sequence
 ///
 /// ```
 /// .onAppear ─→ probe serverstatus.lastscan

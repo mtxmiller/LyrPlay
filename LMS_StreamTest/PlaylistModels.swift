@@ -1,7 +1,6 @@
 // File: PlaylistModels.swift
 // Data models for CarPlay + tvOS playlist, library, and Up Next functionality.
 import Foundation
-import Combine
 import UIKit
 import os.log
 
@@ -235,40 +234,6 @@ extension Playlist {
     }
 }
 
-// MARK: - Up Next Queue Model
-
-@MainActor
-class UpNextQueue: ObservableObject {
-    @Published var currentTrack: PlaylistTrack?
-    @Published var upcomingTracks: [PlaylistTrack] = []
-    @Published var previousTracks: [PlaylistTrack] = []
-    @Published var currentIndex: Int = 0
-    @Published var totalCount: Int = 0
-    @Published var playlistName: String?
-    @Published var isPlaying: Bool = false
-    @Published var currentDuration: Double = 0.0
-    @Published var currentTime: Double = 0.0
-    
-    var hasUpcoming: Bool { currentIndex < totalCount - 1 }
-    var hasPrevious: Bool { currentIndex > 0 }
-    var isEmpty: Bool { totalCount == 0 }
-    
-    // Computed properties for UI display
-    var currentTrackDisplay: String {
-        guard let track = currentTrack else { return "No Track Playing" }
-        if let artist = track.artist {
-            return "\(track.title) - \(artist)"
-        }
-        return track.title
-    }
-    
-    var upcomingTracksDisplay: String {
-        let count = upcomingTracks.count
-        return count > 0 ? "\(count) upcoming" : "No upcoming tracks"
-    }
-    
-}
-
 // MARK: - Artist Data Model
 
 struct Artist: Identifiable, Hashable {
@@ -386,7 +351,7 @@ extension Album {
 /// `parseLoop` RETAINS folder items and flags them via `isFolder`; each consumer
 /// decides what to do with them. CarPlay and the tvOS Library favorites shelf
 /// drill into folders (`FavoritesFolderView`, `5bs`); surfaces that can't drill
-/// (the Radios shelf, the unreferenced flat FavoritesView) `.filter { !$0.isFolder }`.
+/// (the Radios shelf) `.filter { !$0.isFolder }`.
 struct FavoriteItem: Identifiable {
     let id: String
     let name: String
@@ -1209,3 +1174,32 @@ extension Genre {
     }
 }
 
+// MARK: - Playing a saved playlist from one of its songs
+
+extension SlimProtoCoordinator {
+    /// Replaces `player`'s queue with a saved playlist and starts at `index`
+    /// of the whole playlist. (`playlistcontrol` leaves out what the player's
+    /// virtual library hides, which moves every later song.)
+    ///
+    /// With shuffle on, `loadtracks` starts at that place of the shuffled
+    /// queue: some other song. LMS's own menus load the list with a command
+    /// that starts the chosen song and shuffles the rest. It takes LMS several
+    /// times as long, and the queue has no playlist name, so only then.
+    ///
+    /// The completion gets the load's answer, empty if it failed.
+    func playSavedPlaylist(id: String, at index: Int, player: String, completion: @escaping ([String: Any]) -> Void = { _ in }) {
+        let server = SettingsManager.shared.serverToken
+        func command(_ words: [Any]) -> [String: Any] {
+            ["id": 1, "method": "slim.request", "params": [player, words]]
+        }
+        sendJSONRPCCommandDirect(command(["playlist", "shuffle", "?"])) { [weak self] response in
+            // The id means another playlist on another server.
+            guard let self = self, server == SettingsManager.shared.serverToken else { return completion([:]) }
+            let shuffle = (response["result"] as? [String: Any])?["_shuffle"].map { "\($0)" } ?? "0"
+            let load: [Any] = shuffle == "0"
+                ? ["playlist", "loadtracks", "playlist.id=\(id)", "", "", index]
+                : ["browselibrary", "playlist", "playall", "mode:playlistTracks", "playlist_id:\(id)", "library_id:-1", "playIndex:\(index)"]
+            _ = self.sendJSONRPCCommandDirect(command(load), timeout: 30, completion: completion)
+        }
+    }
+}

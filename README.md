@@ -102,7 +102,7 @@ Built with:
 - **BASS audio library** for streaming playback with gapless support - [Un4Seen](https://www.un4seen.com)
 - **CocoaAsyncSocket** for SlimProto communication (via CocoaPods)
 - **WebKit** for Material web interface integration
-- **BASS integration** via Swift bridging header (libbass, libbassmix, libbassflac, libbassopus, libbassdsd)
+- **BASS integration** via Swift bridging header (libbass, libbassflac, libbassopus, libbassdsd)
 
 ## Support
 

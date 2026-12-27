@@ -88,7 +88,6 @@ class APIError(Exception):
     def __init__(self, status, body):
         super().__init__(f"HTTP {status}: {body}" if status else f"no answer: {body}")
         self.status = status   # 0: no answer at all
-        self.body = body
 
     @property
     def temporary(self):

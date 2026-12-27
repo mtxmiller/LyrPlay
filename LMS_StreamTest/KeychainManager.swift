@@ -18,7 +18,6 @@ class KeychainManager {
 
     init(service: String = "LyrPlay-LMS-Auth") {
         self.service = service
-        os_log(.info, log: logger, "KeychainManager initialized")
     }
 
     // MARK: - Server Keys

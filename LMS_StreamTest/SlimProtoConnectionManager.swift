@@ -1,5 +1,4 @@
 // File: SlimProtoConnectionManager.swift
-// Phase 2: Enhanced background handling with network monitoring and smart reconnection
 import Foundation
 import UIKit
 import Network
@@ -27,15 +26,6 @@ class SlimProtoConnectionManager {
     var connectionState: ConnectionState = .disconnected
     var isInBackground: Bool = false
     var networkStatus: NetworkStatus = .unknown
-    /// Read on demand; only the debug summary below uses it (bd 92bz.10).
-    var backgroundTimeRemaining: TimeInterval {
-        #if os(iOS)
-        guard isInBackground && backgroundTaskID != .invalid else { return 0 }
-        return UIApplication.shared.backgroundTimeRemaining
-        #else
-        return 0
-        #endif
-    }
     
     // MARK: - Delegation
     weak var delegate: SlimProtoConnectionManagerDelegate?
@@ -132,10 +122,6 @@ class SlimProtoConnectionManager {
             case .wired: return "Wired"
             }
         }
-        
-        var isAvailable: Bool {
-            return self != .unavailable && self != .unknown
-        }
     }
     
     // MARK: - Disconnection Reason
@@ -163,7 +149,6 @@ class SlimProtoConnectionManager {
     init() {
         setupBackgroundObservers()
         startNetworkMonitoring()
-        os_log(.info, log: logger, "Enhanced SlimProtoConnectionManager initialized")
     }
     
     // MARK: - Network Monitoring
@@ -287,7 +272,6 @@ class SlimProtoConnectionManager {
             object: nil
         )
         
-        os_log(.info, log: logger, "✅ Enhanced background observers configured")
     }
     
     @objc private func appDidEnterBackground() {
@@ -308,8 +292,6 @@ class SlimProtoConnectionManager {
         
         // Notify delegate
         delegate?.connectionManagerDidEnterBackground()
-        
-        os_log(.info, log: logger, "📱 Background transition complete")
     }
     
     @objc private func appWillEnterForeground() {
@@ -333,8 +315,6 @@ class SlimProtoConnectionManager {
         
         // Notify delegate
         delegate?.connectionManagerDidEnterForeground()
-        
-        os_log(.info, log: logger, "📱 Foreground transition complete")
     }
     
     @objc private func appDidBecomeActive() {
@@ -389,8 +369,6 @@ class SlimProtoConnectionManager {
     }
     
     private func prepareForBackgroundSuspension() {
-        os_log(.info, log: logger, "📱 Background task expiring - preparing for suspension (keeping connection if audio playing)")
-
         // DON'T force disconnect for audio apps - iOS gives extended background time for audio playback
         // Only stop health monitoring to reduce background activity
         stopHealthMonitoring()
@@ -688,26 +666,6 @@ class SlimProtoConnectionManager {
         cancelScheduledReconnection()   // the caller connects; a retry would count against the new server
     }
 
-    // MARK: - Public Status
-    var connectionSummary: String {
-        var summary = connectionState.displayName
-        
-        if networkStatus != .unknown {
-            summary += " (\(networkStatus.displayName)"
-            if isNetworkExpensive {
-                summary += ", expensive"
-            }
-            summary += ")"
-        }
-        
-        if isInBackground && backgroundTimeRemaining > 0 {
-            // iOS reports "unlimited" as a value too large for Int.
-            summary += " - Background: \(Int(min(backgroundTimeRemaining, 86_400)))s"
-        }
-        
-        return summary
-    }
-    
     // MARK: - Cleanup
     deinit {
         NotificationCenter.default.removeObserver(self)

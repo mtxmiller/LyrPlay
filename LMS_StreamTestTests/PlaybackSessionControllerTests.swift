@@ -36,26 +36,6 @@ final class PlaybackSessionControllerTests: XCTestCase {
         super.tearDown()
     }
 
-    // REMOVED: ensureActive() no longer exists - BASS auto-manages audio session
-    // Manual session activation removed when migrating to BASS auto-management
-    func testEnsureActiveSetsCategoryAndActivatesSession() {
-        // Test disabled - BASS handles session activation automatically
-        /*
-        let exp = expectation(description: "activation")
-        controller.ensureActive(context: .userInitiatedPlay)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            XCTAssertEqual(self.fakeAudioSession.configureCategoryCalls.count, 1)
-            XCTAssertEqual(self.fakeAudioSession.configureCategoryCalls.first?.category, .playback)
-            XCTAssertEqual(self.fakeAudioSession.setActiveCalls.count, 1)
-            XCTAssertTrue(self.fakeAudioSession.setActiveCalls.first?.active ?? false)
-            exp.fulfill()
-        }
-
-        waitForExpectations(timeout: 1.0)
-        */
-    }
-
     // NOTE: These exercise the CURRENT design — BASS auto-manages the AVAudioSession, so the
     // controller drives playback through SlimProto server commands (sendLockScreenCommand),
     // NOT local playbackController.pause()/play() or session setActive(). The earlier versions
@@ -282,56 +262,19 @@ private final class BackgroundTaskRecorder {
 
 // MARK: - Fakes
 private final class FakeAudioSession: AudioSessionManaging {
-    struct ConfigureCall { let category: AVAudioSession.Category; let mode: AVAudioSession.Mode; let options: AVAudioSession.CategoryOptions }
-    struct ActiveCall { let active: Bool; let options: AVAudioSession.SetActiveOptions }
-
-    var category: AVAudioSession.Category = .ambient
-    var mode: AVAudioSession.Mode = .default
     var currentOutputsStub: [AVAudioSession.Port] = [.builtInSpeaker]
     var otherAudioIsPlayingStub: Bool = false
-
-    var configureCategoryCalls: [ConfigureCall] = []
-    var setActiveCalls: [ActiveCall] = []
 
     var currentOutputs: [AVAudioSession.Port] { currentOutputsStub }
 
     var otherAudioIsPlaying: Bool { otherAudioIsPlayingStub }
-
-    func configureCategory(_ category: AVAudioSession.Category,
-                           mode: AVAudioSession.Mode,
-                           options: AVAudioSession.CategoryOptions) throws {
-        self.category = category
-        self.mode = mode
-        configureCategoryCalls.append(.init(category: category, mode: mode, options: options))
-    }
-
-    func setActive(_ active: Bool, options: AVAudioSession.SetActiveOptions) throws {
-        setActiveCalls.append(.init(active: active, options: options))
-    }
 }
 
 private final class FakeSlimProtoCoordinator: SlimProtoControlling {
-    var isConnected: Bool = false
-    var connectCalled = false
     var commandsSent: [String] = []
-    var savedPosition = false
-
-    func connect() {
-        connectCalled = true
-        isConnected = true
-    }
 
     func sendLockScreenCommand(_ command: String) {
         commandsSent.append(command)
-    }
-
-    func saveCurrentPositionForRecovery() {
-        savedPosition = true
-    }
-
-    func sendJSONRPCCommandDirect(_ command: [String: Any],
-                                  completion: @escaping ([String: Any]) -> Void) {
-        completion([:])
     }
 
     func toggleShuffleMode(completion: ((Int) -> Void)?) {
@@ -359,27 +302,7 @@ private final class FakeSlimProtoCoordinator: SlimProtoControlling {
 }
 
 private final class FakePlaybackController: AudioPlaybackControlling {
-    private(set) var playCount = 0
-    private(set) var pauseCount = 0
     var isPlayingStub = false
 
-    func play() {
-        playCount += 1
-        isPlayingStub = true
-    }
-
-    func pause() {
-        pauseCount += 1
-        isPlayingStub = false
-    }
-
     var isPlaying: Bool { isPlayingStub }
-
-    func handleAudioRouteChange() {
-        // No-op for tests
-    }
-
-    func cleanupPushStreams() {
-        // No-op for tests
-    }
 }

@@ -1,5 +1,5 @@
-// File: AudioManager.swift (Refactored)
-// Coordinator that manages all audio components while preserving the exact same public interface
+// File: AudioManager.swift
+// Coordinator that manages all audio components
 import Foundation
 import AVFoundation
 import Combine
@@ -8,7 +8,7 @@ import os.log
 
 class AudioManager: NSObject, ObservableObject {
 
-    static let shared = AudioManager()  // ← ADD THIS LINE
+    static let shared = AudioManager()
 
     // MARK: - Components
     let audioPlayer: AudioPlayer  // Made public for SettingsView access
@@ -16,16 +16,16 @@ class AudioManager: NSObject, ObservableObject {
     private let audioSessionManager: AudioSessionManager
     #endif
     private let nowPlayingManager: NowPlayingManager
-    private let streamDecoder: AudioStreamDecoder  // NEW: For gapless playback
+    private let streamDecoder: AudioStreamDecoder  // For gapless playback
 
-    // MARK: - Time Update Throttling (ADD THIS LINE)
+    // MARK: - Time Update Throttling
     private var lastTimeUpdateReport: Date = Date()
     private let minimumTimeUpdateInterval: TimeInterval = 2.0  // Max update every 2 seconds
 
     weak var commandHandler: SlimProtoCommandHandler?
 
 
-    // NEW: Expose NowPlayingManager for coordinator access
+    // Expose NowPlayingManager for coordinator access
     func getNowPlayingManager() -> NowPlayingManager {
         return nowPlayingManager
     }
@@ -80,7 +80,7 @@ class AudioManager: NSObject, ObservableObject {
     // MARK: - Configuration
     private let logger = OSLog(subsystem: "com.lmsstream", category: "AudioManager")
     
-    // MARK: - Public Interface (Preserved from Original)
+    // MARK: - Public Interface
     var onTrackEnded: (() -> Void)?
     var slimClient: SlimProtoCoordinator?  // Changed from weak to strong reference
     
@@ -91,7 +91,7 @@ class AudioManager: NSObject, ObservableObject {
         self.audioSessionManager = AudioSessionManager()
         #endif
         self.nowPlayingManager = NowPlayingManager()
-        self.streamDecoder = AudioStreamDecoder()  // NEW: Initialize decoder
+        self.streamDecoder = AudioStreamDecoder()
 
         super.init()
 
@@ -120,9 +120,6 @@ class AudioManager: NSObject, ObservableObject {
             self?.retryFailedOutputReinitIfNeeded(reason: "foreground")
         }
 
-        #if DEBUG
-        os_log(.info, log: logger, "✅ AudioManager initialized with lock screen controls ready")
-        #endif
     }
     
     // MARK: - Component Integration
@@ -132,17 +129,13 @@ class AudioManager: NSObject, ObservableObject {
         audioPlayer.audioManager = self  // Set back-reference for media control refresh
 
         #if os(iOS)
-        // Connect AudioSessionManager to AudioManager - ENHANCED
+        // Connect AudioSessionManager to AudioManager
         audioSessionManager.delegate = self
         #endif
 
-        // Connect AudioStreamDecoder to AudioManager - NEW
+        // Connect AudioStreamDecoder to AudioManager
         streamDecoder.delegate = self
         streamDecoder.audioPlayer = audioPlayer  // Set reference for stream info updates
-
-        #if DEBUG
-        os_log(.info, log: logger, "✅ Component delegation configured with interruption handling and gapless decoder")
-        #endif
     }
     
     func setCommandHandler(_ handler: SlimProtoCommandHandler) {
@@ -178,7 +171,7 @@ class AudioManager: NSObject, ObservableObject {
                                                    afterOpen: { [weak self] in self?.openedURLStreamAction(epoch: epoch) ?? .keep })
     }
 
-    // NEW: Push stream playback for gapless (matches squeezelite architecture)
+    // Push stream playback for gapless (matches squeezelite architecture)
     func startPushStreamPlayback(url: String, format: String, replayGain: Float = 0.0, isGapless: Bool = false, startTime: Double = 0.0, waitForUnpause: Bool = false) {
         guard !isOutputSuspended else { dropWhileOutputSuspended("push stream start"); return }
         os_log(.info, log: logger, "📊 Starting push stream playback: %{public}s (gapless: %d, waitForSync: %{public}s)", format, isGapless, waitForUnpause ? "YES" : "NO")
@@ -305,7 +298,7 @@ class AudioManager: NSObject, ObservableObject {
         os_log(.info, log: logger, "⏹️ Stopped decoder and paused stream playback")
     }
 
-    // MARK: - PHASE 3: Synchronized Start for Multi-Room Audio
+    // MARK: - Synchronized Start for Multi-Room Audio
 
     /// Start playback at a specific jiffies time (for player synchronization)
     /// Buffers audio but delays playback until target jiffies time is reached
@@ -321,8 +314,6 @@ class AudioManager: NSObject, ObservableObject {
 
         // Route to appropriate player based on stream type
         if streamDecoder.hasValidStream() {
-            // PHASE 7.2: Push streams now support synchronized start!
-            os_log(.info, log: logger, "🎯 Routing to streamDecoder.startAtJiffies()")
             streamDecoder.startAtJiffies(targetJiffies)
         } else {
             // URL streams (legacy)
@@ -330,7 +321,7 @@ class AudioManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - PHASE 4: Sync Drift Corrections
+    // MARK: - Sync Drift Corrections
 
     /// Play silence for a duration (timed pause for sync drift correction)
     func playSilence(duration: TimeInterval) {
@@ -338,8 +329,6 @@ class AudioManager: NSObject, ObservableObject {
 
         // Route to appropriate player based on stream type
         if streamDecoder.hasValidStream() {
-            // PHASE 7.3: Push streams now support silence injection!
-            os_log(.info, log: logger, "🔇 Routing to streamDecoder.playSilence()")
             streamDecoder.playSilence(duration: duration)
         } else {
             // URL streams (legacy)
@@ -363,8 +352,6 @@ class AudioManager: NSObject, ObservableObject {
 
         // Route to appropriate player based on stream type
         if streamDecoder.hasValidStream() {
-            // PHASE 7.4: Push streams now support buffer skip ahead!
-            os_log(.info, log: logger, "⏩ Routing to streamDecoder.skipAhead()")
             streamDecoder.skipAhead(duration: duration)
         } else {
             // URL streams (legacy)
@@ -375,22 +362,17 @@ class AudioManager: NSObject, ObservableObject {
     /// Cancel any pending sync-correction resume on both AudioPlayer (URL stream)
     /// and AudioStreamDecoder (push stream). Called by stop/flush/skipAhead/unpause
     /// paths so a stale BASS_ChannelStart doesn't fire after the stream has changed
-    /// state. See Fix 2 in sync drift plan.
+    /// state.
     func cancelPendingResumeAll() {
         audioPlayer.cancelPendingResume()
         streamDecoder.cancelPendingResume()
     }
 
     // State queries
-    // DEPRECATED: Do not use AudioPlayer time for server operations
-    // Use slimClient.getCurrentInterpolatedTime().time instead
-    // func getCurrentTime() -> Double {
-    //     return audioPlayer.getCurrentTime()
-    // }
-
     /// INTERNAL FALLBACK ONLY: Get AudioPlayer time when server time unavailable
+    /// For server operations use slimClient.getCurrentInterpolatedTime().time instead.
     /// This should only be used by NowPlayingManager as last resort fallback
-    /// UPDATED: For push streams, report decoded position (like squeezelite reports frames_played)
+    /// For push streams, report decoded position (like squeezelite reports frames_played)
     /// Uses hasValidStream() (PLAYING or PAUSED) so position is reported correctly during
     /// sync-correction pauses (Fix 2 BASS_ChannelPause window) — isPlaying() alone returned
     /// false for BASS_ACTIVE_PAUSED and fell through to audioPlayer.getCurrentTime() = 0,
@@ -414,17 +396,6 @@ class AudioManager: NSObject, ObservableObject {
         return audioPlayer.getDuration()
     }
     
-    func getPosition() -> Float {
-        // Use decoder position for push streams, audio player position for URL streams.
-        // hasValidStream() (not isPlaying()) so a PAUSED push stream reports its real
-        // position instead of falling through to the idle URL player's 0 — same fix
-        // getAudioPlayerTimeForFallback already has.
-        if streamDecoder.hasValidStream() {
-            return Float(streamDecoder.getCurrentPosition())
-        }
-        return audioPlayer.getPosition()
-    }
-
     func getPlayerState() -> String {
         // Check push stream first (for gapless/direct streams). hasValidStream()
         // (not isPlaying()) so a PAUSED push stream reports "Paused" instead of
@@ -482,14 +453,6 @@ class AudioManager: NSObject, ObservableObject {
     func setVolume(_ volume: Float) {
         audioPlayer.setVolume(volume)
         streamDecoder.setVolume(volume)  // Also apply to push streams
-    }
-
-    func getVolume() -> Float {
-        // Return push stream volume if active, otherwise URL stream
-        if streamDecoder.hasValidStream() {
-            return streamDecoder.getVolume()
-        }
-        return audioPlayer.getVolume()
     }
 
     // MARK: - Silent Recovery Support
@@ -623,6 +586,8 @@ class AudioManager: NSObject, ObservableObject {
         let action = AudioPlayer.openedStreamAction(epochAtStart: epoch, epochNow: outputEpoch,
                                                     suspendedNow: outputSuspendedLocked)
         outputLock.unlock()
+        // Before it plays: pause, play and volume act on the push stream while there is one.
+        if action == .keep { streamDecoder.cleanup() }
         return action
     }
 
@@ -852,11 +817,6 @@ class AudioManager: NSObject, ObservableObject {
         nowPlayingManager.clearMetadataDuration()
     }
 
-    // Update playlist position for CarPlay button states
-    func updatePlaylistPosition(currentIndex: Int, totalTracks: Int) {
-        nowPlayingManager.updatePlaylistPosition(currentIndex: currentIndex, totalTracks: totalTracks)
-    }
-
     // MARK: - Private Audio Session Configuration
     private func configureAudioSessionForFormat(_ format: String) {
         // DISABLED: Format-specific audio session configuration
@@ -887,12 +847,6 @@ class AudioManager: NSObject, ObservableObject {
         os_log(.info, log: logger, "✅ SlimClient reference set for AudioManager and NowPlayingManager")
     }
 
-    // MARK: - Route Change Handling (Required by AudioPlaybackControlling protocol)
-    /// BASS automatically handles iOS audio route changes - no action needed
-    func handleAudioRouteChange() {
-        os_log(.info, log: logger, "🔀 Route change - BASS manages automatically")
-    }
-
     // MARK: - Cleanup
     deinit {
         #if DEBUG
@@ -910,9 +864,6 @@ extension AudioManager: AudioPlayerDelegate {
         // FORWARD TO COORDINATOR: This is the missing piece!
         // When AudioPlayer actually starts playing, tell the coordinator to send STMs
         slimClient?.handleAudioPlayerDidStartPlaying()
-        
-        // SIMPLIFIED: Just log the event, let the existing timer/update mechanisms handle position updates
-        os_log(.debug, log: logger, "📍 Audio start event logged")
     }
     
     func audioPlayerDidPause() {
@@ -942,14 +893,12 @@ extension AudioManager: AudioPlayerDelegate {
     }
 
     func audioPlayerTimeDidUpdate(_ time: Double) {
-        // REMOVED: All time update reporting and throttling
         // The server is the master - don't spam it with position updates
 
         // Only update now playing info locally, don't send to server
         let isPlaying = audioPlayer.getPlayerState() == "Playing"
         nowPlayingManager.updatePlaybackState(isPlaying: isPlaying, currentTime: time)
 
-        // REMOVED: All the complicated throttling and server communication
         os_log(.debug, log: logger, "📍 Local time update only: %.2f", time)
     }
 
@@ -967,15 +916,6 @@ extension AudioManager: AudioPlayerDelegate {
 }
 
 #if os(iOS)
-// MARK: - Interruption State Management
-extension AudioManager {
-
-    // MARK: - Public Interruption Status
-    func getInterruptionStatus() -> String {
-        return audioSessionManager.getInterruptionStatus()
-    }
-}
-
 // MARK: - AudioSessionManagerDelegate
 extension AudioManager: AudioSessionManagerDelegate {
 
@@ -987,8 +927,7 @@ extension AudioManager: AudioSessionManagerDelegate {
     func audioSessionDidEnterForeground() {
         os_log(.info, log: logger, "📱 Audio session entered foreground")
 
-        // Existing foreground logic...
-        // FIXED: Use server time for lock screen consistency
+        // Use server time for lock screen consistency
         let currentTime: Double
         if let coordinator = slimClient {
             let interpolatedTime = coordinator.getCurrentInterpolatedTime()
@@ -999,52 +938,12 @@ extension AudioManager: AudioSessionManagerDelegate {
         let isPlaying = audioPlayer.getPlayerState() == "Playing"
         nowPlayingManager.updatePlaybackState(isPlaying: isPlaying, currentTime: currentTime)
     }
-
-    // AudioSessionManagerDelegate methods - PlaybackSessionController handles actual interruption logic
-    func audioSessionWasInterrupted(shouldPause: Bool) {
-        guard shouldPause else { return }
-        os_log(.info, log: logger, "🚫 Audio interrupted (PlaybackSessionController handles server commands)")
-    }
-
-    func audioSessionInterruptionEnded(shouldResume: Bool) {
-        os_log(.info, log: logger, "✅ Interruption ended (PlaybackSessionController handles server commands)")
-    }
-
-    func audioSessionRouteChanged(shouldPause: Bool) {
-        let routeChangeDescription = audioSessionManager.interruptionManager?.lastRouteChange?.description ?? "Unknown"
-        os_log(.info, log: logger, "🔀 Route change: %{public}s (PlaybackSessionController handles server commands)", routeChangeDescription)
-    }
 }
 
-// MARK: - Debug and Utility Methods
-extension AudioManager {
-
-    func getCurrentAudioRoute() -> String {
-        return audioSessionManager.getCurrentAudioRoute()
-    }
-
-    func isOtherAudioPlaying() -> Bool {
-        return audioSessionManager.isOtherAudioPlaying()
-    }
-}
 #endif
-
-// MARK: - Server Time Integration (cross-platform)
-extension AudioManager {
-    /// Gets time source information for debugging
-    func getTimeSourceInfo() -> String {
-        return nowPlayingManager.getTimeSourceInfo()
-    }
-}
 
 // MARK: - AudioStreamDecoder Delegate (NEW - Gapless Playback)
 extension AudioManager: AudioStreamDecoderDelegate {
-    func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder) {
-        os_log(.debug, log: logger, "📊 Stream decoder needs more data - buffer low")
-        // TODO: Request more data from SlimProto socket
-        // This will be implemented when we hook up the socket reading
-    }
-
     func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder) {
         os_log(.info, log: logger, "🎯 Track boundary reached - gapless transition!")
         // Like squeezelite output.c:155 - output.track_started = true → send STMs
