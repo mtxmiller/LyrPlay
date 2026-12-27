@@ -1884,8 +1884,15 @@ class SlimProtoCoordinator: ObservableObject {
         // two near-simultaneous triggers could both pass the guard and interleave
         // (double playlist jump / double mute-unmute). bd LMS_StreamTest-433.3.2
         let epoch = currentSessionEpoch   // Reset All Settings ends what was queued or waiting
+        let pauseBefore = userPauseIntent
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.currentSessionEpoch == epoch else { return }
+            // A play's next try, and Pause came just before it.
+            if shouldPlay && serverWaitAttempt > 0 && self.userPauseIntent != nil && self.userPauseIntent != pauseBefore {
+                os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ Paused meanwhile - not trying again")
+                self.playIdentityWaitUntil = nil
+                return
+            }
 
             // Saved copies ride out a dead command channel: a recovery started
             // by a status that was already in flight would re-seed the clock to
