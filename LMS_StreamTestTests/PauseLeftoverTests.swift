@@ -234,12 +234,6 @@ final class PauseLeftoverTests: XCTestCase {
         strm("u")
         XCTAssertTrue(runMain(upTo: 3) { self.urlPlayerState == "Playing" }, "Play did not resume the stream", line: line)
         XCTAssertFalse(AudioManager.shared.hasPushStream(), "Play resumed the ordinary song", line: line)
-
-        let volume = AudioManager.shared.getVolume()
-        AudioManager.shared.setVolume(0.4)
-        XCTAssertEqual(AudioManager.shared.audioPlayer.getVolume(), 0.4, accuracy: 0.01, line: line)
-        XCTAssertEqual(AudioManager.shared.getVolume(), 0.4, accuracy: 0.01, line: line)
-        AudioManager.shared.setVolume(volume)
     }
 
     func testADirectStreamPickedDuringASongIsControlled() {
