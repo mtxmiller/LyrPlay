@@ -414,17 +414,6 @@ class AudioManager: NSObject, ObservableObject {
         return audioPlayer.getDuration()
     }
     
-    func getPosition() -> Float {
-        // Use decoder position for push streams, audio player position for URL streams.
-        // hasValidStream() (not isPlaying()) so a PAUSED push stream reports its real
-        // position instead of falling through to the idle URL player's 0 — same fix
-        // getAudioPlayerTimeForFallback already has.
-        if streamDecoder.hasValidStream() {
-            return Float(streamDecoder.getCurrentPosition())
-        }
-        return audioPlayer.getPosition()
-    }
-
     func getPlayerState() -> String {
         // Check push stream first (for gapless/direct streams). hasValidStream()
         // (not isPlaying()) so a PAUSED push stream reports "Paused" instead of
@@ -482,14 +471,6 @@ class AudioManager: NSObject, ObservableObject {
     func setVolume(_ volume: Float) {
         audioPlayer.setVolume(volume)
         streamDecoder.setVolume(volume)  // Also apply to push streams
-    }
-
-    func getVolume() -> Float {
-        // Return push stream volume if active, otherwise URL stream
-        if streamDecoder.hasValidStream() {
-            return streamDecoder.getVolume()
-        }
-        return audioPlayer.getVolume()
     }
 
     // MARK: - Silent Recovery Support
@@ -852,11 +833,6 @@ class AudioManager: NSObject, ObservableObject {
         nowPlayingManager.clearMetadataDuration()
     }
 
-    // Update playlist position for CarPlay button states
-    func updatePlaylistPosition(currentIndex: Int, totalTracks: Int) {
-        nowPlayingManager.updatePlaylistPosition(currentIndex: currentIndex, totalTracks: totalTracks)
-    }
-
     // MARK: - Private Audio Session Configuration
     private func configureAudioSessionForFormat(_ format: String) {
         // DISABLED: Format-specific audio session configuration
@@ -885,12 +861,6 @@ class AudioManager: NSObject, ObservableObject {
         self.slimClient = slimClient
         nowPlayingManager.setSlimClient(slimClient)
         os_log(.info, log: logger, "✅ SlimClient reference set for AudioManager and NowPlayingManager")
-    }
-
-    // MARK: - Route Change Handling (Required by AudioPlaybackControlling protocol)
-    /// BASS automatically handles iOS audio route changes - no action needed
-    func handleAudioRouteChange() {
-        os_log(.info, log: logger, "🔀 Route change - BASS manages automatically")
     }
 
     // MARK: - Cleanup
@@ -967,15 +937,6 @@ extension AudioManager: AudioPlayerDelegate {
 }
 
 #if os(iOS)
-// MARK: - Interruption State Management
-extension AudioManager {
-
-    // MARK: - Public Interruption Status
-    func getInterruptionStatus() -> String {
-        return audioSessionManager.getInterruptionStatus()
-    }
-}
-
 // MARK: - AudioSessionManagerDelegate
 extension AudioManager: AudioSessionManagerDelegate {
 
@@ -999,52 +960,12 @@ extension AudioManager: AudioSessionManagerDelegate {
         let isPlaying = audioPlayer.getPlayerState() == "Playing"
         nowPlayingManager.updatePlaybackState(isPlaying: isPlaying, currentTime: currentTime)
     }
-
-    // AudioSessionManagerDelegate methods - PlaybackSessionController handles actual interruption logic
-    func audioSessionWasInterrupted(shouldPause: Bool) {
-        guard shouldPause else { return }
-        os_log(.info, log: logger, "🚫 Audio interrupted (PlaybackSessionController handles server commands)")
-    }
-
-    func audioSessionInterruptionEnded(shouldResume: Bool) {
-        os_log(.info, log: logger, "✅ Interruption ended (PlaybackSessionController handles server commands)")
-    }
-
-    func audioSessionRouteChanged(shouldPause: Bool) {
-        let routeChangeDescription = audioSessionManager.interruptionManager?.lastRouteChange?.description ?? "Unknown"
-        os_log(.info, log: logger, "🔀 Route change: %{public}s (PlaybackSessionController handles server commands)", routeChangeDescription)
-    }
 }
 
-// MARK: - Debug and Utility Methods
-extension AudioManager {
-
-    func getCurrentAudioRoute() -> String {
-        return audioSessionManager.getCurrentAudioRoute()
-    }
-
-    func isOtherAudioPlaying() -> Bool {
-        return audioSessionManager.isOtherAudioPlaying()
-    }
-}
 #endif
-
-// MARK: - Server Time Integration (cross-platform)
-extension AudioManager {
-    /// Gets time source information for debugging
-    func getTimeSourceInfo() -> String {
-        return nowPlayingManager.getTimeSourceInfo()
-    }
-}
 
 // MARK: - AudioStreamDecoder Delegate (NEW - Gapless Playback)
 extension AudioManager: AudioStreamDecoderDelegate {
-    func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder) {
-        os_log(.debug, log: logger, "📊 Stream decoder needs more data - buffer low")
-        // TODO: Request more data from SlimProto socket
-        // This will be implemented when we hook up the socket reading
-    }
-
     func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder) {
         os_log(.info, log: logger, "🎯 Track boundary reached - gapless transition!")
         // Like squeezelite output.c:155 - output.track_started = true → send STMs

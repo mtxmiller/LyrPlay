@@ -2,11 +2,10 @@ import SwiftUI
 import os.log
 
 /// A server address that answered with "sign-in required" (HTTP 401).
-struct ServerSignInTarget: Hashable, Identifiable {
+struct ServerSignInTarget: Hashable {
     let host: String
     let port: Int
     var slimPort: Int = 3483
-    var id: String { "\(host):\(port):\(slimPort)" }
 }
 
 /// Shared by server discovery, manual entry and sign-in (bd dtz).

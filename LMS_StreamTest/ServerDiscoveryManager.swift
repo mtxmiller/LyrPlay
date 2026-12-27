@@ -9,10 +9,6 @@ struct DiscoveredServer: Identifiable, Hashable {
     let name: String
     let host: String
     let port: Int
-
-    var displayName: String {
-        return "\(name) (\(host))"
-    }
 }
 
 class ServerDiscoveryManager: ObservableObject {

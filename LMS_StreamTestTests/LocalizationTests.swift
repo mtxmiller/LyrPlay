@@ -79,13 +79,8 @@ struct LocalizationTests {
 
         var found = 0
         for name in try FileManager.default.contentsOfDirectory(atPath: Self.appFolder.path) where name.hasSuffix(".swift") {
-            var source = try String(contentsOf: Self.appFolder.appendingPathComponent(name), encoding: .utf8)
+            let source = try String(contentsOf: Self.appFolder.appendingPathComponent(name), encoding: .utf8)
                 .replacingOccurrences(of: #"(?m)^\s*//.*$"#, with: "", options: .regularExpression)
-            // Unused functions, still in English.
-            for unused in ["buildHomeTemplate", "buildPlaylistImageRow"] {
-                source = source.replacingOccurrences(
-                    of: #"(?s)    private func "# + unused + #"\(.*?\n    \}\n"#, with: "", options: .regularExpression)
-            }
             func texts(_ pattern: String) -> [String] {
                 Self.matches(pattern, source).joined().compactMap { $0 }.map(Self.key)
                     .filter { $0.replacingOccurrences(of: "%?", with: "").contains(where: \.isLetter) }

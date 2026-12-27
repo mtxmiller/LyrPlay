@@ -605,17 +605,6 @@
         }
       }
     },
-    "No favorites" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keine Favoriten"
-          }
-        }
-      }
-    },
     "No genres" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1156,17 +1145,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Anmeldung läuft…"
-          }
-        }
-      }
-    },
-    "Star items in LMS Material to see them here." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Markiere Einträge in LMS Material mit einem Stern, damit sie hier erscheinen."
           }
         }
       }

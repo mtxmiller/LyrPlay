@@ -21,7 +21,6 @@
 import Foundation
 import Metal
 import MetalKit
-import SwiftUI
 import os.log
 
 final class VisualizerRenderer: NSObject, MTKViewDelegate {
@@ -35,7 +34,6 @@ final class VisualizerRenderer: NSObject, MTKViewDelegate {
     private let bloomPipelineState: MTLRenderPipelineState
     private let barPipelineState: MTLRenderPipelineState
     private let engine: VisualizerEngine
-    private let logger = OSLog(subsystem: "com.lmsstream", category: "VisualizerRenderer")
 
     /// Reusable bins buffer — bandCount * sizeof(Float) bytes.
     private let binsBuffer: MTLBuffer

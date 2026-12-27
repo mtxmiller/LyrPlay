@@ -1,6 +1,5 @@
 import SwiftUI
 import Combine
-import MediaPlayer
 import os.log
 
 struct NowPlayingView: View {
@@ -119,19 +118,6 @@ struct NowPlayingView: View {
     private var trackArtist: String { remote?.artist ?? nowPlaying.currentArtist }
     private var trackAlbum: String { remote?.album ?? nowPlaying.currentAlbum }
     private var trackDuration: Double { remote?.duration ?? nowPlaying.metadataDuration }
-
-    // MARK: - Foreground content
-
-    @ViewBuilder
-    private var content: some View {
-        HStack(alignment: .center, spacing: 64) {
-            artworkPanel
-                .frame(maxWidth: .infinity)
-
-            metadataPanel
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
 
     // MARK: - Artwork (left half)
 

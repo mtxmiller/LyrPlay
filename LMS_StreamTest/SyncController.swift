@@ -204,9 +204,4 @@ final class SyncController {
             currentTargetOffsetPct = targetOffsetPct
         }
     }
-
-    // MARK: - Debug snapshot (for harness / logging)
-
-    var debugDriftResidualMs: Double { driftResidualMs }
-    var debugCurrentOffsetPct: Double { currentTargetOffsetPct }
 }

@@ -817,16 +817,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         os_log(.info, log: self.logger, "✅ Displayed Up Next queue with %d tracks", queueItems.count)
     }
     
-    private func skipToNext() {
-        guard let coordinator = AudioManager.shared.slimClient else { return }
-        coordinator.sendLockScreenCommand("next")
-    }
-
-    private func skipToPrevious() {
-        guard let coordinator = AudioManager.shared.slimClient else { return }
-        coordinator.sendLockScreenCommand("previous")
-    }
-
     private func jumpToTrack(_ trackIndex: Int) {
         os_log(.info, log: logger, "⏭️ Jumping to track index: %d", trackIndex)
 
@@ -863,25 +853,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     os_log(.error, log: self.logger, "❌ Failed to jump to track")
                 }
             }
-        }
-    }
-
-    // MARK: - Playlist ID Helper
-
-    /// Gets the correct LMS playlist identifier to use in JSON-RPC commands
-    /// Priority: 1) originalNumericId, 2) url (decoded), 3) id (fallback)
-    private func getPlaylistIdentifier(_ playlist: Playlist) -> String {
-        if let numericId = playlist.originalNumericId {
-            os_log(.debug, log: logger, "📋 Using numeric ID for playlist: %d", numericId)
-            return String(numericId)
-        } else if let encodedUrl = playlist.url {
-            // URL-decode the URL for JSON-RPC commands (LMS expects decoded URLs)
-            let decodedUrl = encodedUrl.removingPercentEncoding ?? encodedUrl
-            os_log(.debug, log: logger, "📋 Using URL for playlist: %{public}s", encodedUrl.maskingURLCredentials)
-            return decodedUrl
-        } else {
-            os_log(.debug, log: logger, "📋 Using string ID for playlist: %{public}s", playlist.id)
-            return playlist.id
         }
     }
 
@@ -1801,79 +1772,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
 
-    // MARK: - Legacy buildHomeTemplate (kept for reference, no longer used on connect)
-
-    private func buildHomeTemplate(completion: @escaping (CPListTemplate) -> Void) {
-        var items: [CPListTemplateItem] = []
-
-        // Item 1: Resume Playback
-        let resumeItem = CPListItem(
-            text: "▶︎ Resume Playback",
-            detailText: "Start or resume from saved position",
-            image: nil,
-            accessoryImage: nil,
-            accessoryType: .none
-        )
-        resumeItem.handler = { [weak self] item, completion in
-            self?.handleResumePlayback()
-            self?.pushNowPlayingTemplate()
-            completion()
-        }
-        items.append(resumeItem)
-
-        // Fetch sections sequentially to preserve order
-        fetchNewMusicWithArtwork { [weak self] newMusicAlbums in
-            guard let self = self else { return }
-
-            // Add New Music row
-            if let newMusicRow = self.buildAlbumImageRow(newMusicAlbums, title: "New Music", isNewMusic: true, server: SettingsManager.shared.serverToken) {
-                items.append(newMusicRow)
-            }
-
-            // Then fetch Random Releases
-            self.fetchRandomReleasesWithArtwork { randomAlbums in
-                // Add Random Releases row
-                if let randomRow = self.buildAlbumImageRow(randomAlbums, title: "Random Releases", isNewMusic: false, server: SettingsManager.shared.serverToken) {
-                    items.append(randomRow)
-                }
-
-                // Finally add playlists
-                self.fetchPlaylists { playlists in
-                    // Add playlist items
-                    let playlistItems = playlists.prefix(10).map { playlist -> CPListItem in
-                        let item = CPListItem(
-                            text: playlist.name,
-                            detailText: playlist.trackCountDisplay,
-                            image: nil,
-                            accessoryImage: nil,
-                            accessoryType: .disclosureIndicator
-                        )
-                        item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                            self?.handlePlaylistSelection(playlist: playlist)
-                            completion()
-                        }
-                        return item
-                    }
-
-                    // Create two sections
-                    var sections: [CPListSection] = []
-
-                    // Section 1: Resume + Album rows (no header)
-                    sections.append(CPListSection(items: items))
-
-                    // Section 2: Playlists with header
-                    if !playlistItems.isEmpty {
-                        let playlistsSection = CPListSection(items: playlistItems, header: "Playlists", sectionIndexTitle: nil)
-                        sections.append(playlistsSection)
-                    }
-
-                    let template = CPListTemplate(title: "LyrPlay", sections: sections)
-                    completion(template)
-                }
-            }
-        }
-    }
-
     /// `server`: the server the albums were fetched from (`serverToken`).
     private func buildAlbumImageRow(_ albums: [Album], title: String, isNewMusic: Bool, server: String?) -> CPListImageRowItem? {
         guard !albums.isEmpty else { return nil }
@@ -1959,35 +1857,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    private func buildPlaylistImageRow(_ playlists: [Playlist]) -> CPListImageRowItem? {
-        guard !playlists.isEmpty else { return nil }
-
-        // Create grid images (up to 6 items)
-        let gridImages = playlists.prefix(6).map { playlist -> UIImage in
-            return createPlaylistPlaceholderImage()
-        }
-
-        let imageRowItem = CPListImageRowItem(text: "Playlists", images: gridImages)
-
-        // Set up tap handler for each image
-        imageRowItem.listImageRowHandler = { [weak self] (item: CPListImageRowItem, index: Int, completion: @escaping () -> Void) in
-            guard index < playlists.count else {
-                completion()
-                return
-            }
-            self?.handlePlaylistSelection(playlist: playlists[index])
-            completion()
-        }
-
-        // Handler for tapping the title text - show full playlists
-        imageRowItem.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-            self?.showPlaylists()
-            completion()
-        }
-
-        return imageRowItem
-    }
-
     private func createPlaceholderImage() -> UIImage {
         let size = CGSize(width: 200, height: 200)
         let renderer = UIGraphicsImageRenderer(size: size)
@@ -2003,26 +1872,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                  width: iconSize,
                                  height: iconSize)
             if let icon = UIImage(systemName: "music.note")?.withTintColor(.systemGray, renderingMode: .alwaysOriginal) {
-                icon.draw(in: iconRect)
-            }
-        }
-    }
-
-    private func createPlaylistPlaceholderImage() -> UIImage {
-        let size = CGSize(width: 200, height: 200)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { context in
-            // Teal background
-            UIColor.systemTeal.setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-
-            // Music list icon
-            let iconSize: CGFloat = 100
-            let iconRect = CGRect(x: (size.width - iconSize) / 2,
-                                 y: (size.height - iconSize) / 2,
-                                 width: iconSize,
-                                 height: iconSize)
-            if let icon = UIImage(systemName: "music.note.list")?.withTintColor(.white, renderingMode: .alwaysOriginal) {
                 icon.draw(in: iconRect)
             }
         }
@@ -3142,178 +2991,6 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 }
             }
         }.resume()
-    }
-
-    // MARK: - Legacy Artwork Fetch Methods (used by Phase 2 and drill-down views)
-
-    private func fetchNewMusicWithArtwork(completion: @escaping ([Album]) -> Void) {
-        guard let coordinator = AudioManager.shared.slimClient else {
-            completion([])
-            return
-        }
-
-        // Material skin: ["albums"] with ["sort:new", "tags:aajlqswyKSS24"]
-        // Request 6 albums for faster CarPlay loading
-        let jsonRPCCommand: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": ["", ["albums", 0, 6, "sort:new", "tags:ajlqy"]]
-        ]
-
-        coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
-            guard let self = self else {
-                completion([])
-                return
-            }
-
-            DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let albumsLoop = result["albums_loop"] as? [[String: Any]] else {
-                    completion([])
-                    return
-                }
-
-                let albums = albumsLoop.compactMap { albumData -> Album? in
-                    guard let id = albumData["id"] as? String ?? (albumData["id"] as? Int).map(String.init),
-                          let name = albumData["album"] as? String else {
-                        return nil
-                    }
-
-                    let artist = albumData["artist"] as? String ?? "Unknown Artist"
-                    let artworkTrackId = albumData["artwork_track_id"] as? String
-
-                    return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
-                }
-
-                // Load artwork for all albums
-                self.loadArtworkForAlbums(albums, completion: completion)
-            }
-        }
-    }
-
-    private func fetchRandomReleasesWithArtwork(completion: @escaping ([Album]) -> Void) {
-        guard let coordinator = AudioManager.shared.slimClient else {
-            completion([])
-            return
-        }
-
-        // Material skin: ["albums"] with ["sort:random", "tags:aajlqswyKSS24"]
-        // Request 6 albums for faster CarPlay loading
-        let jsonRPCCommand: [String: Any] = [
-            "id": 1,
-            "method": "slim.request",
-            "params": ["", ["albums", 0, 6, "sort:random", "tags:ajlqy"]]
-        ]
-
-        coordinator.sendJSONRPCCommandDirect(jsonRPCCommand) { [weak self] response in
-            guard let self = self else {
-                completion([])
-                return
-            }
-
-            DispatchQueue.main.async {
-                guard let result = response["result"] as? [String: Any],
-                      let albumsLoop = result["albums_loop"] as? [[String: Any]] else {
-                    completion([])
-                    return
-                }
-
-                let albums = albumsLoop.compactMap { albumData -> Album? in
-                    guard let id = albumData["id"] as? String ?? (albumData["id"] as? Int).map(String.init),
-                          let name = albumData["album"] as? String else {
-                        return nil
-                    }
-
-                    let artist = albumData["artist"] as? String ?? "Unknown Artist"
-                    let artworkTrackId = albumData["artwork_track_id"] as? String
-
-                    return Album(id: id, name: name, artist: artist, artworkTrackId: artworkTrackId, artwork: nil)
-                }
-
-                // Load artwork for all albums
-                self.loadArtworkForAlbums(albums, completion: completion)
-            }
-        }
-    }
-
-    private func loadArtworkForAlbums(_ albums: [Album], completion: @escaping ([Album]) -> Void) {
-        guard !albums.isEmpty else {
-            completion([])
-            return
-        }
-
-        let group = DispatchGroup()
-        let settings = SettingsManager.shared
-
-        // Create a thread-safe dictionary to store results
-        var results: [Int: Album] = [:]
-        let lock = NSLock()
-
-        for (index, album) in albums.enumerated() {
-            group.enter()
-
-            // Use artwork_track_id for artwork URL (NOT album id!)
-            // LMS uses artwork_track_id to map to the correct cover art
-            guard let artworkId = album.artworkTrackId else {
-                os_log(.debug, log: self.logger, "⚠️ No artwork_track_id for album %{public}s (ID: %{public}s)", album.name, album.id)
-                lock.lock()
-                results[index] = album
-                lock.unlock()
-                group.leave()
-                continue
-            }
-
-            let urlString = settings.buildURLString(path: "/music/\(artworkId)/cover_200x200_o.jpg")
-
-            guard let url = URL(string: urlString) else {
-                os_log(.error, log: self.logger, "❌ Invalid artwork URL for album ID: %{public}s", album.id)
-                lock.lock()
-                results[index] = album
-                lock.unlock()
-                group.leave()
-                continue
-            }
-
-            // Capture album and index in closure
-            let albumCopy = album
-            let indexCopy = index
-
-            // 3s timeout (matches other CarPlay artwork loading)
-            ArtworkRequest(url: url, timeout: 3.0).dataTask { [weak self] data, response, error in
-                defer { group.leave() }
-
-                if let error = error {
-                    os_log(.error, log: self?.logger ?? OSLog.default,
-                           "❌ Artwork load failed for %{public}s: %{public}s", albumCopy.name, error.localizedDescription)
-                    lock.lock()
-                    results[indexCopy] = albumCopy
-                    lock.unlock()
-                    return
-                }
-
-                if let data = data, let image = UIImage(data: data) {
-                    let updatedAlbum = Album(id: albumCopy.id, name: albumCopy.name, artist: albumCopy.artist, artworkTrackId: albumCopy.artworkTrackId, artwork: image)
-                    lock.lock()
-                    results[indexCopy] = updatedAlbum
-                    lock.unlock()
-                } else {
-                    os_log(.error, log: self?.logger ?? OSLog.default,
-                           "❌ Failed to create image for %{public}s", albumCopy.name)
-                    lock.lock()
-                    results[indexCopy] = albumCopy
-                    lock.unlock()
-                }
-            }.resume()
-        }
-
-        group.notify(queue: .main) {
-            // Reconstruct array in original order, preserving exact album positions
-            // Use map instead of compactMap to ensure indexes stay aligned
-            let sortedAlbums = albums.enumerated().map { index, originalAlbum in
-                results[index] ?? originalAlbum
-            }
-            completion(sortedAlbums)
-        }
     }
 
     /// Handle album selection - shows track list instead of immediate play
