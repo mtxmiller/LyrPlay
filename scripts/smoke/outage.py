@@ -1254,21 +1254,25 @@ def wait_for_plan(oracle, indexes, timeout=30):
         time.sleep(1)
 
 
-def clear_copies(oracle):
+def clear_copies(oracle, queue_too=False):
     """No saved copies, in an app that knows it: the app is quit, the files
     are deleted, the app is started again. Deleting them under the running app
     leaves what it holds in memory (the download in flight, the downloads it
     gave up on for this launch, a hold) describing files that are gone, and
-    what it holds depends on the scenarios before."""
+    what it holds depends on the scenarios before.
+    queue_too: the queue and the app's saved plan go as well, or the new launch
+    downloads the queue again at once, before the scenario sets its link."""
     try:
         oracle.player_rpc(["stop"])
+        if queue_too:
+            oracle.player_rpc(["playlist", "clear"])
     except OSError:
         pass
     run(["xcrun", "simctl", "terminate", SIM_NAME, BUNDLE_ID])
     time.sleep(1)
     removed = 0
     for saved in glob.glob(os.path.join(lifeboat_dir(), "*")):
-        if saved.endswith(("audio", ".part")):
+        if saved.endswith(("audio", ".part")) or (queue_too and saved.endswith("plan.json")):
             os.remove(saved)
             removed += 1
     deadline = time.time() + 10
@@ -1790,7 +1794,10 @@ def c3_pause_while_starved(oracle, album_id):
 def c5_song_after_a_pause_while_buffering(oracle, album_id):
     # A song LMS starts with a 'u' (a jump with a fade-in) is paused while it
     # buffers, so the app holds the 'u' and the stream never plays. The next
-    # song, picked in Material, must play. Needs an app without a push stream.
+    # song, picked in Material, must play. Needs an app without a push stream,
+    # and without -Lifeboat 2: a saved copy plays at once, whatever the link.
+    if LIFEBOAT:
+        raise CheckFailed("precondition: run C5 without LYRPLAY_LIFEBOAT and -Lifeboat 2")
     kbps = slow_kbps(oracle, album_id, 8)
     smoke.fresh_app(oracle)
     fault(f"/shape?kbps={kbps}")
@@ -1824,7 +1831,7 @@ def c4_downloads_wait_for_the_stream(oracle, album_id):
     # go on and the copy completes.
     base = slow_kbps(oracle, album_id, 1)
     wide, narrow = base * 3, base // 2
-    clear_copies(oracle)   # earlier scenarios saved this album
+    clear_copies(oracle, queue_too=True)   # earlier scenarios saved this album
     fault(f"/shape?kbps={wide}")
     t0 = time.time()
     try:
