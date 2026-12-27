@@ -62,11 +62,6 @@ def proxy_now():
     return json.loads(outage.fault("/requests?since=9e12"))["now"]
 
 
-def streams_since(t):
-    reply = json.loads(outage.fault(f"/requests?since={t}"))
-    return [r for r in reply["requests"] if r["request"].startswith("GET /stream")]
-
-
 def load(oracle):
     oracle.player_rpc(["stop"])
     time.sleep(2)

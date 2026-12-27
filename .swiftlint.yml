@@ -5,13 +5,7 @@ included:
   - LMS_StreamTest
   - LMS_StreamTest-tvOS
 
-excluded:
-  - Pods
-  - _archive
-  - LMS_StreamTest.xcodeproj
-
 # Start lenient: opt-in analyzer rules are off, defaults on.
-# Tune thresholds once you've seen the first report.
 disabled_rules:
   - trailing_whitespace
   - todo

@@ -383,7 +383,6 @@ def o9_paused_offline(oracle, album_id):
     print("   … outage 90s (after=drop)", flush=True)
     t0 = time.time()
     time.sleep(20); press("pause")
-    s_at_pause_wall = time.time()
     time.sleep(max(0, 90 - (time.time() - t0)))
     deadline = time.time() + 40
     while time.time() < deadline and not connected(oracle):
