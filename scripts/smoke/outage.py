@@ -49,8 +49,10 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O17 | phase 2: as O16, killed 6s after the seek (the 3s time poll has caught up) | as O16 |
 | O18 | phase 2: 120s offline, back for 2s, 25s offline again (during the reconnect jump) | as O6 (±8s) |
 | O19 | phase 2: 240s offline; meanwhile another controller inserts an album after the current track | LMS on the song played offline (found by id), at the time played there (±8s) |
-| O20 | phase 2: offline Pause, 330s outage (LMS forgets the player) | LMS paused afterwards at the track and time where Pause was pressed (±5s), time not moving |
+| O20 | phase 2: offline Pause, 330s outage (LMS forgets the player) | LMS paused afterwards on the song (by id) and at the time where Pause was pressed (±5s), time not moving; the app paused too (app log) |
 | O44 | O20 in about a minute: LMS is told to forget the player (what its 300s timer does) once it counts as disconnected, then the outage ends | as O20 |
+| O45 | O44, and the connection drops twice more for 2s right after the outage | as O20 |
+| O46 | O44 with a slow link when it is back, and Next (JSON-RPC) while LMS's own restart is still loading | LMS playing the next song, time advancing: the paused place is not put back over it |
 | O21 | phase 2: as O13 with a 330s outage (LMS forgets the player) | as O13 |
 | O22 | phase 2: the next track's copy deleted (failed download), outage across that boundary | offline playback stops there; LMS back at the end of that track or the start of the next, never replaying what was heard |
 | O23 | phase 2: 150s offline; LyrPlay backgrounded (Settings app in front) 30s and foregrounded meanwhile | as O6 (±8s); screenshot of the offline player saved |
@@ -800,41 +802,96 @@ def forget_player(oracle):
         raise CheckFailed("LMS did not forget the player")
 
 
-def o44_paused_offline_forgotten_short(oracle, album_id):
-    o20_paused_offline_forgotten(oracle, album_id, short=True)
-
-
-def o20_paused_offline_forgotten(oracle, album_id, short=False):
-    # Offline Pause, then LMS forgets the player (> 300s). Back: LMS must be
-    # paused where Pause was pressed, not playing LMS's own restart.
+def pause_offline(oracle, album_id):
+    """Playing copies in a 330s outage, Pause after 20s. Where that was
+    (track, its id, time) and when the outage began."""
     s0, w0 = fresh_start(oracle, album_id, settle=25), time.time()
-    durations = oracle.playlist_durations()
+    durations, ids = oracle.playlist_durations(), play_order_ids(oracle)
     fault("/kill?scope=http")
     fault("/outage?secs=330&after=drop")
     print("   … outage 330s (after=drop)", flush=True)
     t0 = time.time()
     time.sleep(20); press("pause")
     idx, at = expected_position(durations, s0["index"], s0["time"], time.time() - w0)
-    if short:
-        forget_player(oracle)
-        print(f"   … LMS forgot the player {time.time() - t0:.0f}s into the outage", flush=True)
-        fault("/end")
-    else:
-        time.sleep(max(0, 330 - (time.time() - t0)))
-    deadline = time.time() + 45
-    while time.time() < deadline and not connected(oracle):
-        time.sleep(1)
+    return idx, ids[idx], at, t0
+
+
+def wait_connected(oracle, timeout=45):
+    deadline = time.time() + timeout
+    while not connected(oracle):
+        if time.time() > deadline:
+            raise CheckFailed(f"player not back {timeout}s after the outage")
+        time.sleep(0.2)
+
+
+def check_paused_place(oracle, idx, track_id, at, back):
+    """LMS and the app are paused where Pause was pressed; the app is back since `back`."""
+    wait_connected(oracle)
     time.sleep(12)
-    s = oracle.status()
-    print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s; Pause was pressed at track {idx} {at:.1f}s")
+    s, got = oracle.status(), current_track_id(oracle)
+    print(f"   … LMS {s['mode']} at track {s['index']} (id {got}) {s['time']:.1f}s; Pause was pressed at track {idx} (id {track_id}) {at:.1f}s")
     if s["mode"] != "pause":
         raise CheckFailed(f"LMS mode {s['mode']} after a pause made offline and LMS forgetting the player, expected pause")
-    if s["index"] != idx or abs(s["time"] - at) > 5:
-        raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected the paused place: track {idx} {at:.1f}±5s")
+    if got != track_id or abs(s["time"] - at) > 5:
+        raise CheckFailed(f"LMS on id {got} {s['time']:.1f}s, expected the paused place: id {track_id} {at:.1f}±5s")
     t = s["time"]
     time.sleep(3)
     if abs(oracle.status()["time"] - t) > 0.5:
         raise CheckFailed("time moving while LMS says paused")
+    if not app_log_count("Silent recovery complete - volume restored (pause confirmed)", since=back):
+        raise CheckFailed("the app did not pause its muted song before the mute lifted (app log)")
+
+
+def o20_paused_offline_forgotten(oracle, album_id):
+    # Offline Pause, then LMS forgets the player (> 300s). Back: LMS must be
+    # paused where Pause was pressed, not playing LMS's own restart.
+    idx, track_id, at, t0 = pause_offline(oracle, album_id)
+    time.sleep(max(0, 330 - (time.time() - t0)))
+    check_paused_place(oracle, idx, track_id, at, back=time.time() - 2)
+
+
+def o44_paused_offline_forgotten_short(oracle, album_id):
+    idx, track_id, at, _ = pause_offline(oracle, album_id)
+    forget_player(oracle)
+    fault("/end")
+    check_paused_place(oracle, idx, track_id, at, back=time.time() - 2)
+
+
+def o45_paused_offline_forgotten_flap(oracle, album_id):
+    idx, track_id, at, _ = pause_offline(oracle, album_id)
+    forget_player(oracle)
+    fault("/end")
+    for _ in range(2):
+        wait_connected(oracle)
+        fault("/outage?secs=2&after=drop")
+        print("   … back, and dropped again for 2s", flush=True)
+        deadline = time.time() + 45
+        while connected(oracle) and time.time() < deadline:   # LMS notices the reset
+            time.sleep(0.2)
+    check_paused_place(oracle, idx, track_id, at, back=time.time() - 2)
+
+
+def o46_paused_offline_forgotten_next(oracle, album_id):
+    idx, track_id, _, _ = pause_offline(oracle, album_id)
+    forget_player(oracle)
+    fault("/shape?kbps=32")
+    try:
+        fault("/end")
+        wait_connected(oracle)
+        time.sleep(0.3)   # LMS's restart (its strm follows the HELO at once) is loading
+        oracle.player_rpc(["playlist", "index", "+1"])
+        picked = current_track_id(oracle)
+        print(f"   … Next while LMS's restart loads: id {picked} (paused on id {track_id})", flush=True)
+        time.sleep(1)
+    finally:
+        fault("/shape?kbps=0")
+    oracle.wait_until_advancing(timeout=20)
+    time.sleep(10)   # past the restore's 5s wait
+    s, got = oracle.status(), current_track_id(oracle)
+    print(f"   … LMS {s['mode']} on id {got} {s['time']:.1f}s")
+    if s["mode"] != "play" or got != picked:
+        raise CheckFailed(f"LMS {s['mode']} on id {got}, expected the picked song (id {picked}) to play")
+    oracle.assert_time_advancing(window=4.0)
 
 
 def o21_copies_ran_out_forgotten(oracle, album_id):
@@ -2149,6 +2206,8 @@ SCENARIOS = [
     ("O19", "queue edited offline", o19_queue_edited_offline),
     ("O20", "paused offline, forgotten", o20_paused_offline_forgotten),
     ("O44", "paused offline, forgotten (short)", o44_paused_offline_forgotten_short),
+    ("O45", "forgotten, then two more drops", o45_paused_offline_forgotten_flap),
+    ("O46", "forgotten, Next during the restore", o46_paused_offline_forgotten_next),
     ("O21", "copies ran out, forgotten", o21_copies_ran_out_forgotten),
     ("O22", "missing copy in the plan", o22_missing_copy_in_plan),
     ("O23", "background/foreground offline", o23_background_foreground_offline),
