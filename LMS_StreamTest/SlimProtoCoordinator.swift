@@ -339,6 +339,8 @@ class SlimProtoCoordinator: ObservableObject {
         var leaving = false
         /// Next or Previous pressed here: from the paused song, once LMS is stopped.
         var skip: String?
+        /// LMS plays the paused song (Play in Material): a stream we don't open.
+        var lmsPlays = false
     }
     private var pausedPlace: PausedPlace? {
         didSet { if pausedPlace == nil { heldStream = nil } }
@@ -6609,6 +6611,13 @@ extension SlimProtoCoordinator {
     private func holdForPausedPlace(_ open: (() -> Void)?) -> Bool {
         guard pausedPlace != nil || keepPausedPlace() else { return false }
         heldStream = open
+        if pausedPlace?.lmsPlays == true {   // stopped there again, or another song: newer than that Play
+            pausedPlace?.lmsPlays = false
+            pausedPlace?.leaving = false
+            pausedPlace?.skip = nil
+            pauseOffline()
+        }
+        if open != nil { pausedPlace?.leaving = false }   // first: what does LMS play now
         os_log(.default, log: logger, "🔖 LMS %{public}s while our paused place is kept - held", open == nil ? "stopped" : "started a stream")
         if open != nil, pausedPlace?.stopConfirmed == true { lookIntoHeldStream() }
         return true
@@ -6625,6 +6634,7 @@ extension SlimProtoCoordinator {
         pausedPlace?.stopConfirmed = false
         pausedPlace?.moving = nil
         pausedPlace?.leaving = false
+        pausedPlace?.lmsPlays = false
         let operation = beginRecoveryOperation()
         sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
                                   "params": [settings.playerMACAddress, ["stop"]]]) { [weak self] response in
@@ -6763,16 +6773,19 @@ extension SlimProtoCoordinator {
                 }
                 if mode != "play" {
                     self.heldStream = nil
-                    // Paused at once: its 'u' would find no stream here.
-                    if mode != "stop" { self.stopLMSForPausedPlace(retry: true) }
+                    if mode == "stop" {
+                        self.proceedFromPausedPlace()
+                    } else {   // paused at once: its 'u' would find no stream here
+                        self.stopLMSForPausedPlace(retry: true)
+                    }
                     return
                 }
                 if Self.startsPausedSong(id: now.id, index: now.index, reported: self.getCurrentAudioTime(), status: result) {
                     // Play in Material starts the stopped song at 0:00.
                     self.heldStream = nil
-                    guard self.lifeboatPausedLocally, now.skip == nil else { return }   // the phone's buttons have it
+                    self.pausedPlace?.lmsPlays = true
                     os_log(.default, log: self.logger, "🔖 Play on LMS")
-                    self.resumeOfflineFromPause()
+                    if self.lifeboatPausedLocally, now.skip == nil { self.resumeOfflineFromPause() }
                     self.proceedFromPausedPlace()
                     return
                 }
@@ -7854,27 +7867,26 @@ extension SlimProtoCoordinator {
                 pausedPlace?.leaving = false   // newer than a Play on its way
                 proceedFromPausedPlace()
                 return true
-            } else if command == "play" && (!lifeboatPausedLocally || pausedPlace?.skip != nil) {
-                return true  // pressed twice, or the skip starts the music
+            } else if command == "play" {
+                if pausedPlace?.skip != nil {   // not carried out yet: LMS may not answer
+                    pausedPlace?.skip = nil
+                    pausedPlace?.leaving = false
+                }
+                if !lifeboatPausedLocally {   // plays already
+                    proceedFromPausedPlace()
+                    return true
+                }
             }
         }
         switch command {
         case "pause", "stop":
             pausedPlace?.leaving = false
             pausedPlace?.skip = nil
-            if heldStream != nil {   // LMS plays: this pause is newer
+            if heldStream != nil || pausedPlace?.lmsPlays == true {   // LMS plays: this pause is newer
                 heldStream = nil
                 stopLMSForPausedPlace(retry: true)
             }
-            audioManager.pause()
-            lifeboatPausedLocally = true
-            lifeboatUsed = true
-            connectionManager.persistForPlayback = true
-            let position = getCurrentTimeForSaving()
-            simpleTimeTracker.updateFromServer(time: position, playing: false)
-            RecoveryStore.shared.save(position: position, at: Date())
-            endOutageHold(reason: "paused offline")
-            os_log(.info, log: logger, "📴 Offline: paused on the phone at %.1fs", position)
+            pauseOffline()
             return true
         case "play":
             guard state == "Paused" || lifeboatPausedLocally else {
@@ -7902,6 +7914,18 @@ extension SlimProtoCoordinator {
         default:
             return false
         }
+    }
+
+    private func pauseOffline() {
+        audioManager.pause()
+        lifeboatPausedLocally = true
+        lifeboatUsed = true
+        connectionManager.persistForPlayback = true
+        let position = getCurrentTimeForSaving()
+        simpleTimeTracker.updateFromServer(time: position, playing: false)
+        RecoveryStore.shared.save(position: position, at: Date())
+        endOutageHold(reason: "paused offline")
+        os_log(.info, log: logger, "📴 Offline: paused on the phone at %.1fs", position)
     }
 
     /// Play on the phone from the paused buffer, then the copies: LMS isn't
