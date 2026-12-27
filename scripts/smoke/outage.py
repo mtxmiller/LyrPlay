@@ -648,11 +648,12 @@ def o42_shuffle_forgotten(oracle, album_id):
         w0 = time.time()
         fault("/kill?scope=http")
         outage(330, "drop")
-        # The song the copies play when the link comes back, in the old order.
+        # The song the copies play when we are back, in the old order (a song
+        # may end while we reconnect).
+        wait_back(oracle, timeout=45)
         w_back = time.time()
         idx, t = expected_position(durations, s0["index"], s0["time"], w_back - w0)
         played = ids[idx]
-        wait_back(oracle, timeout=45)
         time.sleep(8)
         s = watch_monotonic(oracle)
         new_ids = play_order_ids(oracle)
