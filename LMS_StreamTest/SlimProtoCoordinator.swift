@@ -243,6 +243,9 @@ class SlimProtoCoordinator: ObservableObject {
     /// the new stream waiting forever (bd 6lvg, captured in the outage rig).
     private var lastConnectedAt: Date?
     private var lastServerStreamStartAt: Date?
+    /// nil: LMS hasn't said, or the output is fixed at 100%.
+    private var listenerVolume: ListenerVolume?
+    private var volumeQuestion: (id: UUID, task: URLSessionDataTask?)?
     /// `lastServerStreamStartAt` of the stream whose download was cut.
     private var cutStreamStartedAt: Date?
     /// The last jump over a cut download, and how much audio was still buffered then.
@@ -3703,6 +3706,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     func didPauseStream() {
         os_log(.info, log: logger, "⏸️ Server pause command")
+        listenerVolume?.serverPaused()
         playOverUnconfirmedPause = nil
         if userPausePendingSince != nil {
             // Right after our STMo this may be LMS's rebuffer, which resumes by itself.
@@ -6116,8 +6120,45 @@ extension SlimProtoCoordinator {
 
 
     // MARK: - Volume Control
-    func setPlayerVolume(_ volume: Float) {
+    func setPlayerVolume(_ volume: Float, fixed: Bool) {
         audioManager.setVolume(volume)
+        if fixed || listenerVolume?.source != volumeSource { listenerVolume = nil }
+        listenerVolume?.received(volume)
+        volumeQuestion?.task?.cancel()
+        volumeQuestion = nil
+        if !fixed { askForListenerVolume() }
+    }
+
+    private var volumeSource: String { "\(statusPollServer) \(settings.playerMACAddress)" }
+
+    /// The frames are also the steps of LMS's fades: once they settle, ask for the volume itself.
+    private func askForListenerVolume() {
+        let id = UUID()
+        volumeQuestion = (id, nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.volumeQuestion?.id == id, self.connectionManager.connectionState.isConnected else { return }
+            let source = self.volumeSource
+            let connection = self.lastConnectedAt
+            let command: [String: Any] = ["id": 1, "method": "slim.request",
+                                          "params": [self.settings.playerMACAddress, ["status", "-", 1, "tags:"]]]
+            self.volumeQuestion?.task = self.sendJSONRPCCommandDirect(command, timeout: 5) { [weak self] response in
+                DispatchQueue.main.async {
+                    // A frame since then made the answer old.
+                    guard let self = self, self.volumeQuestion?.id == id,
+                          self.volumeSource == source, self.lastConnectedAt == connection,
+                          let volume = (response["result"] as? [String: Any])?["mixer volume"],
+                          let number = (volume as? NSNumber)?.doubleValue ?? (volume as? String).flatMap(Double.init) else { return }
+                    self.listenerVolume = ListenerVolume(source: source, volume: number)
+                }
+            }
+        }
+    }
+
+    /// LMS faded to 0 for its pause and isn't there to fade in again.
+    private func useListenerVolume() {
+        guard let volume = listenerVolume, volume.source == volumeSource else { return }
+        audioManager.setVolume(volume.offlineGain)
+        os_log(.default, log: logger, "📴 Offline: playing at volume %.3f", volume.offlineGain)
     }
 
     // MARK: - Synchronized Playback Control
@@ -7580,6 +7621,7 @@ extension SlimProtoCoordinator {
         beginOutageHold(reason: "playing offline")
         // Earlier attempts may have given up while nothing played (launched offline).
         connectionManager.resumeReconnecting(reason: "playing offline")
+        useListenerVolume()
         audioManager.play()
         simpleTimeTracker.updateFromServer(time: getCurrentTimeForSaving(), playing: true)
         os_log(.info, log: logger, "📴 Offline: resumed on the phone")
@@ -7861,6 +7903,7 @@ extension SlimProtoCoordinator {
         beginOutageHold(reason: "playing offline")
         // Earlier attempts may have given up while nothing played (launched offline).
         connectionManager.resumeReconnecting(reason: "playing offline")
+        useListenerVolume()
         audioManager.startPushStreamPlayback(url: file.absoluteString, format: currentStreamFormat,
                                              replayGain: lifeboatGain(index: index), isGapless: false,
                                              startTime: position, waitForUnpause: false)

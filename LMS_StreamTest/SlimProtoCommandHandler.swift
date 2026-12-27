@@ -27,6 +27,44 @@ extension SlimProtoCommandHandlerDelegate {
     func didFlushStream() { didStopStream() }
 }
 
+/// The volume LMS gave as the listener's, and what its audg frames did since.
+struct ListenerVolume {
+    let source: String
+    let gain: Float
+    private var last: Float
+    /// Only the steps of a fade-out came: the volume first, then ever lower ones.
+    private var fadeOut = true
+    private var paused = false
+
+    init(source: String, volume: Double) {
+        self.source = source
+        gain = Self.gain(volume: volume)
+        last = gain
+    }
+
+    mutating func received(_ volume: Float) {
+        // Gains are sent in 1/65536; the fade computes its first step anew.
+        func isGain(_ v: Float) -> Bool { abs(v - gain) <= gain * 0.005 + 1 / 65536 }
+        fadeOut = fadeOut && !paused && (volume < last || (isGain(volume) && isGain(last)))
+        last = volume
+    }
+
+    mutating func serverPaused() { paused = last == 0 }
+
+    /// What an offline Play is heard at. A frame other than LMS's fade before a
+    /// pause may be a newer volume: the lower one, then.
+    var offlineGain: Float { fadeOut && paused ? gain : min(gain, last) }
+
+    /// LMS's volume (0-100, negative when muted) as the gain in its audg frame:
+    /// Slim/Player/SqueezePlay.pm getVolumeParameters, Squeezebox2.pm getVolume and dBToFixed.
+    static func gain(volume: Double) -> Float {
+        guard volume > 0 else { return 0 }
+        let dB = volume > 25 ? 37.0 / 75 * (min(volume, 100) - 100) : 1.48 * volume - 74
+        let gain = pow(10, dB / 20)
+        return Float(dB >= -30 ? floor(gain * 256 + 0.5) / 256 : floor(gain * 65536 + 0.5) / 65536)
+    }
+}
+
 class SlimProtoCommandHandler: ObservableObject {
     
     // MARK: - Dependencies
@@ -698,7 +736,7 @@ class SlimProtoCommandHandler: ObservableObject {
         #endif
 
         if let coordinator = delegate as? SlimProtoCoordinator {
-            coordinator.setPlayerVolume(clampedVolume)
+            coordinator.setPlayerVolume(clampedVolume, fixed: dvc == 0)
         }
     }
 
