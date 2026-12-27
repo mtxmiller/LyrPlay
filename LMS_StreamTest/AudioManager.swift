@@ -191,6 +191,8 @@ class AudioManager: NSObject, ObservableObject {
         // A stream stopped before it ever played is not valid but still holds that
         // song's audio: like a skip, a new song has to flush and start it.
         let hasValidStream = streamDecoder.hasValidStream() || (!isGapless && streamDecoder.hasStream)
+        // A gapless follower is only queued: the playing song changes at the boundary.
+        if !isGapless || !hasValidStream { songAudioDropped = false }
 
         if !hasValidStream {
             // First track (or post-cleanup): DON'T create the push stream here.
@@ -713,6 +715,9 @@ class AudioManager: NSObject, ObservableObject {
         return streamDecoder.getPlayerState() == "Buffering"
     }
 
+    /// Silent recovery flushed the playing song: it can't go on from its buffer.
+    private(set) var songAudioDropped = false
+
     /// Enable silent mode for the next stream (for app foreground recovery)
     func enableSilentRecoveryMode() {
         audioPlayer.muteNextStream = true
@@ -734,6 +739,7 @@ class AudioManager: NSObject, ObservableObject {
         if streamDecoder.hasValidStream() {
             os_log(.error, log: logger, "[APP-RECOVERY] 🧹 FLUSHING EXISTING PUSH STREAM BUFFER")
             streamDecoder.flushBuffer()
+            songAudioDropped = true
             os_log(.error, log: logger, "[APP-RECOVERY] 🔇 MUTING FLUSHED STREAM")
             streamDecoder.applyMuting()
         }
@@ -946,6 +952,7 @@ extension AudioManager: AudioSessionManagerDelegate {
 extension AudioManager: AudioStreamDecoderDelegate {
     func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder) {
         os_log(.info, log: logger, "🎯 Track boundary reached - gapless transition!")
+        songAudioDropped = false
         // Like squeezelite output.c:155 - output.track_started = true → send STMs
         // This updates Material UI to show the new track that's NOW PLAYING
         slimClient?.sendTrackStarted()

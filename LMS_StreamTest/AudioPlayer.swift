@@ -175,7 +175,7 @@ class AudioPlayer: NSObject, ObservableObject {
 
     /// Last server volume (mirrors AudioStreamDecoder.currentVolume) — restore
     /// target for restoreOutputVolume(). BASS_ATTRIB_VOL defaults to 1.0.
-    private var currentOutputVolume: Float = 1.0
+    private(set) var currentOutputVolume: Float = 1.0
 
     weak var commandHandler: SlimProtoCommandHandler?
     weak var audioManager: AudioManager?  // Reference to notify about media control refresh

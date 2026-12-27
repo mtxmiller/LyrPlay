@@ -58,7 +58,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O26 | phase 2: seek +20s into a 400 kbit/s stream, the cut track's copy holds the wrong audio (another copy written over it), 60s offline | the splice can't match, so the copy restarts near the cut instead of being skipped: LMS back on the same track at the wall-clock position (±10s), "Restarting the copy" in the app log |
 | O27 | phase 2: 60s offline with a Next at 20s (the copy of the next track); then web requests held 32s while SlimProto is back and delivered when the hold ends (the reconnect jump times out, its retry goes out, the first jump lands late) | LMS on the continuous position (±8s), "Handback" in the app log, no stream after the outage, time never steps back |
 | O28 | all connections cut (SlimProto reconnects at once) with Material's next cometd request stranded by the proxy (`/strand`): alive, never answered, like a request orphaned by a cellular → Wi-Fi handover | the app restarts Material's link ("Material link restarted" in the app log) and Material reports it back within 25s of the cut; no further loss; time never steps back |
-| O29 | phase 2 (bd kpu0): paused online (LMS knows), then 150s with every connection reset and new ones accepted but silent (a weak cellular link: iOS still reports a network); lock-screen Play 20s in | LMS playing where the saved music got to, counted from when the copies started (they wait 6-12s for the server first) |
+| O29 | phase 2 (bd kpu0): paused online (LMS knows), then 150s with every connection reset and new ones accepted but silent (a weak cellular link: iOS still reports a network); lock-screen Play 20s in | LMS playing where the saved music got to, counted from when the copies started (they wait 6-12s for the server first); the output volume is not 0 while they play (app log, debug build) |
 | O30 | as O29, new connections refused (no route) | as O29 |
 | O31 | as O29, but LyrPlay is backgrounded and opened on the weak link before Play (app-open recovery runs) | as O29; screenshot of what the user sees |
 | O34 | phase 2 (car 2026-11-17): paused online, app in the background, web side dead 120s (held, sockets reset) while SlimProto stays up, lock-screen Play | the saved copies take over (app log) within 25s; LMS playing where they got to once the web side is back (-18/+4s) |
@@ -90,7 +90,9 @@ import re
 import shutil
 import shlex
 import os
+import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1011,7 +1013,33 @@ def o28_material_link_stranded(oracle, album_id):
     watch_monotonic(oracle, seconds=8)
 
 
+def output_volume_log():
+    """A live log of the push stream's output volume (debug builds): the
+    simulator doesn't keep these lines."""
+    out = tempfile.NamedTemporaryFile()
+    proc = subprocess.Popen(["xcrun", "simctl", "spawn", SIM_NAME, "log", "stream", "--level", "debug", "--style", "compact",
+                             "--predicate", 'subsystem == "com.lmsstream" AND category == "AudioStreamDecoder" '
+                                            'AND eventMessage CONTAINS "olume"'], stdout=out, stderr=subprocess.DEVNULL)
+    return proc, out
+
+
+def last_output_volume(out):
+    with open(out.name, encoding="utf-8", errors="replace") as log:
+        found = re.findall(r"(?:Volume set:|volume restored to|volume to new stream:|output volume =) ([\d.]+)", log.read())
+    return float(found[-1]) if found else None
+
+
 def paused_then_weak_link(oracle, album_id, new, reopen=False):
+    proc, volumes = output_volume_log()
+    try:
+        play_after_pause_on_weak_link(oracle, album_id, new, reopen, volumes)
+    finally:
+        proc.terminate()
+        proc.wait()
+        volumes.close()
+
+
+def play_after_pause_on_weak_link(oracle, album_id, new, reopen, volumes):
     # bd kpu0 (forum 2026-10-29): paused while still online (LMS knows the
     # pause), then the Wi-Fi goes and the cellular link is too weak to reach
     # the server, but iOS still reports a network. Play (lock screen /
@@ -1040,6 +1068,9 @@ def paused_then_weak_link(oracle, album_id, new, reopen=False):
     else:
         time.sleep(20)
     press("play"); t_play = time.time()
+    time.sleep(max(0, 140 - (time.time() - t0)))
+    volume = last_output_volume(volumes)   # still offline: the server's next volume counts again
+    print(f"   … output volume while the saved music plays: {volume}", flush=True)
     time.sleep(max(0, 150 - (time.time() - t0)))
     deadline = time.time() + 60
     while time.time() < deadline and not connected(oracle):
@@ -1053,6 +1084,8 @@ def paused_then_weak_link(oracle, album_id, new, reopen=False):
     # to that much behind the press-based estimate, never ahead of it.
     if s["mode"] != "play" or s["index"] != idx or not (t - 16 <= s["time"] <= t + 4):
         raise CheckFailed(f"LMS {s['mode']} at track {s['index']} {s['time']:.1f}s, expected play at track {idx} {t - 16:.1f}-{t + 4:.1f}s")
+    if not volume:
+        raise CheckFailed(f"the saved music played at output volume {volume} (LMS's pause fade left it at 0)")
 
 
 def o29_paused_then_weak_link(oracle, album_id):
