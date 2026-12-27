@@ -137,6 +137,8 @@ final class OfflineRecoveryTests: XCTestCase {
                       "precondition: the server is verified", file: file, line: line)
     }
     private var planReply: String?
+    private var lmsStopped = false        // read on the web server's queue, like the next
+    private var playedElsewhere = false   // LMS plays song 600 from its start
     private var listenersVolume: Double?   // `mixer volume` in LMS's status
     private var queueReply: ((String) -> String?)?   // read on the web server's queue; set before it is asked
 
@@ -217,11 +219,19 @@ final class OfflineRecoveryTests: XCTestCase {
 
     /// Answers `status <from> <count>` for a queue with these ids, as LMS does.
     private func queueHolds(_ ids: [String], current: Int = 0) {
-        queueReply = { body in
+        queueReply = { [weak self] body in
+            if body.contains(#"["stop"]"#), let self = self {   // as LMS: strm 'q', and then it is stopped
+                DispatchQueue.main.async { self.strm("q") }
+            }
+            if body.contains(#"["stop"]"#) || body.contains(#""jump""#) { return #"{"result":{}}"# }
+            if self?.playedElsewhere == true, body.contains(#""status","-",2"#) {
+                return #"{"result":{"mode":"play","time":0,"playlist repeat":0,"playlist_cur_index":600,"playlist_tracks":\#(ids.count),"playlist_loop":[{"playlist index":600,"id":\#(ids[600])}]}}"#
+            }
             guard let match = body.range(of: #""status",\d+,\d+"#, options: .regularExpression) else { return nil }
             let numbers = body[match].split(separator: ",").compactMap { Int($0) }
             let (from, count) = (numbers[0], numbers[1])
-            let head = #"{"result":{"mode":"play","time":1,"playlist repeat":0,"playlist_cur_index":\#(current),"playlist_tracks":\#(ids.count)"#
+            let mode = self?.lmsStopped == true ? "stop" : "play"
+            let head = #"{"result":{"mode":"\#(mode)","time":1,"playlist repeat":0,"playlist_cur_index":\#(current),"playlist_tracks":\#(ids.count)"#
             guard from < ids.count else { return head + "}}" }
             let rows = (from..<min(ids.count, from + count)).map { #"{"playlist index":\#($0),"id":\#(ids[$0])}"# }
             return head + #","playlist_loop":["# + rows.joined(separator: ",") + "]}}"
@@ -324,63 +334,123 @@ final class OfflineRecoveryTests: XCTestCase {
         return runMain(upTo: seconds) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
     }
 
-    /// However long the search through LMS's queue takes, its restart stays
-    /// silent and it is moved to the song paused on the phone. The song there
-    /// has to play, muted, before LMS takes the pause that keeps its place.
-    func testAForgottenPlayerPausedOfflineStaysSilentDuringALongSearch() throws {
-        SlimProtoCoordinator.forgottenRestartMuteLimit = 2
-        queueHolds(queueOf3000(song1600At: 2600))
-        let whole = queueReply
-        queueReply = { body in
-            if body.contains(#",500,"tags:"]"#) { Thread.sleep(forTimeInterval: 0.4) }   // seven pages: longer than the mute lasts
-            return whole?(body)
-        }
-        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 5), "a paused listener heard music")
-        assertOneJump(to: 2600, at: 3)
-        let restored = try lmsStartsTheQueueAgain(autostart: "0")
-        defer { restored.stop() }
-        pass(1)
-        strm("u")
-        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "LMS loses the paused place")
-        XCTAssertTrue(audio.isSilentRecoveryMuted, "a paused listener heard music")
+    private func stops() -> Int { web.requests(since: 0).filter { $0.contains(#"["stop"]"#) }.count }
+    private var pointed: Bool { jumps().contains { $0.contains(#""jump",600,1,1"#) } }
+
+    /// LMS is stopped, not moved: nothing is heard, and only a silent move of
+    /// the stopped player to the paused song goes out.
+    func testAForgottenPlayerPausedOfflineIsStoppedAndPutOnThePausedSong() throws {
+        lmsStopped = true
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 4), "a paused listener heard music")
+        XCTAssertEqual(stops(), 1)
+        XCTAssertTrue(pointed, "\(jumps())")
+        XCTAssertEqual(jumps().count, 1, "\(jumps())")
+        XCTAssertFalse(coordinator.lifeboatPausedLocally)
+        XCTAssertEqual(store.index().value, 600)
+        XCTAssertEqual(store.position().value, 3, accuracy: 1.5)
+        XCTAssertEqual(coordinator.getCurrentInterpolatedTime().time, 3, accuracy: 1.5, "the lock screen lost the place")
     }
 
-    /// The song is not at its old place, and a later page got no answer.
-    func testAForgottenPlayerPausedOfflineIsNotMovedAfterAFailedSearch() throws {
+    /// On a player that is not stopped, the silent move would play.
+    func testThePausedSongIsNotPointedAtWhenLMSPlaysAgain() throws {
+        queueHolds((0..<700).map { "\(1000 + $0)" })   // says "play"
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 3), "a paused listener heard music")
+        XCTAssertEqual(jumps(), [])
+    }
+
+    func testPlayOnThePhoneGoesToThePausedPlaceWhereverItIsNow() throws {
+        lmsStopped = true
         queueHolds(queueOf3000(song1600At: 2600))
-        let whole = queueReply
-        queueReply = { $0.contains(#""status",1500,"#) ? "no answer" : whole?($0) }
-        XCTAssertFalse(try pausedOfflineThenForgotten(autostart: "0", listenFor: 6), "a paused listener heard music")
-        strm("u")
-        XCTAssertFalse(runMain(upTo: 2) { self.audio.getPlayerState() == "Playing" }, "a paused listener heard music")
-        XCTAssertEqual(jumps(), [], "moved to whatever is at the old place now")
-        XCTAssertNotEqual(audio.getPlayerState(), "Playing")
-        XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause",1]"#) }, "LMS was not paused")
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 3), "a paused listener heard music")
+        coordinator.sendLockScreenCommand("play")
+        let sound = { self.jumps().filter { $0.contains(#",1,0,"# ) } }
+        XCTAssertTrue(runMain(upTo: 6) { !sound().isEmpty }, "Play did nothing")
+        pass(1)
+        XCTAssertEqual(sound().count, 1, "\(sound())")
+        XCTAssertTrue(sound()[0].contains(#""jump",2600,1,0,"#), "\(sound())")
+        XCTAssertEqual(offset(ofJump: sound()[0]), 3, accuracy: 1.5)
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "the song is silent")
+    }
+
+    /// Pressed before LMS has answered the stop.
+    func testPlayPressedAtOnceGoesToThePausedPlace() throws {
+        lmsStopped = true
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        let first = try pauseOfflineThenLMSForgets()
+        defer { first.stop() }
+        coordinator.sendLockScreenCommand("play")
+        let sound = { self.jumps().filter { $0.contains(#""jump",600,1,0,"#) } }
+        XCTAssertTrue(runMain(upTo: 6) { !sound().isEmpty }, "Play did nothing")
+        pass(1)
+        XCTAssertEqual(sound().count, 1, "\(jumps())")
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "the song is silent")
+    }
+
+    /// Play in Material starts the paused song from 0:00: we go to the place instead.
+    func testPlayInMaterialGoesToThePausedPlace() throws {
+        lmsStopped = true
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 3), "a paused listener heard music")
+        strm("q")
+        pass(0.3)
+        playedElsewhere = true
+        let started = try lmsStartsTheQueueAgain()
+        defer { started.stop() }
+        let sound = { self.jumps().filter { $0.contains(#""jump",600,1,0,"#) } }
+        XCTAssertTrue(runMain(upTo: 3) { !sound().isEmpty }, "the paused place was lost")
+        XCTAssertEqual(offset(ofJump: sound()[0]), 3, accuracy: 1.5)
+        XCTAssertNotEqual(audio.getPlayerState(), "Playing", "the song was heard from its start first")
+        XCTAssertFalse(audio.isSilentRecoveryMuted, "the song will be silent")
+    }
+
+    /// Another song picked in Material just plays.
+    func testAnotherSongPickedInMaterialPlays() throws {
+        lmsStopped = true
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 3), "a paused listener heard music")
+        strm("q")
+        pass(0.3)
+        lmsStopped = false   // it plays song 0 now
+        let picked = try lmsStartsTheQueueAgain()
+        defer { picked.stop() }
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }, "the picked song is not heard")
+        XCTAssertFalse(jumps().contains { $0.contains(#",1,0,"#) }, "\(jumps())")
+    }
+
+    /// No answer to the stop: silent all the same, and asked again.
+    func testAStopWithoutAnAnswerIsSentAgain() throws {
+        SlimProtoCoordinator.forgottenRestartMuteLimit = 2
+        queueReply = { $0.contains(#"["stop"]"#) ? "no answer" : nil }
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 5), "a paused listener heard music")
+        XCTAssertGreaterThan(stops(), 1)
+        XCTAssertTrue(coordinator.lifeboatPausedLocally)
         XCTAssertEqual(store.index().value, 600)
         XCTAssertEqual(store.position().value, 3, accuracy: 1.5)
     }
 
-    /// LMS fades its restart in: the song waits for a 'u', which here comes
-    /// after the mute's time is up. A Play pressed once LMS has paused counts.
-    func testALateUnpauseOfAForgottenPlayersRestartIsNotHeard() throws {
-        SlimProtoCoordinator.forgottenRestartMuteLimit = 2
-        SlimProtoCoordinator.queueLookupLimit = 2.5
-        queueHolds(queueOf3000(song1600At: 2600))
+    /// The connection drops before LMS answers the stop.
+    func testThePausedPlaceSurvivesAnotherDrop() throws {
+        lmsStopped = true
+        queueHolds((0..<700).map { "\(1000 + $0)" })
         let whole = queueReply
-        queueReply = { body in
-            if body.contains(#",500,"tags:"]"#) { Thread.sleep(forTimeInterval: 0.5) }   // longer than the mute lasts
-            return whole?(body)
-        }
-        let first = try pauseOfflineThenLMSForgets(autostart: "0")
+        queueReply = { $0.contains(#"["stop"]"#) ? "no answer" : whole?($0) }
+        let first = try pauseOfflineThenLMSForgets()
         defer { first.stop() }
-        XCTAssertTrue(runMain(upTo: 12) { !self.audio.isSilentRecoveryMuted }, "precondition: the mute's time is up")
-        strm("u")
-        XCTAssertFalse(runMain(upTo: 2) { self.audio.getPlayerState() == "Playing" }, "a paused listener heard music")
-        XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause","1"]"#) }, "LMS was not paused")
-        strm("p")
-        pass(2)
-        strm("u")
-        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "a later Play was held")
+        let heard = { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
+        XCTAssertFalse(runMain(upTo: 1, until: heard), "a paused listener heard music")
+        let port = slim.port
+        slim.stop()
+        XCTAssertTrue(runMain(upTo: 5) { !self.coordinator.isConnected }, "precondition: dropped again")
+        queueReply = whole
+        slim = try SlimServer(port: port)
+        XCTAssertTrue(runMain(upTo: 40) { self.slim.helo(ofConnection: 0) != nil }, "precondition: reconnected")
+        speak()
+        XCTAssertFalse(runMain(upTo: 4, until: heard), "a paused listener heard music")
+        XCTAssertFalse(coordinator.lifeboatPausedLocally, "LMS was not stopped")
+        XCTAssertTrue(pointed, "\(jumps())")
+        XCTAssertFalse(jumps().contains { $0.contains(#",1,0,"#) }, "\(jumps())")
+        XCTAssertEqual(store.position().value, 3, accuracy: 1.5)
     }
 
     /// A strm command without a stream, over the connection.
