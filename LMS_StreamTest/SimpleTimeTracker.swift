@@ -4,7 +4,6 @@ import Foundation
 import os.log
 
 /// Simple time tracker based on LMS Material web interface approach
-/// Replaces complex ServerTimeSynchronizer with battle-tested logic
 class SimpleTimeTracker {
     
     // MARK: - Configuration

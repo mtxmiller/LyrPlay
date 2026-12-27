@@ -6,7 +6,7 @@ import os.log
 
 protocol SlimProtoCommandHandlerDelegate: AnyObject {
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float)
-    func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) // NEW: For gapless push streams. autostart from SlimProto strm packet ('0'/'1' for direct, '0' = wait for u).
+    func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) // For gapless push streams. autostart from SlimProto strm packet ('0'/'1' for direct, '0' = wait for u).
     func didPauseStream()
     func didResumeStream()
     func didStopStream()
@@ -50,7 +50,7 @@ class SlimProtoCommandHandler: ObservableObject {
         os_log(.info, log: logger, "SlimProtoCommandHandler initialized with FLAC support")
     }
     
-    // MARK: - Command Processing (ENHANCED with SETD support)
+    // MARK: - Command Processing
     func processCommand(_ command: SlimProtoCommand) {
         switch command.type {
         case "strm":
@@ -182,7 +182,7 @@ class SlimProtoCommandHandler: ObservableObject {
         streamCommand == UInt8(ascii: "s") && formatName(forStrmFormatByte: format) == nil
     }
 
-    // MARK: - Stream Command Processing (UPDATED for FLAC)
+    // MARK: - Stream Command Processing
     private func processServerCommand(_ command: String, payload: Data) {
         guard command == "strm" else { return }
 
@@ -207,7 +207,6 @@ class SlimProtoCommandHandler: ObservableObject {
 
             let commandChar = String(UnicodeScalar(streamCommand) ?? "?")
 
-            // NEW CODE (only log for non-status commands):
             if streamCommand != UInt8(ascii: "t") {  // 't' = status request
                 os_log(.info, log: logger, "🎵 Server strm - command: '%{public}s' (%d), format: %d (0x%02x), replayGain: %.4f",
                        commandChar, streamCommand, format, format, replayGainFloat)
@@ -221,15 +220,9 @@ class SlimProtoCommandHandler: ObservableObject {
 
             if Self.rejectsFormat(streamCommand: streamCommand, format: format) {
                 os_log(.error, log: logger, "❓ Unknown format: %d (0x%02x)", format, format)
-                os_log(.info, log: logger, "🔄 Rejecting unknown format, requesting transcode")
                 slimProtoClient?.sendStatus("STMn")
                 return
             }
-
-            if streamCommand == UInt8(ascii: "s") {
-                os_log(.info, log: logger, "✅ Server offering %{public}s", formatName)
-            }
-
 
             if payload.count > 24 {
                 let httpData = payload.subdata(in: 24..<payload.count)
@@ -251,16 +244,16 @@ class SlimProtoCommandHandler: ObservableObject {
                         switch streamCommand {
                         case UInt8(ascii: "s"): // start
                             handleStartCommand(url: url, format: formatName, startTime: 0.0, replayGain: replayGainFloat, autostart: autostart)
-                        case UInt8(ascii: "p"): // pause (PHASE 4: check for timed pause)
+                        case UInt8(ascii: "p"): // pause (check for timed pause)
                             // For strm 'p', replay_gain field may contain interval for timed pause (play silence)
                             let interval = replayGainFixed  // Interval in milliseconds
                             handlePauseCommand(interval: interval)
-                        case UInt8(ascii: "u"): // unpause (PHASE 2: with timing for sync)
+                        case UInt8(ascii: "u"): // unpause (with timing for sync)
                             // For strm 'u' commands, replay_gain field contains jiffies timestamp (not actual gain)
                             // Extract jiffies from bytes 14-17 (same as replay_gain field)
                             let jiffiesTimestamp = replayGainFixed  // Already extracted above
                             handleUnpauseCommand(jiffies: jiffiesTimestamp)
-                        case UInt8(ascii: "a"): // skip ahead (PHASE 4: sync drift correction)
+                        case UInt8(ascii: "a"): // skip ahead (sync drift correction)
                             // For strm 'a', replay_gain field contains interval to skip ahead (consume buffer)
                             let interval = replayGainFixed  // Interval in milliseconds
                             handleSkipAheadCommand(interval: interval)
@@ -290,14 +283,14 @@ class SlimProtoCommandHandler: ObservableObject {
                 case UInt8(ascii: "s"): // start - but no URL!
                     os_log(.error, log: logger, "🚨 Server sent START command but no HTTP data!")
                     slimProtoClient?.sendStatus("STMn")
-                case UInt8(ascii: "p"): // pause (PHASE 4: check for timed pause)
+                case UInt8(ascii: "p"): // pause (check for timed pause)
                     let interval = replayGainFixed
                     handlePauseCommand(interval: interval)
-                case UInt8(ascii: "u"): // unpause (PHASE 2: with timing for sync)
+                case UInt8(ascii: "u"): // unpause (with timing for sync)
                     // For strm 'u' commands, replay_gain field contains jiffies timestamp
                     let jiffiesTimestamp = replayGainFixed  // Already extracted above
                     handleUnpauseCommand(jiffies: jiffiesTimestamp)
-                case UInt8(ascii: "a"): // skip ahead (PHASE 4: sync drift correction)
+                case UInt8(ascii: "a"): // skip ahead (sync drift correction)
                     let interval = replayGainFixed
                     handleSkipAheadCommand(interval: interval)
                 case UInt8(ascii: "q"): // stop
@@ -345,16 +338,13 @@ class SlimProtoCommandHandler: ObservableObject {
         // Route streams based on autostart mode - all formats use same logic
         if isDirectStream {
             // Direct stream - use push stream for gapless (autostart 0 or 1)
-            os_log(.info, log: logger, "📊 Routing to DIRECT stream (push stream for gapless)")
             delegate?.didStartDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain, autostart: autostart)
         } else {
             // HTTP URL stream - use traditional pull stream (autostart 2 or 3)
-            os_log(.info, log: logger, "🌐 Routing to HTTP stream (traditional URL stream)")
             delegate?.didStartStream(url: url, format: format, startTime: startTime, replayGain: replayGain)
         }
     }
 
-    // ADD THESE NEW METHODS:
     func handleStreamConnected() {
         os_log(.info, log: logger, "🔗 Stream connected - track transition complete")
         waitingForNextTrack = false  // Reset flag - stream successfully created
@@ -371,13 +361,7 @@ class SlimProtoCommandHandler: ObservableObject {
         return waitingForNextTrack
     }
 
-    // REMOVED: HTTP header handling - let StreamingKit handle format detection naturally
-    // func handleHTTPHeaders(_ headers: String) {
-    //     os_log(.info, log: logger, "📄 HTTP headers received")
-    //     slimProtoClient?.sendRESP(headers)
-    // }
-    
-    // PHASE 4: Enhanced pause command with timed pause support for sync drift correction
+    // Pause command with timed pause support for sync drift correction
     private func handlePauseCommand(interval: UInt32 = 0) {
         if interval == 0 {
             // Regular pause (no interval)
@@ -392,7 +376,7 @@ class SlimProtoCommandHandler: ObservableObject {
             // Note: SimpleTimeTracker in coordinator handles time tracking
 
             delegate?.didPauseStream()
-            // REMOVED: client status sending - let coordinator handle it
+            // The coordinator sends the STMp.
         } else {
             // Timed pause - play silence for interval milliseconds (sync drift correction)
             let intervalSeconds = TimeInterval(interval) / 1000.0
@@ -401,7 +385,6 @@ class SlimProtoCommandHandler: ObservableObject {
             // Forward to coordinator which routes to AudioManager → AudioPlayer
             if let coordinator = delegate as? SlimProtoCoordinator {
                 coordinator.playSilence(duration: intervalSeconds)
-                os_log(.debug, log: logger, "✅ Timed pause initiated")
             } else {
                 os_log(.error, log: logger, "❌ Cannot access coordinator for timed pause - falling back to regular pause")
                 delegate?.didPauseStream()
@@ -417,7 +400,6 @@ class SlimProtoCommandHandler: ObservableObject {
         // Forward to coordinator which routes to AudioManager → AudioPlayer
         if let coordinator = delegate as? SlimProtoCoordinator {
             coordinator.skipAhead(duration: intervalSeconds)
-            os_log(.debug, log: logger, "✅ Skip ahead initiated")
         } else {
             os_log(.error, log: logger, "❌ Cannot access coordinator for skip ahead")
         }
@@ -442,7 +424,7 @@ class SlimProtoCommandHandler: ObservableObject {
         return SlimProtoStatTelemetry()
     }
 
-    // PHASE 2: Enhanced unpause command with synchronized start timing
+    // Unpause command with synchronized start timing
     /// The clock parameters are for tests.
     func handleUnpauseCommand(jiffies: UInt32 = 0, uptimeSeconds: TimeInterval? = nil,
                               baseUptime: TimeInterval = SlimProtoClient.jiffiesBaseUptime) {
@@ -473,7 +455,7 @@ class SlimProtoCommandHandler: ObservableObject {
             }
         }
 
-        // PHASE 2+3: Handle synchronized unpause with jiffies timestamp
+        // Handle synchronized unpause with jiffies timestamp
         if jiffies == 0 {
             // Immediate unpause - no synchronization needed
             os_log(.info, log: logger, "▶️ Immediate unpause (jiffies=0) - starting playback now")
@@ -497,8 +479,6 @@ class SlimProtoCommandHandler: ObservableObject {
                 coordinator.startAtJiffies(startAtJiffies)
 
                 isPausedByLockScreen = false
-
-                os_log(.debug, log: logger, "✅ Synchronized start initiated via coordinator")
             } else {
                 // Fallback if coordinator not available
                 os_log(.error, log: logger, "❌ Cannot access coordinator for synchronized start - falling back to immediate resume")

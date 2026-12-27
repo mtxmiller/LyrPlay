@@ -107,14 +107,12 @@ class NowPlayingManager: ObservableObject {
         #if os(tvOS)
         registerIdleTimerObservers()
         #endif
-        //os_log(.info, log: logger, "Enhanced NowPlayingManager initialized with server time support")
     }
     
     // MARK: - Server Time Integration
     
     func setAudioManager(_ audioManager: AudioManager) {
         self.audioManager = audioManager
-        //os_log(.info, log: logger, "✅ Audio manager connected for fallback timing")
     }
     
     // MARK: - Update Timer Management
@@ -124,8 +122,6 @@ class NowPlayingManager: ObservableObject {
         updateTimer = Timer.scheduledTimer(withTimeInterval: updateInterval, repeats: true) { [weak self] _ in
             self?.updateNowPlayingTime()
         }
-        
-        //os_log(.debug, log: logger, "🔄 Now playing update timer started")
     }
     
     private func stopUpdateTimer() {
@@ -167,8 +163,8 @@ class NowPlayingManager: ObservableObject {
             lastLockScreenLogTime = Date()
         }
 
-        // REMOVED: Server-time based track end detection - now using BASS_SYNC_END exclusively
-        // The duplicate detection was causing spurious STMd signals during track transitions
+        // No server-time based track end detection here: BASS_SYNC_END does it.
+        // A second detection caused spurious STMd signals during track transitions
 
         // Log time source changes
         let newUsingServerTime = (timeSource == .serverTime)
@@ -228,7 +224,6 @@ class NowPlayingManager: ObservableObject {
         }
         
         // Only fall back to audio player if we have NO SlimProto time at all
-        // FIXED: Use dedicated fallback method since AudioManager.getCurrentTime() is deprecated
         if let audioManager = audioManager {
             let audioTime = audioManager.getAudioPlayerTimeForFallback()  // Fallback only
             let isPlaying = audioManager.getPlayerState() == "Playing"
@@ -511,8 +506,6 @@ class NowPlayingManager: ObservableObject {
     
     // MARK: - Simplified SlimProto Integration
     func updateFromSlimProto(currentTime: Double, duration: Double = 0.0, isPlaying: Bool) {
-        // This replaces the complex ServerTimeSynchronizer integration
-
         // CRITICAL FIX: Reset lastKnownServerTime to 0 when playback stops (matches squeezelite behavior)
         // Too spammy - uncomment only for debugging SlimProto updates
         // os_log(.info, log: logger, "🔍 updateFromSlimProto called: time=%.2f, duration=%.2f, playing=%{public}s, lastKnown=%.2f",

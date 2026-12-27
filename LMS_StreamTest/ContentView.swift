@@ -1,5 +1,4 @@
 // File: ContentView.swift
-// Enhanced with Material skin settings integration
 import SwiftUI
 import WebKit
 import os.log
@@ -10,7 +9,7 @@ import SafariServices  // iOS-only; absent on tvOS (which has no in-app browser)
 
 struct ContentView: View {
     @StateObject private var settings = SettingsManager.shared
-    @StateObject private var audioManager: AudioManager  // ← FIXED: Remove .shared here
+    @StateObject private var audioManager: AudioManager
     @StateObject private var slimProtoCoordinator: SlimProtoCoordinator
     @State private var isLoading = true
     @State private var loadError: String?
@@ -56,7 +55,7 @@ struct ContentView: View {
     init() {
         os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"), "ContentView initializing with Material Settings Integration")
 
-        // ✅ FIXED: Use the same singleton instance for EVERYTHING
+        // Use the same singleton instance for EVERYTHING
         let audioMgr = AudioManager.shared
         self._audioManager = StateObject(wrappedValue: audioMgr)
 
@@ -72,8 +71,6 @@ struct ContentView: View {
             audioMgr.slimClient = coordinator
         }
         self._slimProtoCoordinator = StateObject(wrappedValue: coordinator)
-
-        os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"), "✅ FIXED: Single AudioManager and SlimProtoCoordinator instances shared")
     }
     
     var body: some View {
@@ -116,7 +113,6 @@ struct ContentView: View {
                 connectToLMS()
             }
         }
-        // ADD THE .sheet MODIFIER HERE (after .onReceive):
         .sheet(isPresented: $showingSettings, onDismiss: {
             // Reset error states when dismissing settings
             leaveCantConnectScreen()
@@ -132,7 +128,7 @@ struct ContentView: View {
                 return
             }
 
-            // IMPROVED: Force update server settings and reconnect if ANY server setting changed
+            // Force update server settings and reconnect if ANY server setting changed
             let currentHost = settings.activeServerHost
             let currentSlimPort = settings.activeServerSlimProtoPort
 
@@ -473,18 +469,15 @@ struct ContentView: View {
         .onReceive(settings.$shouldReloadWebView) { shouldReload in
             print("🔄 shouldReloadWebView changed to: \(shouldReload)")
             if shouldReload {
-                print("🔄 Attempting to reload WebView...")
                 // Reset the trigger
                 settings.shouldReloadWebView = false
                 
                 // Force WebView reload by updating the URL with a new timestamp
                 if let webView = webView, let newURL = URL(string: materialWebURL) {
-                    print("🔄 WebView found, reloading...")
                     webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
                     // This load is for the current server and login: updateUIView must
                     // not follow it with a cached one (a login read after unlock).
                     (webView.navigationDelegate as? WebView.Coordinator)?.requestedTarget = MaterialURL.target(of: newURL)
-                    print("🔄 WebView reload requested")
                 } else {
                     print("❌ WebView is nil!")
                 }
@@ -728,7 +721,7 @@ struct ContentView: View {
         // Add player parameter to show only LyrPlay when iOS Player Focus is enabled
         let playerName = settings.iOSPlayerFocus ? MaterialURL.queryValue(getLyrPlayPlayerName()) : ""
 
-        // REMOVED: Cache busting timestamp - let browser cache Material skin static assets
+        // No cache busting timestamp: let the browser cache Material skin static assets
         // Material skin handles data freshness via its own API calls
 
         // Material topPad: Material's own parameter for apps that draw under the status
@@ -1266,7 +1259,6 @@ struct WebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = UIColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1.0)
         webView.isOpaque = false
         
-        // ADD THESE CRITICAL LINES:
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
         

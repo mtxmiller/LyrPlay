@@ -113,10 +113,6 @@ final class PlaybackSessionController {
         registerForSystemNotificationsIfNeeded()
     }
 
-    // REMOVED: Manual AVAudioSession management - BASS handles automatically
-    // ensureActive() and deactivateIfNeeded() no longer needed
-    // BASS auto-manages iOS audio session activation/deactivation
-
     func refreshRemoteCommandCenter() {
         workQueue.async { [weak self] in
             guard let self = self else { return }

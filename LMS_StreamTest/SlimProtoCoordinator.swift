@@ -44,9 +44,9 @@ class SlimProtoCoordinator: ObservableObject {
     private let commandHandler: SlimProtoCommandHandler
     let connectionManager: SlimProtoConnectionManager
     private let audioManager: AudioManager
-    private let simpleTimeTracker: SimpleTimeTracker // NEW: Material-style time tracking
+    private let simpleTimeTracker: SimpleTimeTracker // Material-style time tracking
     #if os(iOS)
-    private weak var webView: WKWebView? // NEW: WebView for Material UI refresh
+    private weak var webView: WKWebView? // WebView for Material UI refresh
     #endif
     
     // MARK: - Dependencies
@@ -54,7 +54,7 @@ class SlimProtoCoordinator: ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "SlimProtoCoordinator")
     
     
-    // MARK: - Settings Tracking (ADD THESE LINES)
+    // MARK: - Settings Tracking
     private(set) var lastKnownHost: String = ""
     private(set) var lastKnownPort: UInt16 = 3483
     private var playbackHeartbeatTimer: Timer?
@@ -744,7 +744,7 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Player Synchronization (Multi-room Audio)
     private var jiffiesEpoch: TimeInterval = 0  // Offset between server time and local jiffies
     private var jiffiesOffsetList: [TimeInterval] = []  // Track drift for corrections (max 8 entries)
-    private var syncGroupID: String?  // 10-digit sync group ID from serv packet (PHASE 5)
+    private var syncGroupID: String?  // 10-digit sync group ID from serv packet
 
     /// Guards the two values below (read from URLSession threads).
     private let sessionLock = NSRecursiveLock()
@@ -794,7 +794,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// Asks LMS to stream a song again after a superseded request took its
     /// stream. Main thread only.
     private lazy var streamRerequest = makeStreamRerequest()
-    /// Address → LMS uuid, kept across launches (bd 92bz.3). Nothing reads it yet.
+    /// Address → LMS uuid, kept across launches (bd 92bz.3).
     let serverIdentityStore = ServerIdentityStore()
     /// What the probe of a connection found: see `verifiedServerIdentity`.
     struct ConnectionIdentity: Equatable {
@@ -1046,7 +1046,7 @@ class SlimProtoCoordinator: ObservableObject {
         self.client = SlimProtoClient()
         self.commandHandler = SlimProtoCommandHandler()
         self.connectionManager = SlimProtoConnectionManager()
-        self.simpleTimeTracker = SimpleTimeTracker() // NEW: Initialize Material-style tracker
+        self.simpleTimeTracker = SimpleTimeTracker()
         self.syncController = SyncController(audioManager: audioManager)
 
         setupDelegation()
@@ -1354,7 +1354,7 @@ class SlimProtoCoordinator: ObservableObject {
         stopPlaybackHeartbeat()
 
         // Only during active playback, send STMt every second like squeezelite
-        // NOTE: Position saving moved to NowPlayingManager.updateNowPlayingTime() (LMS_StreamTest-6lb)
+        // NOTE: Position saving is in NowPlayingManager.updateNowPlayingTime() (LMS_StreamTest-6lb)
         // NowPlayingManager's timer never stops, so position is saved even when disconnected
         //
         // Scheduled on RunLoop.main in .common mode (NOT Timer.scheduledTimer which uses
@@ -1649,8 +1649,6 @@ class SlimProtoCoordinator: ObservableObject {
         return index
     }
 
-    /// Perform playlist jump recovery with context-aware play/pause behavior
-    /// - Parameter shouldPlay: If true, starts playing after jump (noplay=0). If false, stays paused (noplay=1)
     /// Clear the silent-recovery unmute latch and restore DSP gain, always on the main
     /// queue so the flag access is serialized with the arming and fallback timers (also on
     /// main). Safe no-op if the latch isn't armed. Call sites (didPauseStream/didStopStream)
@@ -2090,9 +2088,6 @@ class SlimProtoCoordinator: ObservableObject {
             }
         }
 
-        // NOTE: FLAC restriction removed - FLAC now uses legacy URL streaming (not push streams)
-        // which supports seeking via server-side transcoding. Playlist jump recovery works for all formats.
-
         // Check if we have recovery data (no time limit - like other music players).
         // Read as one unit: index, position and timestamp of ONE save for THIS
         // server (the store exposes no other server's), and what happens to it
@@ -2512,7 +2507,6 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Unified Recovery Handler (LMS_StreamTest-6lb)
 
     /// Handle pending recovery based on trigger type - called from slimProtoDidConnect()
-    /// This is the SINGLE entry point for all recovery scenarios, preventing conflicts
     func handlePendingRecovery() {
         let epoch = currentSessionEpoch   // the delayed starts below are dropped after Reset All Settings
         dropRecoveryTargetsOfAnotherServer()
@@ -3252,10 +3246,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         os_log(.info, log: logger, "🎵 Starting stream: %{public}s from %.2f with replayGain %.4f", format, startTime, replayGain)
 
         // Stop any existing playback and timers first
-        //audioManager.stop() - removed - testing faux gapless
         stopPlaybackHeartbeat()
-
-        // Track end detection now handled exclusively by BASS_SYNC_END callback
 
         if startTime > 0 {
             audioManager.playStreamAtPositionWithFormat(urlString: url, startTime: startTime, format: format, replayGain: replayGain)
@@ -4004,7 +3995,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }))
     }
 
-    // MARK: - Server identity (bd 92bz.3, part 1 of 4: recorded and logged, nothing decides from it)
+    // MARK: - Server identity (bd 92bz.3)
 
     /// The connection as it is now: what a probe reply and a stored identity
     /// are compared with. nil when Settings name another server than the
@@ -4485,7 +4476,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         os_log(.error, log: logger, "[BOUNDARY-DRIFT] ✅ STMs sent + time reset + metadata refresh scheduled - lock screen should update in 500ms")
     }
 
-    /// Send STMl (buffer loaded) status to server (PHASE 7.7)
+    /// Send STMl (buffer loaded) status to server
     /// This signals that buffer has reached threshold and player is ready for synchronized start
     func sendBufferLoaded() {
         os_log(.info, log: logger, "📊 Sending STMl (buffer loaded) to server")
@@ -4799,7 +4790,7 @@ extension SlimProtoCoordinator {
                 return
             }
 
-            // PHASE 1: Track jiffies epoch for player synchronization
+            // Track jiffies epoch for player synchronization
             // Get current local jiffies (milliseconds since app start)
             let currentJiffies = gettime_ms()
             // Update epoch tracking with server timestamp and local jiffies
@@ -4841,9 +4832,6 @@ extension SlimProtoCoordinator {
             } else {
                 shouldLog = true
             }
-
-            // NOTE: Position saving moved to NowPlayingManager.updateNowPlayingTime() (LMS_StreamTest-6lb)
-            // NowPlayingManager's timer never stops, so position is saved even when disconnected
 
             // UNIFIED RECOVERY: Sync track index from server when connected (LMS_StreamTest-6lb)
             // Stale-guarded: a poll response predating a gapless boundary must
@@ -5985,7 +5973,6 @@ extension SlimProtoCoordinator {
         return nil
     }
 
-    // SIMPLIFIED: parseTrackMetadata method using Material skin approach
     private func parseTrackMetadata(data: Data, seq: Int) {
         do {
             if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -6076,8 +6063,6 @@ extension SlimProtoCoordinator {
         os_log(.info, log: logger, "[BOUNDARY-DRIFT] ✅ METADATA APPLIED TO LOCK SCREEN - new track info should appear now")
         return true
     }
-    // MARK: - Helper Method to Determine Source Type
-    // Add to SlimProtoConnectionManagerDelegate extension
     func connectionManagerShouldStorePosition() {
         os_log(.info, log: logger, "🔒 Connection lost - storing current position for recovery")
         
@@ -6099,7 +6084,6 @@ extension SlimProtoCoordinator {
 
     // MARK: - Volume Control
     func setPlayerVolume(_ volume: Float) {
-        // REMOVED: Noisy volume logs - os_log(.debug, log: logger, "🔊 Setting player volume: %.2f", volume)
         audioManager.setVolume(volume)
     }
 

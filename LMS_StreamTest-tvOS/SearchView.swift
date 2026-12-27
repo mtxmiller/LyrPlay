@@ -3,14 +3,9 @@ import os.log
 
 /// Search tab root (98q.8).
 ///
-/// Per locked execution plan:
-/// - D1=A: per-domain JSON-RPC fan-out (artists/albums/tracks/playlists), reuses
+/// - Per-domain JSON-RPC fan-out (artists/albums/tracks/playlists), reuses
 ///   98q.9 parsers (Artist.parseLoop / Album.parseLoop / Playlist.parseLoop /
 ///   PlaylistTrack.parseLoop). Mirrors lms-material/search-field.js:182-192.
-/// - D2=C: starts with SwiftUI .searchable as a hardware smoke test for Siri
-///   Remote dictation. If hardware verification shows .searchable does NOT fire
-///   dictation on tvOS 26, swap to UISearchController + UIViewControllerRepresentable
-///   in a follow-up commit.
 /// - D3=A: sectioned single screen (Artists / Albums / Tracks / Playlists).
 ///   Empty sections suppressed. Matches Material UI + tvOS Music app shape.
 /// - D4=A: artist tap → ArtistDetailView via .fullScreenCover wrapping a

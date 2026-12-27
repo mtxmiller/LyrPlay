@@ -1,5 +1,4 @@
 // File: SettingsManager.swift
-// UPDATED: Native FLAC support with StreamingKit
 import Foundation
 import Combine
 import Network
@@ -273,7 +272,7 @@ class SettingsManager: ObservableObject {
         static let maxSampleRate = "MaxSampleRate"
         static let customFormatCodes = "CustomFormatCodes"
         static let iOSPlayerFocus = "lyrplay_iOS_Player_Focus"
-        static let syncGroupID = "SyncGroupID"  // PHASE 5: Multi-room audio sync group
+        static let syncGroupID = "SyncGroupID"  // Multi-room audio sync group
         static let experimentalRateMatching = "ExperimentalRateMatching"
         static let hardwareVolumeButtonsEnabled = "HardwareVolumeButtonsEnabled"
         static let enabledLibraryShelves = "EnabledLibraryShelves"
@@ -281,7 +280,7 @@ class SettingsManager: ObservableObject {
         static let seenPluginShelfKeys = "SeenPluginShelfKeys"
     }
     
-    private let currentSettingsVersion = 3 // UPDATED: Increment for AudioFormat enum
+    private let currentSettingsVersion = 3 // 3: AudioFormat enum
 
     // MARK: - Platform-specific defaults
 
@@ -401,8 +400,6 @@ class SettingsManager: ObservableObject {
             playerName = Self.defaultPlayerName
         }
 
-        // UPDATED: Set FLAC-first priority order with StreamingKit
-        // REMOVED: preferredFormats initialization - capabilities hardcoded
         saveSettings()
     }
     
@@ -930,7 +927,7 @@ class SettingsManager: ObservableObject {
         os_log(.info, log: logger, "Settings saved successfully")
     }
 
-    // MARK: - PHASE 5: Sync Group Persistence
+    // MARK: - Sync Group Persistence
 
     /// Save sync group ID (10 ASCII digits from the serv packet) for reconnection persistence
     func saveSyncGroupID(_ syncGroupID: String) {
@@ -1371,8 +1368,6 @@ class SettingsManager: ObservableObject {
         playerMACAddress.uppercased()
     }
     
-    // REMOVED: Legacy capabilities string building - now hardcoded in SlimProtoClient
-
     /// LMS ends the names it sends with a NUL; older versions stored it.
     static func cleanPlayerName(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))

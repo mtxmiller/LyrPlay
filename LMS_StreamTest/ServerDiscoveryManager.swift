@@ -397,7 +397,7 @@ class ServerDiscoveryManager: ObservableObject {
                     os_log(.debug, log: logger, "📡 Found JSON port: %{public}s", portString)
                 }
             default:
-                os_log(.debug, log: logger, "📡 Unknown tag: %{public}s", tag)
+                break
             }
             
             offset += length

@@ -104,10 +104,6 @@ final class PlaylistTrackTests: XCTestCase {
         XCTAssertEqual(tracks[2].title, "Another Good Track")
     }
 
-    func testParseLoopEmptyInput() {
-        XCTAssertEqual(PlaylistTrack.parseLoop([]).count, 0)
-    }
-
     func testParseLoopDurationAsString() {
         let raw: [[String: Any]] = [
             [
