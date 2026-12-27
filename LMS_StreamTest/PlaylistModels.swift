@@ -1209,3 +1209,32 @@ extension Genre {
     }
 }
 
+// MARK: - Playing a saved playlist from one of its songs
+
+extension SlimProtoCoordinator {
+    /// Replaces `player`'s queue with a saved playlist and starts at `index`
+    /// of the whole playlist. (`playlistcontrol` leaves out what the player's
+    /// virtual library hides, which moves every later song.)
+    ///
+    /// With shuffle on, `loadtracks` starts at that place of the shuffled
+    /// queue: some other song. LMS's own menus load the list with a command
+    /// that starts the chosen song and shuffles the rest. It takes LMS several
+    /// times as long, and the queue has no playlist name, so only then.
+    ///
+    /// The completion gets the load's answer, empty if it failed.
+    func playSavedPlaylist(id: String, at index: Int, player: String, completion: @escaping ([String: Any]) -> Void = { _ in }) {
+        let server = SettingsManager.shared.serverToken
+        func command(_ words: [Any]) -> [String: Any] {
+            ["id": 1, "method": "slim.request", "params": [player, words]]
+        }
+        sendJSONRPCCommandDirect(command(["playlist", "shuffle", "?"])) { [weak self] response in
+            // The id means another playlist on another server.
+            guard let self = self, server == SettingsManager.shared.serverToken else { return completion([:]) }
+            let shuffle = (response["result"] as? [String: Any])?["_shuffle"].map { "\($0)" } ?? "0"
+            let load: [Any] = shuffle == "0"
+                ? ["playlist", "loadtracks", "playlist.id=\(id)", "", "", index]
+                : ["browselibrary", "playlist", "playall", "mode:playlistTracks", "playlist_id:\(id)", "library_id:-1", "playIndex:\(index)"]
+            _ = self.sendJSONRPCCommandDirect(command(load), timeout: 30, completion: completion)
+        }
+    }
+}

@@ -672,16 +672,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         let playerID = SettingsManager.shared.playerMACAddress
 
-        // Not playlistcontrol: that leaves out what the player's virtual library
-        // hides, and trackIndex is a place in the whole playlist.
         if let numericId = playlist.originalNumericId {
-            let loadCommand: [String: Any] = [
-                "id": 1,
-                "method": "slim.request",
-                "params": [playerID, ["playlist", "loadtracks", "playlist.id=\(numericId)", "", "", trackIndex]]
-            ]
-
-            coordinator.sendJSONRPCCommandDirect(loadCommand) { [weak self] loadResponse in
+            coordinator.playSavedPlaylist(id: String(numericId), at: trackIndex, player: playerID) { [weak self] loadResponse in
                 guard let self = self else { return }
 
                 DispatchQueue.main.async {
