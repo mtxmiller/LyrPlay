@@ -6619,7 +6619,11 @@ extension SlimProtoCoordinator {
         }
         if open != nil { pausedPlace?.leaving = false }   // first: what does LMS play now
         os_log(.default, log: logger, "🔖 LMS %{public}s while our paused place is kept - held", open == nil ? "stopped" : "started a stream")
-        if open != nil, pausedPlace?.stopConfirmed == true { lookIntoHeldStream() }
+        if open == nil {
+            proceedFromPausedPlace()   // what was pressed while that stream was looked into
+        } else if pausedPlace?.stopConfirmed == true {
+            lookIntoHeldStream()
+        }
         return true
     }
 

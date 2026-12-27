@@ -602,6 +602,22 @@ final class OfflineRecoveryTests: XCTestCase {
         XCTAssertEqual(audibleJumps, [], "went back to the paused song")
     }
 
+    /// The answer to our stop overtook LMS's restart: its late 's' and 'q' do not lose Next.
+    func testALateRestartDoesNotLoseNext() throws {
+        lmsStopped = true
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 2), "a paused listener heard music")
+        let answers = holdAnswers { $0.range(of: #""status",\d"#, options: .regularExpression) != nil }
+        coordinator.sendLockScreenCommand("next")
+        pass(0.2)
+        let late = try lmsStartsTheQueueAgain()
+        defer { late.stop() }
+        coordinator.didStopStream()
+        answers.signal()
+        XCTAssertTrue(runMain(upTo: 5) { !self.audibleJumps.isEmpty }, "Next was lost")
+        try theNextSongIsHeard()
+    }
+
     /// LMS's web side is silent: Next can't be carried out, Play still plays.
     func testPlayAfterANextWithoutAnAnswer() throws {
         lmsStopped = true
