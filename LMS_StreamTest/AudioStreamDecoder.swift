@@ -443,10 +443,10 @@ class AudioStreamDecoder {
     /// Decoder loop checks this and discards data instead of pushing to BASS.
     /// Note: effect is delayed by the BASS push-queue depth (currently ~30s headroom
     /// for cellular resilience). Server-side skipAhead corrections will be slow to
-    /// take effect — this is the trade-off documented in the sync drift plan.
+    /// take effect.
     private var skipAheadBytesRemaining: Int = 0
 
-    // MARK: - PauseForInterval for sync correction (Fix 2 in sync drift plan)
+    // MARK: - PauseForInterval for sync correction
 
     /// Pending BASS_ChannelStart work item for sync-correction pauseForInterval.
     /// Cancelled when superseded by stop/flush/another pause/unpause/skipAhead/free.
@@ -563,7 +563,7 @@ class AudioStreamDecoder {
         syncStartMonitorTimer = nil
     }
 
-    // MARK: - PauseForInterval for Multi-Room Audio (Fix 2 in sync drift plan)
+    // MARK: - PauseForInterval for Multi-Room Audio
 
     /// Pause the push stream for `duration` seconds, then resume.
     /// Server uses this (strm 'p' with non-zero interval) to slow down a player that's
@@ -2537,7 +2537,6 @@ class AudioStreamDecoder {
                playbackBuffered / 1024, queuedAmount / 1024, totalBuffered / 1024)
 
         // CRITICAL: Remove all OLD boundary syncs that have now fired
-        // Only keep syncs for future boundaries (prevents stale callbacks)
         // Note: BASS_ChannelRemoveSync is safe to call even if sync already auto-removed
         let syncCount = trackBoundarySyncs.count
         for sync in trackBoundarySyncs {
@@ -2546,7 +2545,7 @@ class AudioStreamDecoder {
         trackBoundarySyncs.removeAll()
         os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🧹 Cleared %d old boundary sync(s)", syncCount)
 
-        // trackStartPosition is already set to boundary position in startDecodingFromURL()
+        // trackStartPosition is already set to boundary position by the decode loop
         // Don't update it here - it's already correct!
         // The boundary position IS the track start position
 
@@ -2891,7 +2890,7 @@ protocol AudioStreamDecoderDelegate: AnyObject {
     /// This allows coordinator to send STMs notification to server
     func audioStreamDecoderDidStartDeferredTrack(_ decoder: AudioStreamDecoder)
 
-    /// Called when buffer reaches ready threshold (PHASE 7.7)
+    /// Called when buffer reaches ready threshold
     /// This allows coordinator to send STMl notification to server for sync readiness
     func audioStreamDecoderBufferReady(_ decoder: AudioStreamDecoder)
 

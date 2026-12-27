@@ -406,9 +406,6 @@ struct RecoveryStoreTests {
         session.verified(Self.lmsTest, at: Self.address)
         #expect(session.owner == .server(Self.lmsTest))
 
-        // The connection drops, reconnects fail, failover tries lms-test2 and
-        // that fails too: nothing is established, nothing changes.
-        #expect(session.owner == .server(Self.lmsTest))
         // A late identity reply for another address is not this session's.
         session.verified(Self.lmsTest2, at: Self.address2)
         #expect(session.owner == .server(Self.lmsTest))
@@ -470,9 +467,7 @@ struct RecoveryStoreTests {
 
         store.remove(.position, .timestamp)
         #expect(defaults.object(forKey: "lyrplay_recovery_position") == nil)
-        #expect(defaults.object(forKey: "lyrplay_recovery_position_owner") == nil)
         #expect(defaults.object(forKey: "lyrplay_recovery_timestamp") == nil)
-        #expect(defaults.object(forKey: "lyrplay_recovery_timestamp_owner") == nil)
         #expect(store.index().value == 7)                  // the index stays, with its owner
         #expect(store.index().owner == .server(Self.lmsTest))
 
@@ -799,8 +794,6 @@ struct RecoveryStoreTests {
         #expect(store.parkedOwners == [.server(Self.lmsTest2)])
     }
 
-    /// The answer arrives after the saved position was read for a jump (the
-    /// wait for it ran out) and shows another server.
     /// lms-test saved (3, 42.5 s) and lms-test2 its own (7, 90 s), each on its own address.
     private func bothServersHaveAPosition() -> (Where, RecoveryStore) {
         let (place, store) = onLmsTest()

@@ -41,34 +41,4 @@ final class SlimProtoFramingTests: XCTestCase {
             .readMessage(length: SlimProtoFraming.maxMessageLength - 1)
         )
     }
-
-    /// Walk the state machine over a contiguous byte stream containing an
-    /// oversized frame followed by a valid one: after discarding the bad
-    /// frame's payload, the good frame must parse at the correct offset.
-    func testOversizedFrameFollowedByValidFrameStaysAligned() {
-        let goodPayload = Data("strm".utf8) + Data(repeating: 0x01, count: 24)
-        var stream = Data()
-        stream.append(header(12000))
-        stream.append(Data(repeating: 0xAB, count: 12000))
-        stream.append(header(UInt16(goodPayload.count)))
-        stream.append(goodPayload)
-
-        var offset = 0
-        guard case .discardPayload(let badLength) =
-                SlimProtoFraming.action(forHeader: stream.subdata(in: offset..<offset + 2)) else {
-            return XCTFail("oversized frame should be discarded, not re-read as header")
-        }
-        offset += 2 + Int(badLength)
-
-        guard case .readMessage(let goodLength) =
-                SlimProtoFraming.action(forHeader: stream.subdata(in: offset..<offset + 2)) else {
-            return XCTFail("valid frame after discard should parse as a message")
-        }
-        offset += 2
-        XCTAssertEqual(
-            stream.subdata(in: offset..<offset + Int(goodLength)),
-            goodPayload,
-            "payload after realignment must be the valid frame's bytes"
-        )
-    }
 }

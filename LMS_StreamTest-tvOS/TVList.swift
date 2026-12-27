@@ -45,8 +45,7 @@ struct TVList<Content: View>: View {
 
 extension View {
     /// Row treatment for rows inside a `TVList`. The single, named hook for
-    /// list-row styling — replaces the scattered `.listRowBackground(Color.clear)`
-    /// calls so any future row tuning lives in one place.
+    /// list-row styling, so any future row tuning lives in one place.
     func tvListRow() -> some View {
         listRowBackground(Color.tvListRowBackground)
     }

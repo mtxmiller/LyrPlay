@@ -16,9 +16,6 @@ struct StrmRequestLogTests {
             + "body: s3cret\r\n"
         let summary = SlimProtoCommandHandler.strmRequestSummary(request)
         #expect(summary == "GET /stream.mp3?player=…&token=… [headers: Authorization, Cookie, Icy-MetaData]")
-        #expect(!summary.contains("s3cret"))
-        #expect(!summary.contains("c3F1"))
-        #expect(!summary.contains("aa:bb"))
     }
 
     @Test func summaryOfARequestLineAlone() {

@@ -1,5 +1,4 @@
 // File: SlimProtoConnectionManager.swift
-// Phase 2: Enhanced background handling with network monitoring and smart reconnection
 import Foundation
 import UIKit
 import Network
@@ -163,7 +162,6 @@ class SlimProtoConnectionManager {
     init() {
         setupBackgroundObservers()
         startNetworkMonitoring()
-        os_log(.info, log: logger, "Enhanced SlimProtoConnectionManager initialized")
     }
     
     // MARK: - Network Monitoring
@@ -287,7 +285,6 @@ class SlimProtoConnectionManager {
             object: nil
         )
         
-        os_log(.info, log: logger, "✅ Enhanced background observers configured")
     }
     
     @objc private func appDidEnterBackground() {
@@ -308,8 +305,6 @@ class SlimProtoConnectionManager {
         
         // Notify delegate
         delegate?.connectionManagerDidEnterBackground()
-        
-        os_log(.info, log: logger, "📱 Background transition complete")
     }
     
     @objc private func appWillEnterForeground() {
@@ -333,8 +328,6 @@ class SlimProtoConnectionManager {
         
         // Notify delegate
         delegate?.connectionManagerDidEnterForeground()
-        
-        os_log(.info, log: logger, "📱 Foreground transition complete")
     }
     
     @objc private func appDidBecomeActive() {
@@ -389,8 +382,6 @@ class SlimProtoConnectionManager {
     }
     
     private func prepareForBackgroundSuspension() {
-        os_log(.info, log: logger, "📱 Background task expiring - preparing for suspension (keeping connection if audio playing)")
-
         // DON'T force disconnect for audio apps - iOS gives extended background time for audio playback
         // Only stop health monitoring to reduce background activity
         stopHealthMonitoring()

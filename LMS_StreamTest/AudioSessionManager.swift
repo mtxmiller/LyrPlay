@@ -1,5 +1,4 @@
 // File: AudioSessionManager.swift
-// Enhanced with interruption handling integration
 import Foundation
 import AVFoundation
 import UIKit

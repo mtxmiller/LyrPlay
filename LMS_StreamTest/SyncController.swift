@@ -27,7 +27,7 @@
 //   3. STMs send (track started — SlimProtoCoordinator.sendTrackStarted)
 //   4. Reconnect / recovery (SlimProtoCoordinator.slimProtoDidConnect)
 //   5. Server pause (didPauseStream)
-//   6. Manual stop / disconnect
+//   6. Synchronized start (SlimProtoCoordinator.startAtJiffies)
 
 import Foundation
 import os.log

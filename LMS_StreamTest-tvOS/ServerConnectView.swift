@@ -7,7 +7,7 @@ struct ServerConnectView: View {
     /// `settings.markAsConfigured()` so RootView swaps to ContentView.
     /// When non-nil, writes the host and calls `onComplete()` instead — the
     /// caller is responsible for tearing down + rebuilding the existing
-    /// SlimProtoCoordinator. (E1 + E6 from /plan-eng-review 2026-05-07.)
+    /// SlimProtoCoordinator.
     var onComplete: (() -> Void)? = nil
 
     @StateObject private var discovery = ServerDiscoveryManager()

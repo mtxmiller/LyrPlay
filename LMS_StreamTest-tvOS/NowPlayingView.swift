@@ -50,9 +50,7 @@ struct NowPlayingView: View {
             .padding(.vertical, 60)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        // Top-right cluster: reconnect badge when offline. Settings used to
-        // live here (53n D5) but moved to a dedicated tab (Elissen #1 round 1
-        // — superseded design doc 20260515-053612).
+        // Top-right cluster: reconnect badge when offline.
         .overlay(alignment: .topTrailing) {
             if !isConnected {
                 reconnectBadge
@@ -241,10 +239,6 @@ struct NowPlayingView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(.tertiary)
-
-            // Stream info (FLAC / kHz / bit / kbps) moved out of trackHeader and
-            // into playbackPanel — sits as a small caption directly above the
-            // timer bar, matching Material's layout (Elissen #2 round 1).
         }
         .padding(.horizontal, 24)
     }

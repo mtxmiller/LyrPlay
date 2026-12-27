@@ -212,8 +212,8 @@ struct VisualizerView: View {
 
 // MARK: - MTKView wrapper
 
-/// Private UIViewRepresentable that owns the MTKView + VisualizerRenderer. Was
-/// the entire file pre-step-5; now a child of the outer SwiftUI VisualizerView.
+/// Private UIViewRepresentable that owns the MTKView + VisualizerRenderer,
+/// a child of the outer SwiftUI VisualizerView.
 private struct VisualizerMTKView: UIViewRepresentable {
 
     let accentColor: SIMD3<Float>

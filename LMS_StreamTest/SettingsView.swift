@@ -1,4 +1,3 @@
-// File: SettingsViews.swift
 import SwiftUI
 import os.log
 import OSLog
@@ -596,10 +595,7 @@ struct SettingsView: View {
         }
     }
     
-    // REMOVED: formatsSummary - no longer used since capabilities are hardcoded
-    
     private func clearMaterialCache() {
-        print("🗑️ Starting cache clear...")
         isClearingCache = true
         
         let websiteDataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -607,12 +603,10 @@ struct SettingsView: View {
         
         WKWebsiteDataStore.default().removeData(ofTypes: websiteDataTypes, modifiedSince: date) {
             DispatchQueue.main.async {
-                print("🗑️ Cache cleared, setting reload trigger...")
                 self.isClearingCache = false
                 
                 // Trigger WebView reload
                 self.settings.shouldReloadWebView = true
-                print("🗑️ shouldReloadWebView set to true")
                 
                 // Dismiss settings - WebView will reload when we return
                 self.presentationMode.wrappedValue.dismiss()
@@ -1232,8 +1226,6 @@ struct PlayerConfigView: View {
         presentationMode.wrappedValue.dismiss()
     }
 }
-
-// REMOVED: Legacy AudioConfigView - capabilities are now hardcoded in SlimProtoClient
 
 // MARK: - Advanced Configuration View
 struct AdvancedConfigView: View {

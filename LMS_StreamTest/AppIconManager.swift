@@ -2,7 +2,6 @@
 //  AppIconManager.swift
 //  LyrPlay
 //
-//  Created by Claude Code on 12/11/25.
 //  Manages alternate app icon switching with IAP validation
 //
 

@@ -8,7 +8,7 @@ import os.log
 /// `playlistcontrol cmd:load`, artists drill into `ArtistDetailView`,
 /// favorites/radios play via `favorites playlist play`, playlists load via
 /// `playlistcontrol cmd:load playlist_id`, and plugin (`.jive`) items
-/// either drill into `JiveBrowseView` or play (see `JiveItem.dispatch`).
+/// either drill into `JiveBrowseView` or play (see `JiveDispatcher.decide`).
 ///
 /// Plugin sections also show the contributing plugin's server-provided icon
 /// as a badge next to the section title — so a "Popular Artists" shelf from
@@ -285,7 +285,6 @@ struct HomeExtraShelf: View {
     }
 
     /// Press-and-hold menu for a built-in album tile — Play all / Add all.
-    /// Replaces the old tap-to-play affordance (E1 revised: Select now drills).
     @ViewBuilder
     private func builtinAlbumContextMenu(for album: Album) -> some View {
         Button {

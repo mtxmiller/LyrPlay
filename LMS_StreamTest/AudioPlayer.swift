@@ -143,7 +143,7 @@ class AudioPlayer: NSObject, ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "AudioPlayer")
     private let settings = SettingsManager.shared
     
-    // MARK: - State Management (UPDATED with track end protection)
+    // MARK: - State Management
     private var lastReportedTime: Double = 0
     private var isIntentionallyPaused = false
     private var isIntentionallyStopped = false
@@ -156,7 +156,7 @@ class AudioPlayer: NSObject, ObservableObject {
     private var playbackState: PlaybackState = .stopped
     private var startAtMonitorTimer: Timer?
 
-    // PauseForInterval for sync correction (Fix 2 in sync drift plan)
+    // PauseForInterval for sync correction
     private var pendingResumeWorkItem: DispatchWorkItem?
     var hasPendingResume: Bool { pendingResumeWorkItem != nil }
     private var pauseGeneration: Int = 0
@@ -234,11 +234,8 @@ class AudioPlayer: NSObject, ObservableObject {
         // BASS_DEVICE_FREQ flag enables DAC to output at higher rates when content matches
         guard initOutputDevice() == BASS_OK else { return }
 
-        // REMOVED: Excessive 1MB verification window was potentially blocking transcoded streams
+        // No larger window: 1MB was potentially blocking transcoded streams
         // Use BASS defaults instead: VERIFY=16KB, VERIFY_NET=4KB (25% of VERIFY)
-        // let verifyBytes = DWORD(1024 * 1024)
-        // BASS_SetConfig(DWORD(BASS_CONFIG_VERIFY), verifyBytes)
-        // BASS_SetConfig(DWORD(BASS_CONFIG_VERIFY_NET), verifyBytes)
         os_log(.info, log: logger, "✅ Using BASS default verification (16KB local, 4KB network)")
 
         // BASS PLUGIN LOADING (per Ian@un4seen recommendation)
@@ -276,9 +273,6 @@ class AudioPlayer: NSObject, ObservableObject {
         // JSON-RPC, and every stream is proxied by LMS, so nothing needs the tags.
         BASS_SetConfig(DWORD(BASS_CONFIG_NET_META), 0)
 
-        // Network buffer configuration - optimized for both LAN and mobile streaming
-        //BASS_SetConfig(DWORD(BASS_CONFIG_NET_BUFFER), DWORD(10000))  // 10s buffer (balanced for LAN/cellular)
-        //os_log(.info, log: logger, "📡 Network buffer: 10s (balanced for LAN/mobile streaming)")
         #if DEBUG
         os_log(.info, log: logger, "✅ BASS configured with automatic iOS session management")
         os_log(.info, log: logger, "✅ CBass configured - Version: %08X", BASS_GetVersion())
@@ -429,7 +423,7 @@ class AudioPlayer: NSObject, ObservableObject {
         //                 DWORD(BASS_STREAM_AUTOFREE) |   // auto-free when stopped
          //                DWORD(BASS_SAMPLE_FLOAT) |      // use float samples (like squeezelite)
 
-        // FORMAT-SPECIFIC stream creation - CRITICAL FIX for Opus seeking
+        // FORMAT-SPECIFIC stream creation, for Opus seeking
         currentStream = createStreamForFormat(urlString: urlString, streamFlags: streamFlags)
 
         guard currentStream != 0 else {
@@ -721,7 +715,7 @@ class AudioPlayer: NSObject, ObservableObject {
     ///
     /// Replaces the previous BASS_ChannelSetPosition(currentPos + duration) approach
     /// which was a forward seek (i.e. skipAhead) — the OPPOSITE of what the server
-    /// wanted, making drift compound instead of converge (Bug 2 in sync drift plan).
+    /// wanted, making drift compound instead of converge.
     func playSilence(duration: TimeInterval) {
         guard currentStream != 0 else {
             os_log(.error, log: logger, "❌ playSilence() called with no active stream")
