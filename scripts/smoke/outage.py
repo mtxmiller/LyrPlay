@@ -839,8 +839,8 @@ def check_paused_place(oracle, idx, track_id, at, play=lambda oracle: press("pla
         raise CheckFailed(f"LMS on id {got}, expected the paused song: id {track_id}")
     if not app_log_count("the paused place waits for Play", since=back):
         raise CheckFailed("the app did not keep the paused place (app log)")
-    if app_log_count("Starting DIRECT stream", since=back):
-        raise CheckFailed("the app opened a stream before Play (app log)")
+    if stream_requests(back):
+        raise CheckFailed("the app opened a stream before Play (proxy)")
     pressed = time.time()
     play(oracle)
     oracle.wait_until_advancing(timeout=20)
@@ -883,7 +883,9 @@ def o45_paused_offline_forgotten_flap(oracle, album_id):
         fault("/outage?secs=2&after=drop")
         print("   … back, and dropped again for 2s", flush=True)
         deadline = time.time() + 45
-        while connected(oracle) and time.time() < deadline:   # LMS notices the reset
+        while connected(oracle):   # LMS notices the reset
+            if time.time() > deadline:
+                raise CheckFailed("LMS never noticed the 2s drop")
             time.sleep(0.2)
     check_paused_place(oracle, idx, track_id, at)
 

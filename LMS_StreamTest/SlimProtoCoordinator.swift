@@ -334,18 +334,24 @@ class SlimProtoCoordinator: ObservableObject {
         var stopSentOn: Date?
         var stopConfirmed = false
         /// Our silent move of the stopped LMS to the paused song is on its way.
-        var moving = false
-        /// Play: the jump to our place is being prepared.
+        var moving: UUID?
+        /// Play, Next or Previous: the jump is being prepared.
         var leaving = false
-        /// Next or Previous pressed here, for when LMS is on the paused song.
+        /// Next or Previous pressed here: from the paused song, once LMS is stopped.
         var skip: String?
-        var skipSent = false
     }
     private var pausedPlace: PausedPlace? {
         didSet { if pausedPlace == nil { heldStream = nil } }
     }
     /// The last strm 's' that came while a place is kept, not opened: running it opens it.
-    private var heldStream: (() -> Void)?
+    private var heldStream: (() -> Void)? {
+        didSet { heldStreamSerial += 1 }
+    }
+    /// An answer about one held stream says nothing about the next.
+    private var heldStreamSerial = 0
+    /// The last HELO went out while paused offline: a Play since then does not
+    /// make LMS's restart less of one.
+    private var reconnectedPausedOffline = false
     /// LMS's forgotten-player restart was muted (it would play the wrong place).
     private var lifeboatRestartMuted = false
     /// Downloaded copies of the queue (ride out network loss, phase 2).
@@ -2752,6 +2758,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
             client.discardHeldEvents()
         }
         reconnectTargetFromLifeboat = lifeboatUsed
+        reconnectedPausedOffline = lifeboatPausedLocally
         dropRecoveryTargetsOfAnotherServer()
         reconnectTarget = (reconnect && (outageHoldActive || lifeboatUsed)) ? Self.savedRecoveryTarget(
             hasTimestamp: true,
@@ -2849,7 +2856,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         followSavedCopiesServer()  // the saved copies exposed are this socket's server's from here on
         dropRecoveryTargetsOfAnotherServer()
         if pausedPlace != nil {   // LMS may have restarted, or loaded its queue, again
-            pausedPlace?.stopSentOn = nil
+            reconnectTarget = nil   // the place has it
             stopLMSForPausedPlace()
         }
         serverIdentityProbe.start()
@@ -6582,7 +6589,7 @@ extension SlimProtoCoordinator {
     /// - Returns: whether a place is kept now.
     private func keepPausedPlace() -> Bool {
         dropRecoveryTargetsOfAnotherServer()
-        guard lifeboatPausedLocally, lifeboatUsed || lifeboatActive, !lifeboatRestartMuted, !silentRecoveryOwnsMute,
+        guard lifeboatPausedLocally || reconnectedPausedOffline, lifeboatUsed || lifeboatActive, !lifeboatRestartMuted, !silentRecoveryOwnsMute,
               client.lastHeloWasReconnect, let target = reconnectTarget, let song = reconnectTargetTrack,
               let connected = lastConnectedAt, Date().timeIntervalSince(connected) < 3,
               lifeboatJumpConnection != connected, settings.loadSyncGroupID() == nil else { return false }
@@ -6616,7 +6623,7 @@ extension SlimProtoCoordinator {
         }
         pausedPlace?.stopSentOn = connected
         pausedPlace?.stopConfirmed = false
-        pausedPlace?.moving = false
+        pausedPlace?.moving = nil
         pausedPlace?.leaving = false
         let operation = beginRecoveryOperation()
         sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
@@ -6641,58 +6648,96 @@ extension SlimProtoCoordinator {
 
     /// LMS is stopped: do what was pressed on the phone meanwhile.
     private func proceedFromPausedPlace() {
-        guard let place = pausedPlace, place.stopConfirmed, !place.moving, !place.leaving, !place.skipSent else { return }
-        if !lifeboatPausedLocally {
+        guard let place = pausedPlace, place.stopConfirmed, place.moving == nil, !place.leaving else { return }
+        if let skip = place.skip {
+            pausedPlace?.leaving = true
+            skipFromPausedPlace(skip)
+        } else if !lifeboatPausedLocally {
             os_log(.default, log: logger, "🔖 Play - moving LMS to our place")
             pausedPlace?.leaving = true
             lifeboatJumpConnection = nil
             jumpLMSToLifeboatPosition()
-        } else if let skip = place.skip {
-            pausedPlace?.skipSent = true   // the stream it brings is opened (lookIntoHeldStream)
-            sendJSONRPCCommand(skip)
         }
+    }
+
+    /// `work`, if the same place is still kept on the same connection.
+    private func whilePausedPlaceIsKept(_ place: PausedPlace, on operation: RecoveryOperation, after delay: TimeInterval,
+                                        _ work: @escaping (SlimProtoCoordinator) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, self.pausedPlace?.token == place.token, self.stillOnItsConnection(operation) else { return }
+            work(self)
+        }
+    }
+
+    /// Next and Previous count from the paused song, wherever LMS is.
+    private func skipFromPausedPlace(_ skip: String) {
+        guard let place = pausedPlace else { return }
+        let operation = beginRecoveryOperation()
+        lookUpQueue(track: place.id, near: place.index) { [weak self] result, index in
+            guard let self = self, let now = self.pausedPlace, now.token == place.token, now.leaving, now.skip == skip,
+                  self.stillOnItsConnection(operation) else { return }
+            guard let result = result else {
+                self.whilePausedPlaceIsKept(place, on: operation, after: 2) {
+                    guard $0.pausedPlace?.skip == skip, $0.pausedPlace?.leaving == true else { return }
+                    $0.skipFromPausedPlace(skip)
+                }
+                return
+            }
+            os_log(.default, log: self.logger, "🔖 %{public}s - leaving the paused place", skip)
+            guard let index = index, let tracks = Self.playlistTracks(fromStatus: result), tracks > 0 else {
+                self.abandonLifeboat(stopLocal: true)   // no longer in the queue
+                self.sendJSONRPCCommand(skip)
+                return
+            }
+            self.dropPausedPlace(reason: "skipped")
+            let target = (index + (skip == "next" ? 1 : -1) + tracks) % tracks
+            self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [
+                self.settings.playerMACAddress, ["playlist", "jump", target, 1, 0]
+            ]]) { _ in }
+        }
+    }
+
+    /// From here on the phone plays what LMS starts.
+    private func dropPausedPlace(reason: String) {
+        pausedPlace = nil
+        lifeboatPausedLocally = false
+        endOutageHold(reason: reason)
+        stopStream(freeCopyAudio: true)
     }
 
     /// Put the stopped LMS on the paused song, without playing: Material shows
     /// it, and Play and Next there go from it.
     private func moveLMSToPausedSong(attempt: Int = 0) {
         guard let place = pausedPlace, place.stopConfirmed else { return }
-        guard lifeboatPausedLocally else { proceedFromPausedPlace(); return }  // Play looks the song up itself
+        guard lifeboatPausedLocally, place.skip == nil else { proceedFromPausedPlace(); return }  // these look the song up themselves
         let operation = beginRecoveryOperation()
+        let retry = { [weak self] in
+            guard attempt < 5 else { return }
+            self?.whilePausedPlaceIsKept(place, on: operation, after: 2) { $0.moveLMSToPausedSong(attempt: attempt + 1) }
+        }
         lookUpQueue(track: place.id, near: place.index) { [weak self] result, index in
-            guard let self = self, self.pausedPlace?.token == place.token, self.pausedPlace?.stopConfirmed == true,
-                  self.pausedPlace?.leaving == false, self.stillOnItsConnection(operation) else { return }
-            guard let result = result else {
-                self.proceedFromPausedPlace()
-                guard attempt < 5 else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                    guard let self = self, self.pausedPlace?.token == place.token, self.stillOnItsConnection(operation) else { return }
-                    self.moveLMSToPausedSong(attempt: attempt + 1)
-                }
-                return
-            }
+            guard let self = self, let now = self.pausedPlace, now.token == place.token, now.stopConfirmed,
+                  !now.leaving, now.moving == nil, self.stillOnItsConnection(operation) else { return }
+            guard self.lifeboatPausedLocally, self.heldStream == nil else { return }  // something newer decides
+            guard let result = result else { retry(); return }
             guard let index = index else {
                 os_log(.default, log: self.logger, "🔖 The paused song is no longer in LMS's queue - following the server")
-                let skip = self.pausedPlace?.skip
                 self.abandonLifeboat(stopLocal: true)
-                if let skip = skip { self.sendJSONRPCCommand(skip) }
                 return
             }
             self.pausedPlace?.index = index
             // On a player that is not stopped the move would play.
-            guard self.lifeboatPausedLocally, self.heldStream == nil, self.pausedPlace?.skipSent == false,
-                  result["mode"] as? String == "stop", Self.playlistIndex(fromStatus: result) != index else {
-                self.proceedFromPausedPlace()
-                return
-            }
-            self.pausedPlace?.moving = true
+            guard result["mode"] as? String == "stop", Self.playlistIndex(fromStatus: result) != index else { return }
+            let move = UUID()
+            self.pausedPlace?.moving = move
             self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [
                 self.settings.playerMACAddress, ["playlist", "jump", index, 1, 1]
-            ]]) { [weak self] _ in
+            ]]) { [weak self] response in
                 DispatchQueue.main.async {
-                    guard let self = self, self.pausedPlace?.token == place.token else { return }
-                    self.pausedPlace?.moving = false
+                    guard let self = self, self.pausedPlace?.moving == move else { return }
+                    self.pausedPlace?.moving = nil
                     self.proceedFromPausedPlace()
+                    if response["result"] == nil { retry() }
                 }
             }
         }
@@ -6705,43 +6750,47 @@ extension SlimProtoCoordinator {
         let status: [String: Any] = ["id": 1, "method": "slim.request",
                                      "params": [settings.playerMACAddress, ["status", "-", 1, "tags:"]]]
         let operation = beginRecoveryOperation()
+        let asked = heldStreamSerial
         sendJSONRPCCommandDirect(status, timeout: 2.0) { [weak self] response in
             DispatchQueue.main.async {
-                // A 'q' since then ended that stream.
                 guard let self = self, let now = self.pausedPlace, now.token == place.token, self.stillOnItsConnection(operation),
-                      let open = self.heldStream else { return }
-                let result = response["result"] as? [String: Any]
-                if let mode = result?["mode"] as? String, mode != "play" {
-                    self.heldStream = nil
+                      asked == self.heldStreamSerial, let open = self.heldStream else { return }
+                guard let result = response["result"] as? [String: Any], let mode = result["mode"] as? String else {
+                    self.whilePausedPlaceIsKept(place, on: operation, after: 1) {
+                        if asked == $0.heldStreamSerial { $0.lookIntoHeldStream() }
+                    }
                     return
                 }
-                if !now.skipSent, Self.startsPausedSong(id: now.id, index: now.index, position: self.getCurrentTimeForSaving(), status: result) {
+                if mode != "play" {
+                    self.heldStream = nil
+                    // Paused at once: its 'u' would find no stream here.
+                    if mode != "stop" { self.stopLMSForPausedPlace(retry: true) }
+                    return
+                }
+                if Self.startsPausedSong(id: now.id, index: now.index, reported: self.getCurrentAudioTime(), status: result) {
                     // Play in Material starts the stopped song at 0:00.
                     self.heldStream = nil
-                    guard self.lifeboatPausedLocally else { return }   // Play on the phone has it
+                    guard self.lifeboatPausedLocally, now.skip == nil else { return }   // the phone's buttons have it
                     os_log(.default, log: self.logger, "🔖 Play on LMS")
                     self.resumeOfflineFromPause()
                     self.proceedFromPausedPlace()
                     return
                 }
                 os_log(.default, log: self.logger, "🔖 LMS plays something else - leaving the paused place")
-                self.pausedPlace = nil
-                self.lifeboatPausedLocally = false
-                self.endOutageHold(reason: "LMS plays something else")
-                self.stopStream(freeCopyAudio: true)
+                self.dropPausedPlace(reason: "LMS plays something else")
                 open()
             }
         }
     }
 
-    /// LMS's time is where its stream starts plus the time the player reports,
-    /// and we still report our paused `position`: "from 0:00" reads as either.
-    static func startsPausedSong(id: String, index: Int, position: Double, status: [String: Any]?) -> Bool {
+    /// LMS's time is where its stream starts plus the time the player `reported`,
+    /// and we still report our paused audio: "from 0:00" reads as either.
+    static func startsPausedSong(id: String, index: Int, reported: Double, status: [String: Any]?) -> Bool {
         guard let status = status, status["sync_master"] == nil, status["sync_slaves"] == nil,
               playlistIndex(fromStatus: status) == index,
               let song = (status["playlist_loop"] as? [[String: Any]])?.first?["id"], "\(song)" == id else { return false }
         let time = (status["time"] as? NSNumber)?.doubleValue ?? 0
-        return time < 3 || abs(time - position) < 6   // LMS adds the seconds since our last report
+        return time < 3 || abs(time - reported) < 6   // LMS adds the seconds since our last report
     }
 
     /// How long a restart from LMS runs before `correctForgottenRestart` asks where it is.
@@ -7802,16 +7851,21 @@ extension SlimProtoCoordinator {
                 if command != "pause" && command != "stop" { pausedPlace = nil }  // plain offline playback from here
             } else if command == "next" || command == "previous" {
                 pausedPlace?.skip = command
+                pausedPlace?.leaving = false   // newer than a Play on its way
                 proceedFromPausedPlace()
                 return true
-            } else if command == "play" && !lifeboatPausedLocally {
-                return true  // pressed twice
+            } else if command == "play" && (!lifeboatPausedLocally || pausedPlace?.skip != nil) {
+                return true  // pressed twice, or the skip starts the music
             }
         }
         switch command {
         case "pause", "stop":
             pausedPlace?.leaving = false
             pausedPlace?.skip = nil
+            if heldStream != nil {   // LMS plays: this pause is newer
+                heldStream = nil
+                stopLMSForPausedPlace(retry: true)
+            }
             audioManager.pause()
             lifeboatPausedLocally = true
             lifeboatUsed = true
@@ -8199,7 +8253,8 @@ extension SlimProtoCoordinator {
         // played by its id, near the index we think it has.
         lookUpQueue(track: playedID, near: index ?? 0) { [weak self] result, place in
             guard let self = self, self.lifeboatUsed || self.lifeboatPausedLocally else { return }
-            if let place = self.pausedPlace, !place.leaving { return }  // paused again: LMS is stopped already
+            // Paused again (LMS is stopped already), or skipped.
+            if let place = self.pausedPlace, !place.leaving || place.skip != nil { return }
             // A pause pressed since the lookup started wins.
             let shouldPlay = shouldPlay && (self.userPauseIntent == nil || self.userPauseIntent == pauseBefore)
             guard self.streamConnectionEpoch == askedOn, self.lifeboat.server == owner, self.isCurrent(operation) else {
