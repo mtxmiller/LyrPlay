@@ -4,7 +4,11 @@
 // (bd LMS_StreamTest-92bz.3, parts 2 and 4 of 4).
 import Foundation
 import Testing
+#if os(tvOS)
 @testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
 
 @MainActor
 struct RecoveryStoreTests {
