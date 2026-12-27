@@ -119,7 +119,9 @@ final class PauseThenPlayTests: XCTestCase {
         coordinator.didStartDirectStream(url: "http://127.0.0.1:\(lms.web.port)/stream.wav", format: "WAV", startTime: 0,
                                          replayGain: 1, autostart: UInt8(ascii: "1"))
         lms.songStarted()
-        XCTAssertTrue(runMain(upTo: 10) { self.isPlaying }, "precondition: the song plays")
+        // STMs too: a pause between the first sound and the app's own report of it is sent twice.
+        XCTAssertTrue(runMain(upTo: 10) { self.isPlaying && self.lms.slim.count(of: "STMs") > 0 },
+                      "precondition: the song plays")
     }
 
     override func tearDown() {
