@@ -2,7 +2,7 @@ import Foundation
 
 /// Builds artwork URLs against the user's active LMS server.
 ///
-/// Centralizes the URL composition that QueueView, FavoritesView, AlbumListView, and
+/// Centralizes the URL composition that QueueView, FavoritesFolderView, AlbumListView, and
 /// PlaylistsView all need. URLs carry no credentials: `CachedAsyncImage` sends
 /// the server login as an Authorization header (bd 7e4, 8ch).
 enum LMSArtworkURL {

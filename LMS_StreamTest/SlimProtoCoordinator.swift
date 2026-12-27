@@ -1097,10 +1097,6 @@ class SlimProtoCoordinator: ObservableObject {
         audioManager.slimClient = self
     }
     
-    func setupAudioManagerIntegration() {
-        audioManager.setCommandHandler(commandHandler)
-    }
-    
     
     // MARK: - Audio Manager Integration Enhancement
     func setupNowPlayingManagerIntegration() {
@@ -1446,37 +1442,6 @@ class SlimProtoCoordinator: ObservableObject {
     /// When the current SlimProto connection was established (nil before the first).
     var connectedAt: Date? { lastConnectedAt }
 
-    var streamState: String {
-        return commandHandler.streamState
-    }
-    
-    var networkStatus: String {
-        return connectionManager.networkStatus.displayName
-    }
-    
-    var connectionSummary: String {
-        return connectionManager.connectionSummary
-    }
-    
-    var isInBackground: Bool {
-        return connectionManager.isInBackground
-    }
-    
-    var backgroundTimeRemaining: TimeInterval {
-        return connectionManager.backgroundTimeRemaining
-    }
-    
-    // MARK: - Server Time Debug Info
-    var serverTimeStatus: String {
-        return "Simplified SlimProto Time Tracking"
-    }
-    
-    var timeSourceInfo: String {
-        return audioManager.getTimeSourceInfo()
-    }
-    
-    // REMOVED: ensureRadioMetadataRefreshIsRunning - redundant with fetchCurrentTrackMetadata
-    
     private func setupAudioPlayerIntegration() {
         audioManager.setCommandHandler(commandHandler)
     }
@@ -8483,9 +8448,6 @@ extension SlimProtoCoordinator {
             self?.syncController.reset(reason: reason)
         }
     }
-
-    /// Debug snapshot for Phase 2 verification harness.
-    var debugSyncController: SyncController { syncController }
 
 }
 

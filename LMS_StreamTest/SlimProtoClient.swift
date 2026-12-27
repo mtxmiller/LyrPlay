@@ -88,23 +88,6 @@ struct SlimProtoOfflineEvents {
 struct SlimProtoCommand {
     let type: String
     let payload: Data
-    
-    // Stream command details
-    var streamCommand: UInt8? {
-        guard type == "strm", payload.count >= 1 else { return nil }
-        return payload[0]
-    }
-    
-    var streamFormat: UInt8? {
-        guard type == "strm", payload.count >= 3 else { return nil }
-        return payload[2]
-    }
-    
-    var httpRequest: String? {
-        guard type == "strm", payload.count > 24 else { return nil }
-        let httpData = payload.subdata(in: 24..<payload.count)
-        return String(data: httpData, encoding: .utf8)
-    }
 }
 
 // MARK: - Framing
@@ -847,11 +830,6 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         return statusData
     }
 
-    // MARK: - Public Interface
-    var connectionState: String {
-        return isConnected ? "Connected" : "Disconnected"
-    }
-    
     // MARK: - Raw Message Sending (for SETD responses)
     func sendRawMessage(_ message: Data) {
         guard isConnected else {

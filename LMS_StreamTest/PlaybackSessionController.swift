@@ -9,23 +9,11 @@ import os.log
 
 // MARK: - Protocol Abstractions
 protocol AudioSessionManaging {
-    var category: AVAudioSession.Category { get }
-    var mode: AVAudioSession.Mode { get }
     var currentOutputs: [AVAudioSession.Port] { get }
     var otherAudioIsPlaying: Bool { get }
-    func configureCategory(_ category: AVAudioSession.Category,
-                           mode: AVAudioSession.Mode,
-                           options: AVAudioSession.CategoryOptions) throws
-    func setActive(_ active: Bool, options: AVAudioSession.SetActiveOptions) throws
 }
 
 extension AVAudioSession: AudioSessionManaging {
-    func configureCategory(_ category: AVAudioSession.Category,
-                           mode: AVAudioSession.Mode,
-                           options: AVAudioSession.CategoryOptions) throws {
-        try setCategory(category, mode: mode, options: options)
-    }
-
     var currentOutputs: [AVAudioSession.Port] {
         currentRoute.outputs.map { $0.portType }
     }
@@ -34,11 +22,7 @@ extension AVAudioSession: AudioSessionManaging {
 }
 
 protocol SlimProtoControlling: AnyObject {
-    var isConnected: Bool { get }
-    func connect()
     func sendLockScreenCommand(_ command: String)
-    func saveCurrentPositionForRecovery()
-    func sendJSONRPCCommandDirect(_ command: [String: Any], completion: @escaping ([String: Any]) -> Void)
     func toggleShuffleMode(completion: ((Int) -> Void)?)
     func sendPauseWithConfirmation(maxRetries: Int, completion: ((Bool) -> Void)?)
     func outageHoldInterruptionBegan(isSiri: Bool)
@@ -49,19 +33,11 @@ protocol SlimProtoControlling: AnyObject {
 extension SlimProtoCoordinator: SlimProtoControlling {}
 
 protocol AudioPlaybackControlling: AnyObject {
-    func play()
-    func pause()
     var isPlaying: Bool { get }
-    func handleAudioRouteChange()  // NEW: Route change handling
-    func cleanupPushStreams()      // NEW: Cleanup for route changes when backgrounded
 }
 
 extension AudioManager: AudioPlaybackControlling {
     var isPlaying: Bool { getPlayerState() == "Playing" }
-
-    func cleanupPushStreams() {
-        stopPushStreamPlayback()
-    }
 }
 
 // MARK: - PlaybackSessionController

@@ -82,7 +82,7 @@ This project uses [bd (beads)](https://github.com/steveyegge/beads) for issue tr
 3. **Never add an Intents Extension for Siri** — INPlayMediaIntent is handled in the main app via `SiriMediaHandler` in AppDelegate. This is an App Store validation constraint.
 4. **Never simplify playlist jump recovery to a simple seek** — Playlist jump is atomic (track index + time offset). Simple seek breaks when the playlist position has changed during backgrounding. Always use noplay=0 (start playing), then pause in callback if needed — noplay=1 breaks position recovery after server timeout.
 5. **Never change the bundle ID** — `elm.LMS-StreamTest` is locked for App Store continuity.
-6. **Don't add logic to InterruptionManager** — It's a legacy stub. All interruption handling lives in `PlaybackSessionController`.
+6. **Keep interruption handling in `PlaybackSessionController`** — Audio interruptions and route changes are handled only there.
 7. **Don't refactor singletons** — `AudioManager.shared` and `SettingsManager.shared` are singletons by design. CarPlay and main app share the same instances.
 8. **Never create a new SlimProtoCoordinator when one exists** — CarPlay and main app share the same coordinator via `AudioManager.shared`. Creating a second one stops playback. See `ContentView.init()` for the reuse pattern.
 9. **Connection liveness decides recovery, not background time** — `connectionIsLive` (a server frame within 10s on this connection) picks resume-in-place vs reconnect + playlist jump. LMS closes a player it hasn't heard from for 15s, and a suspended app can't answer. Test both paths if changing it (the simulator harness can freeze the app with SIGSTOP to imitate suspension).

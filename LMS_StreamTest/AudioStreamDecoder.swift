@@ -237,9 +237,6 @@ class AudioStreamDecoder {
     /// old track's position is reported until the boundary is crossed.
     private var previousTrackStartTimeOffset: Double = 0.0
 
-    /// Metadata for next track (applied at boundary)
-    private var nextTrackMetadata: TrackMetadata?
-
     /// Last time we logged "buffer empty" message (for rate limiting)
     private var lastBufferEmptyLogTime: Date = .distantPast
 
@@ -1053,17 +1050,6 @@ class AudioStreamDecoder {
         #endif
     }
 
-    /// Get current volume level
-    func getVolume() -> Float {
-        // While instant-muted the attribute reads 0; report the stored server
-        // volume so UI sync doesn't echo a transient 0 back to the server.
-        guard pushStream != 0, !outputMuted else { return currentVolume }
-
-        var volume: Float = 1.0
-        BASS_ChannelGetAttribute(pushStream, DWORD(BASS_ATTRIB_VOL), &volume)
-        return volume
-    }
-
     // MARK: - ReplayGain Support
 
     /// Apply replay gain from server STRM command
@@ -1088,22 +1074,6 @@ class AudioStreamDecoder {
 
         BASS_ChannelSetAttribute(pushStream, DWORD(BASS_ATTRIB_VOLDSP), clampedGain)
         os_log(.info, log: logger, "🎚️ ReplayGain applied: %.4f", clampedGain)
-    }
-
-    /// Apply stored volume and replay gain to current stream
-    /// Called after stream creation or when restoring from muted state
-    private func applyStoredGainSettings() {
-        guard pushStream != 0 else { return }
-
-        // Apply volume
-        BASS_ChannelSetAttribute(pushStream, DWORD(BASS_ATTRIB_VOL), currentVolume)
-
-        // Apply replay gain (only if not in silent recovery mode)
-        if !muteNextStream && currentReplayGain != 1.0 {
-            BASS_ChannelSetAttribute(pushStream, DWORD(BASS_ATTRIB_VOLDSP), currentReplayGain)
-        }
-
-        os_log(.info, log: logger, "🔊 Applied stored settings: volume=%.2f, replayGain=%.4f", currentVolume, currentReplayGain)
     }
 
     // MARK: - Decoder Stream Management
@@ -2469,26 +2439,6 @@ class AudioStreamDecoder {
         }
     }
 
-    // MARK: - Buffer Monitoring
-
-    /// Monitor buffer level and request more data if needed
-    @discardableResult
-    func monitorBufferLevel() -> Int {
-        guard pushStream != 0 else { return 0 }
-
-        let buffered = Int(BASS_ChannelGetData(pushStream, nil, DWORD(BASS_DATA_AVAILABLE)))
-
-        // Calculate threshold (2 seconds of audio)
-        let threshold = sampleRate * channels * 4 * 2  // 4 bytes per float, 2 seconds
-
-        if buffered < threshold {
-            os_log(.debug, log: logger, "⚠️ Buffer low: %d bytes (threshold: %d)", buffered, threshold)
-            delegate?.audioStreamDecoderNeedsMoreData(self)
-        }
-
-        return buffered
-    }
-
     // MARK: - Track Boundary Handling
 
     /// Handle track boundary reached event (called from global callback)
@@ -2853,9 +2803,6 @@ class AudioStreamDecoder {
 
 /// Delegate for AudioStreamDecoder events
 protocol AudioStreamDecoderDelegate: AnyObject {
-    /// Called when buffer level is low and more data is needed
-    func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder)
-
     /// Called when playback reaches a track boundary
     func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder)
 
@@ -2906,12 +2853,4 @@ protocol AudioStreamDecoderDelegate: AnyObject {
     /// STMs at the right moment (and only if BASS actually plays — guards
     /// against the false-STMs case if BASS_ChannelPlay fails).
     func audioStreamDecoderDidStartPlayback(_ decoder: AudioStreamDecoder)
-}
-
-/// Track metadata for boundary updates
-struct TrackMetadata {
-    let title: String
-    let artist: String
-    let album: String
-    let duration: TimeInterval
 }

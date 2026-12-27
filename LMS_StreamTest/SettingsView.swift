@@ -3,8 +3,6 @@ import SwiftUI
 import os.log
 import OSLog
 import WebKit
-import UniformTypeIdentifiers
-import StoreKit
 
 
 // MARK: - Main Settings View
@@ -1238,7 +1236,6 @@ struct PlayerConfigView: View {
 // MARK: - Advanced Configuration View
 struct AdvancedConfigView: View {
     @StateObject private var settings = SettingsManager.shared
-    @EnvironmentObject private var coordinator: SlimProtoCoordinator
     @Environment(\.presentationMode) var presentationMode
 
     @State private var webPort: String = "9000"
@@ -1725,13 +1722,6 @@ struct ConnectionTestSheet: View {
     }
 }
 
-// MARK: - Preview
-struct SettingsView_Previews: PreviewProvider {
-    static var previews: some View {
-        SettingsView()
-    }
-}
-
 // MARK: - Backup Server Configuration View
 struct BackupServerConfigView: View {
     @StateObject private var settings = SettingsManager.shared
@@ -2147,7 +2137,6 @@ struct ServerDiscoveryRow: View {
 struct AudioFormatConfigView: View {
     @StateObject private var settings = SettingsManager.shared
     @EnvironmentObject private var coordinator: SlimProtoCoordinator
-    @Environment(\.presentationMode) var presentationMode
     @State private var isReconnecting = false
     @State private var editedFormatCodes: String = ""
 
@@ -2518,7 +2507,6 @@ struct IconPickerView: View {
     @ObservedObject private var appIconManager = AppIconManager.shared
     @State private var showingError = false
     @State private var errorMessage = ""
-    @Environment(\.presentationMode) var presentationMode
 
     let columns = [
         GridItem(.flexible(), alignment: .top),

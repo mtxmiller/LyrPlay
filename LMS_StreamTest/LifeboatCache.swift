@@ -871,14 +871,6 @@ final class LifeboatCache {
         return sum
     }
 
-    /// Delete all downloaded copies (the setting was turned off).
-    static func clearStorage() {
-        let dir = defaultRoot
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
-        }
-    }
-
     /// Everything goes: every server's folder, the staged downloads,
     /// addresses.json, anything else in the cache folder, what this launch
     /// learned about failed downloads. A plan reply, download or cover that

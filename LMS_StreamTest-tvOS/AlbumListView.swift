@@ -1,34 +1,19 @@
 import SwiftUI
 import os.log
 
-/// Library tab → Recently Played + New Music sub-views. One implementation, two configs.
-///
-/// Recently Played: `["albums", 0, 50, "sort:recentlyplayed", "tags:ajly"]` (vanilla LMS;
-/// see Queries.pm:302 valid sorts; matches lms-material home-menu Recently Played entry).
-/// New Music: `["albums", 0, 50, "sort:new", "tags:ajly"]` (matches CarPlay's
-/// fetchNewMusicWithArtwork at CarPlaySceneDelegate.swift:2027).
-///
-/// Both lists refresh on `.onAppear` only — re-entering the Library tab refetches.
-/// We do NOT live-refresh on track change because (a) the user is typically on Now Playing
-/// during play, not on RP, and (b) per-track refetch was wasteful (50 rows + AsyncImage
-/// cascade per song). Stale-while-on-tab is acceptable; tab re-entry shows fresh state.
-///
-/// Tap loads + plays the whole album via `playlistcontrol cmd:load album_id:N` (CarPlay
-/// pattern at line 2434). User stays on Library per D6.
+/// Album lists: New Music, all albums, one artist's and one genre's.
 struct AlbumListView: View {
 
     enum Sort: Equatable {
-        case recentlyPlayed
         case new
         case alphabetical                 // BrowseLibraryView fallback "Albums"
         case byArtist(id: String)         // 98q.8: ArtistDetailView drill-in target
         case byGenre(id: String, name: String)  // BrowseLibraryView fallback "Genres" drill-in
 
-        /// LMS query param. RecentlyPlayed/New/Alphabetical use a `sort:` filter;
+        /// LMS query param. New/Alphabetical use a `sort:` filter;
         /// byArtist/byGenre use the entity-id filter (default sort = album title).
         var paramValue: String {
             switch self {
-            case .recentlyPlayed: return "sort:recentlyplayed"
             case .new: return "sort:new"
             case .alphabetical: return "sort:album"
             case .byArtist(let id): return "artist_id:\(id)"
@@ -36,19 +21,18 @@ struct AlbumListView: View {
             }
         }
 
-        /// Full-library lists page through everything (bd zxy7). Recently
-        /// Played and New Music stay a single 50-album page — they are
-        /// "latest" lists, not the whole library.
+        /// Full-library lists page through everything (bd zxy7). New
+        /// Music stays a single 50-album page — it is a "latest" list, not
+        /// the whole library.
         var isPaged: Bool {
             switch self {
             case .alphabetical, .byArtist, .byGenre: return true
-            case .recentlyPlayed, .new: return false
+            case .new: return false
             }
         }
 
         var emptyIcon: String {
             switch self {
-            case .recentlyPlayed: return "clock"
             case .new: return "sparkles"
             case .alphabetical: return "music.note.list"
             case .byArtist: return "music.note"
@@ -58,7 +42,6 @@ struct AlbumListView: View {
 
         var emptyTitle: String {
             switch self {
-            case .recentlyPlayed: return "Nothing played recently"
             case .new: return "No new music"
             case .alphabetical: return "No albums"
             case .byArtist: return "No albums found"
@@ -68,7 +51,6 @@ struct AlbumListView: View {
 
         var emptySubtitle: String {
             switch self {
-            case .recentlyPlayed: return "Albums you play will appear here."
             case .new: return "Add music to your LMS library to see it here."
             case .alphabetical: return "Add music to your LMS library to see it here."
             case .byArtist: return "This artist has no albums in the LMS library."

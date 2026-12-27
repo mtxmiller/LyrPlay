@@ -23,10 +23,8 @@ struct ContentView: View {
     /// When the first appear ran the cold-launch recovery check: the scene's
     /// willEnterForeground of the same launch must not run it again.
     @State private var coldLaunchCheckedAt: Date?
-    @State private var hasLoadedInitially = false
     @State private var webView: WKWebView?
     @State private var hasConnectionError = false
-    @State private var hasShownError = false
     @State private var coldLaunchRecoveryChecked = false
     // bd toz7: Material link restarts (see nudgeMaterial)
     @State private var slimProtoConnections = 0
@@ -54,11 +52,6 @@ struct ContentView: View {
     private static let offlineBannerHeight: CGFloat = 30
     /// GH#75: hardware volume rocker → external player forwarding
     @StateObject private var volumeRocker = VolumeRockerForwarder()
-
-    /// Detect if running as iPad app on Mac (no status bar, so ignore top safe area)
-    private var isRunningOnMac: Bool {
-        ProcessInfo.processInfo.isiOSAppOnMac
-    }
 
     init() {
         os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"), "ContentView initializing with Material Settings Integration")
@@ -101,7 +94,6 @@ struct ContentView: View {
             // The publisher also delivers its current value when this view appears.
             let setupJustFinished = awaitingSetup
             awaitingSetup = false
-            hasShownError = false  // Reset error flag
             leaveCantConnectScreen()
             // Setup just finished: on first run, or after Reset All Settings and
             // setup again. A connection that already exists (from before the
@@ -128,7 +120,6 @@ struct ContentView: View {
         .sheet(isPresented: $showingSettings, onDismiss: {
             // Reset error states when dismissing settings
             leaveCantConnectScreen()
-            hasShownError = false
             loadError = nil
 
             // Reset All Settings: there is no server to reconnect to until setup
@@ -143,7 +134,6 @@ struct ContentView: View {
 
             // IMPROVED: Force update server settings and reconnect if ANY server setting changed
             let currentHost = settings.activeServerHost
-            let currentWebPort = settings.activeServerWebPort
             let currentSlimPort = settings.activeServerSlimProtoPort
 
             // Check if any critical settings changed (including backup server changes)
@@ -390,7 +380,6 @@ struct ContentView: View {
                 // Launched offline and the server is back: load Material (as closing Settings does).
                 os_log(.info, log: logger, "🌐 Server reachable again - loading Material")
                 leaveCantConnectScreen()
-                hasShownError = false
                 loadError = nil
             }
             if player != nil && slimProtoCoordinator.offlinePlayerRequested {
@@ -1702,16 +1691,6 @@ struct WebView: UIViewRepresentable {
 
             // Detect HTTP authentication errors (401) and other HTTP failures
             var isAuthError = false
-            var httpStatusCode: Int = 0
-
-            if let urlError = error as? URLError {
-                // Check for HTTP errors via underlying NSError
-                if let underlyingError = urlError.userInfo[NSUnderlyingErrorKey] as? NSError {
-                    if let httpResponse = underlyingError.userInfo["_kCFStreamErrorCodeKey"] as? Int {
-                        httpStatusCode = httpResponse
-                    }
-                }
-            }
 
             // NSURLErrorDomain with code -1012 is HTTP authentication failure
             // NSURLErrorDomain with code -1003 is cannot find host

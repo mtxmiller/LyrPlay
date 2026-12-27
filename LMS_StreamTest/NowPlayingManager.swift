@@ -25,9 +25,6 @@ class NowPlayingManager: ObservableObject {
     private var lastKnownAudioTime: Double = 0.0
     private var isUsingServerTime: Bool = false
 
-    // MARK: - Deduplication State (prevent flooding MPNowPlayingInfoCenter)
-    private var lastUpdatedTime: Double = -1.0
-
     // MARK: - Track Generation Guard (last-write-wins across the two async hops)
     //
     // A track change applies text (title/artist/album) synchronously, then kicks
@@ -141,9 +138,6 @@ class NowPlayingManager: ObservableObject {
 
         // Update now playing info with current time (no throttling)
         updateNowPlayingInfo(isPlaying: isPlaying, currentTime: currentTime)
-
-        // Save last updated value (for other logic)
-        lastUpdatedTime = currentTime
 
         // Throttle logging to every 10 seconds to reduce spam
         let shouldLog: Bool
@@ -315,9 +309,6 @@ class NowPlayingManager: ObservableObject {
         currentArtist = artist
         currentAlbum = album
         hasTrackLoaded = true
-
-        // Reset deduplication state so next update goes through immediately
-        lastUpdatedTime = -1.0
 
         // Radio-poll dedupe: the incoming cover URL is the one already painted —
         // leave the image alone (no re-download, no new UIImage instance, no
@@ -552,10 +543,6 @@ class NowPlayingManager: ObservableObject {
         return currentTrackTitle
     }
     
-    func getCurrentArtist() -> String {
-        return currentArtist
-    }
-
     // MARK: - Lock Screen Integration
     func setSlimClient(_ slimClient: SlimProtoCoordinator) {
         self.slimClient = slimClient
@@ -597,66 +584,6 @@ class NowPlayingManager: ObservableObject {
         commandCenter.previousTrackCommand.isEnabled = enable
 
         os_log(.info, log: logger, "🎛️ Remote commands %{public}s", enable ? "enabled" : "disabled")
-    }
-
-    // MARK: - Playlist Position State (for CarPlay button states)
-    func updatePlaylistPosition(currentIndex: Int, totalTracks: Int) {
-        let commandCenter = MPRemoteCommandCenter.shared()
-
-        // Disable previous button if at first track
-        commandCenter.previousTrackCommand.isEnabled = (currentIndex > 0)
-
-        // Disable next button if at last track
-        commandCenter.nextTrackCommand.isEnabled = (currentIndex < totalTracks - 1)
-
-        os_log(.info, log: logger, "🎛️ Playlist position: %d/%d - Previous: %{public}s, Next: %{public}s",
-               currentIndex + 1, totalTracks,
-               commandCenter.previousTrackCommand.isEnabled ? "enabled" : "disabled",
-               commandCenter.nextTrackCommand.isEnabled ? "enabled" : "disabled")
-    }
-
-    // MARK: - Shuffle State Sync (for CarPlay shuffle button)
-
-    /// Updates MPRemoteCommandCenter with current shuffle state from LMS
-    /// Called after status queries to keep CarPlay shuffle button in sync
-    func updateShuffleState(shuffleMode: Int) {
-        // Map LMS shuffle mode to MPShuffleType
-        // LMS: 0 = off, 1 = shuffle songs, 2 = shuffle albums
-        let shuffleType: MPShuffleType
-        switch shuffleMode {
-        case 1:
-            shuffleType = .items  // Shuffle songs
-        case 2:
-            shuffleType = .collections  // Shuffle albums
-        default:
-            shuffleType = .off
-        }
-
-        DispatchQueue.main.async {
-            // Update CarPlay button visual state via MPRemoteCommandCenter
-            MPRemoteCommandCenter.shared().changeShuffleModeCommand.currentShuffleType = shuffleType
-
-            os_log(.info, log: self.logger, "🔀 Shuffle state synced: LMS mode %d → CarPlay button %{public}s",
-                   shuffleMode, shuffleType == .off ? "off" : (shuffleType == .items ? "songs" : "albums"))
-        }
-    }
-
-    
-    // MARK: - Track End Detection
-    // REMOVED: Server-time based track end detection (was causing duplicate STMd signals)
-    // Now using BASS_SYNC_END exclusively for reliable track end detection
-    
-    // MARK: - Debug Information
-    func getTimeSourceInfo() -> String {
-        let (currentTime, isPlaying, source) = getCurrentPlaybackInfo()
-        let serverStatus = "SimpleTimeTracker (SlimProto)"
-        
-        // Simplified debug info - only show key information
-        return """
-        Time: \(String(format: "%.1f", currentTime))s (\(source.description))
-        Playing: \(isPlaying ? "Yes" : "No")
-        Server: \(serverStatus)
-        """
     }
     
     // MARK: - Cleanup

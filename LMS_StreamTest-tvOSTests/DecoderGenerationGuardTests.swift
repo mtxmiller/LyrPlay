@@ -22,7 +22,6 @@ final class DecoderGenerationGuardTests {
             errors += 1
             if lostStreamToSupersededOpen { lostStreams += 1 }
         }
-        func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder) {}
         var boundaries = 0
         var drains = 0
         var underruns = 0

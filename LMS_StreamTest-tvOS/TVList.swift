@@ -8,7 +8,7 @@ import SwiftUI
 ///
 /// Used inside a `TVScreen`: the screen root supplies the opaque backdrop,
 /// `TVList` keeps the list itself consistent on top of it. Adopt across every
-/// tvOS `List`: FavoritesView, AlbumListView, SearchView, PlaylistsView,
+/// tvOS `List`: AlbumListView, SearchView, PlaylistsView,
 /// QueueView, SettingsView (+ its FormatPickerView).
 struct TVList<Content: View>: View {
     /// Which kind of list this is. Controls list style only — the opaque row

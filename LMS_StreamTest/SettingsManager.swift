@@ -156,8 +156,6 @@ class SettingsManager: ObservableObject {
 
     // MARK: - Read-only Properties
     private(set) var playerMACAddress: String = ""
-    private(set) var deviceModel: String = "squeezelite"
-    private(set) var deviceModelName: String = "LyrPlay"
     
     
     // MARK: - Server Type Enum
@@ -1490,14 +1488,6 @@ class SettingsManager: ObservableObject {
 
     var hasActiveServerAuthentication: Bool {
         return !activeServerUsername.isEmpty
-    }
-
-    var hasPrimaryServerAuthentication: Bool {
-        return !serverUsername.isEmpty
-    }
-
-    var hasBackupServerAuthentication: Bool {
-        return !backupServerUsername.isEmpty
     }
 
     // MARK: - Backup Server Test Helpers

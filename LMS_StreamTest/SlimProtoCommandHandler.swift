@@ -675,16 +675,6 @@ class SlimProtoCommandHandler: ObservableObject {
         skipProtectionTimer = nil
     }
     
-    var streamState: String {
-        if !isStreamActive {
-            return "Stopped"
-        } else if isPausedByLockScreen {
-            return "Paused"
-        } else {
-            return "Playing"
-        }
-    }
-    
     
     // MARK: - Volume Command Processing
     // AUDG packet layout (slimserver Squeezebox2.pm pack 'NNCCNN'):
