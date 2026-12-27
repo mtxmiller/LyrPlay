@@ -191,6 +191,8 @@ final class OfflineRecoveryTests: XCTestCase {
 
     private func jumps() -> [String] { web.requests(since: 0).filter { $0.contains(#""jump""#) } }
 
+    // tvOS has no Keep Playing Offline: only the tests that need no saved copies run there.
+    #if os(iOS)
     // MARK: - Short songs
 
     /// Copies decode in a moment: with songs shorter than the decoder's
@@ -579,6 +581,8 @@ final class OfflineRecoveryTests: XCTestCase {
         assertOfflinePlayIsHeard(at: 0)
     }
 
+    #endif
+
     // MARK: - A cut download
 
     /// LMS's answers while the only song plays: its clock stops at `end`, where the audio does.
@@ -654,6 +658,7 @@ final class OfflineRecoveryTests: XCTestCase {
         XCTAssertEqual(web.requests(since: 0).filter { $0.contains(#"["pause","1"]"#) }, [], "resumed paused")
     }
 
+    #if os(iOS)
     /// The next song's download is cut while this one plays, and its copy
     /// (another sample rate) can't continue the stream.
     private func cutTheNextSongWhileThisOnePlays(file: StaticString = #filePath, line: UInt = #line) throws {
@@ -726,6 +731,7 @@ final class OfflineRecoveryTests: XCTestCase {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         return (plan?["tracks"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
     }
+    #endif
 }
 
 /// Serves the start of a WAV, then nothing until `cut` closes the connection.
