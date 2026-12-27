@@ -2,11 +2,10 @@ import SwiftUI
 import os.log
 
 /// A server address that answered with "sign-in required" (HTTP 401).
-struct ServerSignInTarget: Hashable, Identifiable {
+struct ServerSignInTarget: Hashable {
     let host: String
     let port: Int
     var slimPort: Int = 3483
-    var id: String { "\(host):\(port):\(slimPort)" }
 }
 
 /// Shared by server discovery, manual entry and sign-in (bd dtz).
@@ -14,7 +13,7 @@ enum ServerSetup {
     /// LMS answers 401 on the web port when Settings › Advanced › Security
     /// password protection is on. Same check as iOS onboarding.
     static func needsSignIn(_ result: SettingsManager.ConnectionTestResult) -> Bool {
-        if case .webPortFailure(let error) = result { return error.contains("401") }
+        if case .webPortFailure(.status(401)) = result { return true }
         return false
     }
 
@@ -52,6 +51,9 @@ enum ServerSetup {
     /// follows the user to a new server.
     static func commit(host: String, port: Int, slimPort: Int = 3483, username: String, password: String,
                        settings: SettingsManager, onComplete: (() -> Void)?) {
+        // A different server: the stored login is forgotten, also one a
+        // locked launch couldn't read yet (bd 92bz.13).
+        settings.applyLoginCarry(for: .primary, newHost: host, newWebPort: port)
         settings.serverHost = host
         settings.serverWebPort = port
         settings.serverSlimProtoPort = slimPort
@@ -229,17 +231,20 @@ struct ServerSignInView: View {
                                settings: settings, onComplete: onComplete)
 
         case _ where ServerSetup.needsSignIn(result):
-            errorMessage = "Wrong username or password."
+            errorMessage = String(localized: "Wrong username or password.")
             focusedField = .password
 
-        case .webPortFailure:
-            errorMessage = "\(host):\(target.port) answered, but it doesn't look like LMS."
+        case .webPortFailure(.notLMS):
+            errorMessage = String(localized: "\(host):\(String(target.port)) answered, but it doesn't look like LMS.")
+
+        case .webPortFailure(let failure):
+            errorMessage = failure.message
 
         case .slimProtoPortFailure:
-            errorMessage = "\(host) answered on the web port, but the player port (\(target.slimPort)) didn't. Make sure LMS is fully running."
+            errorMessage = String(localized: "\(host) answered on the web port, but the player port (\(String(target.slimPort))) didn't. Make sure LMS is fully running.")
 
-        case .networkError, .timeout:
-            errorMessage = "Couldn't reach \(host):\(target.port). Check that LMS is running."
+        case .networkError, .unreachable:
+            errorMessage = String(localized: "Couldn't reach \(host):\(String(target.port)). Check that LMS is running.")
 
         case .invalidHost(let msg):
             errorMessage = msg

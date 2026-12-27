@@ -17,19 +17,11 @@ enum SettingsServerChange {
     /// fresh `UserDefaults(suiteName:)` for isolation.
     static var store: UserDefaults = .standard
 
-    private static let recoveryKeys = [
-        "lyrplay_recovery_index",
-        "lyrplay_recovery_position",
-        "lyrplay_recovery_timestamp",
-    ]
-
     /// Removes the 3 recovery-state keys. Idempotent — safe to call when keys
     /// are already absent. Used on server change so the new connect is treated
     /// as fresh (no playlist-jump to a stale index).
     static func clearRecoveryKeys() {
-        for key in recoveryKeys {
-            store.removeObject(forKey: key)
-        }
+        RecoveryStore(defaults: store).remove(.index, .position, .timestamp)
     }
 
     struct AboutInfo: Equatable {

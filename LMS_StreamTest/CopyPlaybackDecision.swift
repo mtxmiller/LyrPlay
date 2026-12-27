@@ -68,10 +68,15 @@ enum CopyPlaybackDecision: Equatable {
     /// - Parameters:
     ///   - enabled: the setting is on and we are not in a sync group.
     ///   - sameServer: the copies came from the server we are connected to.
+    ///   - serverVerified: that server was verified on this connection (its
+    ///     uuid, bd 92bz.3), or earlier in this launch at this address while
+    ///     this connection's probe is still out. Starting a song from its
+    ///     copy needs it; a copy that already plays is kept (handback) on the
+    ///     server last verified at this address.
     ///   - afterDecodeEnd: this strm answers our STMd (the next song, gaplessly).
     ///   - afterDecodeError: an STMn went out since the last strm (LMS skips ahead
     ///     from the failed song, not from the playing one).
-    static func decide(strmFormat: String, enabled: Bool, sameServer: Bool,
+    static func decide(strmFormat: String, enabled: Bool, sameServer: Bool, serverVerified: Bool = true,
                        afterDecodeEnd: Bool, afterDecodeError: Bool,
                        server: ServerState, copies: [Int: SavedCopy],
                        playing: PlayingCopy?, handback: ExpectedHandback?) -> CopyPlaybackDecision {
@@ -83,6 +88,7 @@ enum CopyPlaybackDecision: Equatable {
         guard let current = server.index, server.tracks > 0 else { return .stream("no status") }
 
         if afterDecodeEnd {
+            guard serverVerified else { return .stream("the server is not verified on this connection yet") }
             guard let next = nextIndex(after: current, tracks: server.tracks, repeatMode: server.repeatMode) else {
                 return .stream("end of the playlist")
             }
@@ -103,6 +109,7 @@ enum CopyPlaybackDecision: Equatable {
             return .handback(startOffset: start)
         }
 
+        guard serverVerified else { return .stream("the server is not verified on this connection yet") }
         // Anything else must start at the beginning of the song: LMS reported
         // the start offset clipped to the duration, so a time at the very end is no proof.
         guard let start = server.time, start <= startTolerance,
@@ -155,4 +162,79 @@ enum CopyPlaybackDecision: Equatable {
         }
         return .file(index: index)
     }
+}
+
+/// Whose saved copy the player holds (bd 92bz.3). A copy belongs to the LMS
+/// whose folder it was started from. Two things are kept apart:
+/// - `current`, the copy whose results are still wanted: a splice into it or
+///   a lookup made for it is for the claim it started under, and is dropped
+///   once that claim is not held (a stop, another stream or copy, another
+///   server);
+/// - `bufferedOwner`, the server whose copy audio the push stream holds,
+///   from the start of a copy until the stream is flushed or freed: a
+///   stopped (paused) stream still holds it, and an unpause would play it.
+/// When the cache exposes another server (or none), what is in use is that
+/// server's no longer: it is marked stale at once, and stopped before
+/// anything else starts.
+struct CopyOwnership {
+    /// One start of a copy.
+    struct Claim: Equatable {
+        let server: ServerIdentity
+        let serial: Int
+    }
+    /// What a change of server left to stop.
+    struct Stale: Equatable {
+        /// Copy audio is decoding, playing or buffered: its stream is freed, not paused.
+        var audio: Bool
+    }
+
+    private(set) var current: Claim?
+    private(set) var bufferedOwner: ServerIdentity?
+    private(set) var stale: Stale?
+    private var serial = 0
+
+    /// A copy from `server`'s folder starts. `settle()` first.
+    mutating func started(for server: ServerIdentity) -> Claim {
+        serial += 1
+        let claim = Claim(server: server, serial: serial)
+        current = claim
+        bufferedOwner = server
+        return claim
+    }
+
+    /// The cache exposes `server` now (nil: none). `copyInUse`: a copy is
+    /// decoding or playing; `offlineState`: copies were played or the
+    /// buttons used offline, and the reconnect was to move LMS there. What
+    /// is in use or buffered and not known to be `server`'s is stale from
+    /// this moment.
+    mutating func serverChanged(to server: ServerIdentity?, copyInUse: Bool, offlineState: Bool) {
+        let known = current != nil && current?.server == server
+        let foreignBuffer = bufferedOwner != nil && bufferedOwner != server
+        if !known { current = nil }
+        let audio = foreignBuffer || (copyInUse && !known)
+        guard audio || (offlineState && !known) else { return }
+        stale = Stale(audio: audio || (stale?.audio ?? false))
+    }
+
+    /// What is to be stopped now, once. With `audio` the caller frees the
+    /// push stream: no copy audio is buffered afterwards.
+    mutating func settle() -> Stale? {
+        defer { stale = nil }
+        if stale?.audio == true { bufferedOwner = nil }
+        return stale
+    }
+
+    /// The copy's results are not wanted any more (LMS stopped it, another
+    /// stream starts, the session ends). Its audio may still be buffered.
+    mutating func ended() {
+        current = nil
+    }
+
+    /// The push stream was flushed or freed: it holds no copy audio.
+    mutating func bufferReleased() {
+        bufferedOwner = nil
+    }
+
+    /// The copy `claim` was made for is still the one in use.
+    func holds(_ claim: Claim) -> Bool { current == claim }
 }

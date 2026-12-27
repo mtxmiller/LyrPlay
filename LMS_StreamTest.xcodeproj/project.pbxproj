@@ -17,6 +17,7 @@
 		6B853AF72FA981D800A05440 /* bassdsd.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6B853AF62FA981D800A05440 /* bassdsd.xcframework */; };
 		6B853AF82FA981D800A05440 /* bassdsd.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 6B853AF62FA981D800A05440 /* bassdsd.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		6BB0C1EC2E34559500D673F7 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 6BB0C1EB2E34559500D673F7 /* PrivacyInfo.xcprivacy */; };
+		6BB0C1ED2E34559500D673F7 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 6BB0C1EB2E34559500D673F7 /* PrivacyInfo.xcprivacy */; };
 		6BF8457B2DEB86CA00C2BB2A /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6BF8457A2DEB86CA00C2BB2A /* AVFoundation.framework */; };
 		6BF8457D2DEB86D000C2BB2A /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6BF8457C2DEB86D000C2BB2A /* WebKit.framework */; };
 		78063D0096341377996B2F3F /* Pods_LMS_StreamTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 016BDB17CFF5E05AFC32D267 /* Pods_LMS_StreamTest.framework */; };
@@ -98,7 +99,6 @@
 		6B9C4D5E2DEB81F600D22FD6 /* LMS_StreamTestTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LMS_StreamTestTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6B9C4D682DEB81F600D22FD6 /* LMS_StreamTestUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LMS_StreamTestUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6BB0C1EB2E34559500D673F7 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
-		6BD675C52EC8044700904C17 /* CarKey.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CarKey.framework; path = System/Library/Frameworks/CarKey.framework; sourceTree = SDKROOT; };
 		6BF8457A2DEB86CA00C2BB2A /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		6BF8457C2DEB86D000C2BB2A /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 		874333B1449148BC67AF774C /* Pods-LMS_StreamTest.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-LMS_StreamTest.release.xcconfig"; path = "Target Support Files/Pods-LMS_StreamTest/Pods-LMS_StreamTest.release.xcconfig"; sourceTree = "<group>"; };
@@ -114,6 +114,7 @@
 		6B853A4C2FA97DE800A05440 /* Exceptions for "LMS_StreamTest" folder in "LMS_StreamTest-tvOS" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				ArtworkRequest.swift,
 				AudioManager.swift,
 				AudioPlayer.swift,
 				AudioStreamDecoder.swift,
@@ -128,14 +129,17 @@
 				PCMAlign.swift,
 				PeakTracker.swift,
 				PlaylistModels.swift,
-				PurchaseManager.swift,
+				RecoveryStore.swift,
 				ServerDiscoveryManager.swift,
+				ServerIdentity.swift,
+				ServerIdentityProbe.swift,
 				SettingsManager.swift,
 				SimpleTimeTracker.swift,
 				SlimProtoClient.swift,
 				SlimProtoCommandHandler.swift,
 				SlimProtoConnectionManager.swift,
 				SlimProtoCoordinator.swift,
+				StreamRerequest.swift,
 				SyncController.swift,
 				VisualizerEngine.swift,
 				VisualizerPreset.swift,
@@ -189,6 +193,11 @@
 		6B9C4D6B2DEB81F600D22FD6 /* LMS_StreamTestUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = LMS_StreamTestUITests;
+			sourceTree = "<group>";
+		};
+		6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = LMS_StreamTestSharedTests;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -277,6 +286,7 @@
 				6BB0C1EB2E34559500D673F7 /* PrivacyInfo.xcprivacy */,
 				6B9C4D502DEB81F500D22FD6 /* LMS_StreamTest */,
 				6B9C4D612DEB81F600D22FD6 /* LMS_StreamTestTests */,
+				6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */,
 				6B9C4D6B2DEB81F600D22FD6 /* LMS_StreamTestUITests */,
 				6B85398D2FA9414C00A05440 /* LMS_StreamTest-tvOS */,
 				6B85399B2FA9414D00A05440 /* LMS_StreamTest-tvOSTests */,
@@ -307,7 +317,6 @@
 				6B853AF32FA981CE00A05440 /* bassopus.xcframework */,
 				6B853AF02FA981AD00A05440 /* bassflac.xcframework */,
 				6B853AEC2FA981A400A05440 /* bass.xcframework */,
-				6BD675C52EC8044700904C17 /* CarKey.framework */,
 				6BF8457C2DEB86D000C2BB2A /* WebKit.framework */,
 				6BF8457A2DEB86CA00C2BB2A /* AVFoundation.framework */,
 				016BDB17CFF5E05AFC32D267 /* Pods_LMS_StreamTest.framework */,
@@ -362,6 +371,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				6B85399B2FA9414D00A05440 /* LMS_StreamTest-tvOSTests */,
+				6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */,
 			);
 			name = "LMS_StreamTest-tvOSTests";
 			productName = "LMS_StreamTest-tvOSTests";
@@ -429,6 +439,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				6B9C4D612DEB81F600D22FD6 /* LMS_StreamTestTests */,
+				6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */,
 			);
 			name = LMS_StreamTestTests;
 			productName = LMS_StreamTestTests;
@@ -498,6 +509,9 @@
 				en,
 				Base,
 				de,
+				fr,
+				it,
+				nl,
 			);
 			mainGroup = 6B9C4D452DEB81F500D22FD6;
 			minimizedProjectReferenceProxies = 1;
@@ -521,6 +535,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				6BB0C1ED2E34559500D673F7 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1136,11 +1151,10 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = LMS_StreamTest.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_ASSET_PATHS = "\"LMS_StreamTest/Preview Content\"";
 				DEVELOPMENT_TEAM = 74BKX23N3K;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/Frameworks/bass.xcframework/ios-arm64_armv7_armv7s",
@@ -1162,19 +1176,12 @@
 					"$(PROJECT_DIR)",
 				);
 				INFOPLIST_FILE = "LMS-StreamTest-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = LyrPlay;
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
-				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				IPHONEOS_DEPLOYMENT_TARGET = 15.6;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.2;
+				MARKETING_VERSION = 1.8.3;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-framework",
@@ -1209,11 +1216,10 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = LMS_StreamTest.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_ASSET_PATHS = "\"LMS_StreamTest/Preview Content\"";
 				DEVELOPMENT_TEAM = 74BKX23N3K;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = (
 					"$(inherited)",
 					"$(PROJECT_DIR)/Frameworks/bass.xcframework/ios-arm64_armv7_armv7s",
@@ -1235,19 +1241,12 @@
 					"$(PROJECT_DIR)",
 				);
 				INFOPLIST_FILE = "LMS-StreamTest-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = LyrPlay;
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
-				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				IPHONEOS_DEPLOYMENT_TARGET = 15.6;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.8.2;
+				MARKETING_VERSION = 1.8.3;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-framework",

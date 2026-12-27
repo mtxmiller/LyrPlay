@@ -11,7 +11,9 @@ Usually invoked via scripts/smoke/run.sh (which boots the simulator and
 launches a preconfigured app). Run directly when the app is already up:
 
     python3 scripts/smoke/smoke.py            # all scenarios
-    python3 scripts/smoke/smoke.py S1 S5      # a subset
+    python3 scripts/smoke/smoke.py S1 S5      # a subset, in the order named
+    python3 scripts/smoke/smoke.py --fresh S5 # relaunch the app before each scenario
+    python3 scripts/smoke/smoke.py --app-log /tmp/app.log S1   # live app log (.info too)
 
 Env:
     LYRPLAY_LMS_HOST      LMS host (default 192.168.1.8)
@@ -19,30 +21,91 @@ Env:
     LYRPLAY_PLAYER_NAME   player name to discover (default "SmokeTest Player")
     LYRPLAY_PLAYER_ID     player MAC — skips name discovery
     LYRPLAY_SOAK_SECONDS  S6 soak duration (default 60)
+    LYRPLAY_SIM_NAME      simulator the app runs in (default "iPhone 17")
+    LYRPLAY_SCENARIO_TIMEOUT  hard limit per scenario, seconds (default 1200)
+    LYRPLAY_LANE          1 (default) or 2: the rig lane (lane.py). Lane 2 has its
+                          own simulator, player name, fault proxy and lock.
 
 Exit code 0 = all selected scenarios passed.
 """
 
+import atexit
 import errno
+import fcntl
+import gzip
+import http.client
 import json
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 
-LMS_HOST = os.environ.get("LYRPLAY_LMS_HOST", "192.168.1.8")
-LMS_PORT = int(os.environ.get("LYRPLAY_LMS_PORT", "9010"))
-PLAYER_NAME = os.environ.get("LYRPLAY_PLAYER_NAME", "SmokeTest Player")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lane as lanes  # noqa: E402
+
+# Which rig lane this is (LYRPLAY_LANE, default 1): its simulator, player
+# name and ports. Explicit LYRPLAY_* variables are applied in lane.resolve.
+LANE = lanes.resolve()
+LMS_HOST = LANE["lms_host"]
+LMS_PORT = LANE["lms_port"]
+PLAYER_NAME = LANE["player"]
 PLAYER_ID = os.environ.get("LYRPLAY_PLAYER_ID", "")
 SOAK_SECONDS = int(os.environ.get("LYRPLAY_SOAK_SECONDS", "60"))
+SIM_NAME = LANE["sim"]   # a name until pin_simulator() makes it the UDID
+SCENARIO_TIMEOUT = int(os.environ.get("LYRPLAY_SCENARIO_TIMEOUT", "1200"))
+BUNDLE_ID = "elm.LMS-StreamTest"
 
 POLL_INTERVAL = 0.5
 
 
 class CheckFailed(Exception):
     pass
+
+
+def run(cmd, timeout=30, check=False, input=None, text=True):
+    """subprocess.run with a deadline. The command gets its own process group
+    and the whole group is killed at the deadline, so nothing it started
+    (`simctl spawn`, ssh) can keep the rig waiting. No stdin unless `input`."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text, start_new_session=True)
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+    except BaseException as e:   # the deadline, the scenario limit, Ctrl-C: never leave it running
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait()
+        for pipe in (p.stdin, p.stdout, p.stderr):
+            if pipe:
+                pipe.close()
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise CheckFailed(f"`{' '.join(map(str, cmd))[:80]}` did not finish within {timeout}s") from None
+        raise
+    if check and p.returncode != 0:
+        tail = (err if text else err.decode("utf-8", "replace")).strip()[-200:]
+        raise CheckFailed(f"`{' '.join(map(str, cmd))[:80]}` failed (exit {p.returncode}): {tail}")
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def decode_reply(raw):
+    """A JSON-RPC reply body as a dict. LMS sometimes gzips the body although
+    identity was asked for (seen on lms-test 2026-12-24: UnicodeDecodeError on
+    byte 0x8b); anything that is not a JSON object is a failed request (OSError),
+    never a crash."""
+    try:
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        reply = json.loads(raw.decode("utf-8"))
+    except (ValueError, EOFError, OSError) as e:   # bad gzip, bad UTF-8, bad JSON
+        raise OSError(f"unexpected JSON-RPC reply ({type(e).__name__}: {e}): {raw[:60]!r}") from None
+    if not isinstance(reply, dict):
+        raise OSError(f"unexpected JSON-RPC reply: {str(reply)[:120]}")
+    return reply
 
 
 class Oracle:
@@ -71,11 +134,14 @@ class Oracle:
         if self.use_curl:
             return self._rpc_curl(body)
         req = urllib.request.Request(
-            self.url, data=body, headers={"Content-Type": "application/json"}
+            self.url, data=body,
+            headers={"Content-Type": "application/json", "Accept-Encoding": "identity"},
         )
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
-                return self._result(json.load(resp))
+                raw = resp.read()
+        except http.client.HTTPException as e:   # a reply cut short
+            raise OSError(f"unexpected JSON-RPC reply ({type(e).__name__}: {e})") from None
         except urllib.error.URLError as e:
             # macOS Local Network privacy can block python3 from LAN hosts
             # ("No route to host"); Apple's curl is exempt.
@@ -83,23 +149,17 @@ class Oracle:
                 raise
             self.use_curl = True
             return self._rpc_curl(body)
+        return decode_reply(raw).get("result", {})
 
     def _rpc_curl(self, body):
-        r = subprocess.run(
-            ["curl", "-s", "--compressed", "-m", "10", "-H", "Content-Type: application/json",
-             self.url, "--data-binary", "@-"],
-            input=body, capture_output=True,
-        )
+        # No --compressed: identity is asked for, and decode_reply reads a
+        # gzip body whether or not LMS labels it.
+        r = run(["curl", "-s", "-m", "10", "-H", "Content-Type: application/json",
+                 "-H", "Accept-Encoding: identity", self.url, "--data-binary", "@-"],
+                input=body, text=False, timeout=15)
         if r.returncode != 0:
             raise OSError(f"curl exit {r.returncode}")
-        return self._result(json.loads(r.stdout))
-
-    @staticmethod
-    def _result(reply):
-        # A garbled reply (seen on a slow Wi-Fi link) is a failed request, not a crash.
-        if not isinstance(reply, dict):
-            raise OSError(f"unexpected JSON-RPC reply: {str(reply)[:120]}")
-        return reply.get("result", {})
+        return decode_reply(r.stdout).get("result", {})
 
     def player_rpc(self, cmd):
         return self.rpc(cmd, player=self.player_id)
@@ -273,6 +333,164 @@ def ensure_playing(oracle, album_id):
     return oracle.status()
 
 
+# -- the app in the simulator --------------------------------------------------
+
+
+def pin_simulator():
+    """SIM_NAME becomes the simulator's UDID. With two lanes two simulators
+    are booted and two workers may have a device of the same name on different
+    runtimes: every simctl call names one device exactly, never "booted"."""
+    global SIM_NAME
+    SIM_NAME = lanes.udid(SIM_NAME)
+    return SIM_NAME
+
+
+class whole_server:
+    """For a check that looks at the whole LMS, not only this lane's player
+    (P9 counts the transcoder processes in the container): holds the other
+    lanes' lock files while it runs, and fails at once when another lane is
+    running. The locks are the files `lockf -k` takes (flock)."""
+
+    def __init__(self, what):
+        self.what = what
+        self.held = []
+
+    def __enter__(self):
+        for other, path in lanes.other_locks(LANE["lane"]).items():
+            f = open(path, "a")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                self.__exit__()
+                raise CheckFailed(f"{self.what}: lane {other} is running (its lock {path} is held). "
+                                  "This check must have the server to itself: run it when the other lane is idle.") from None
+            self.held.append(f)
+        return self
+
+    def __exit__(self, *_):
+        for f in self.held:
+            f.close()
+        self.held = []
+
+
+def player_connected(oracle):
+    for p in oracle.rpc(["serverstatus", 0, 99]).get("players_loop", []):
+        if p.get("playerid") == oracle.player_id:
+            return bool(p.get("connected"))
+    return False
+
+
+def launch_app():
+    """Start the app with the run's launch arguments (LYRPLAY_LAUNCH_ARGS, as
+    run.sh). The settings run.sh seeded are in its preferences: they stay."""
+    run(["xcrun", "simctl", "launch", SIM_NAME, BUNDLE_ID,
+         *shlex.split(os.environ.get("LYRPLAY_LAUNCH_ARGS", ""))], check=True, timeout=60)
+
+
+def fresh_app(oracle, timeout=60):
+    """Quit the app and start it again, registered with LMS and stopped: what a
+    scenario gets when it runs first after run.sh. Nothing the scenarios before
+    left in the app (its download state, a plan, a recovery in flight) survives."""
+    try:
+        oracle.player_rpc(["stop"])   # nothing for the new launch to recover
+    except OSError:
+        pass
+    run(["xcrun", "simctl", "terminate", SIM_NAME, BUNDLE_ID], timeout=30)
+    deadline = time.time() + 10   # LMS has seen the old connection close: the next "connected" is the new one
+    while time.time() < deadline and oracle.player_id and player_connected(oracle):
+        time.sleep(0.5)
+    launch_app()
+    print("   … app relaunched", flush=True)
+    oracle.discover(PLAYER_NAME, timeout=timeout)
+    time.sleep(3)   # the launch's own requests (Material, status) are out
+
+
+_app_log = None
+
+
+def start_app_log(path, limit=7200):
+    """The app's log, live (`log stream`: .info lines too, which the simulator
+    does not keep for `log show`), into `path` while the scenarios run.
+    The stream never ends by itself, so it is tied down twice: it is killed
+    when this script exits, and `perl alarm` ends it after `limit` seconds even
+    if this script is killed first. Drivers: never start `log stream` in the
+    background yourself and `wait` on it (a bare `wait` held the rig lock for
+    90 minutes on 2026-12-24)."""
+    global _app_log
+    out = open(path, "w")
+    _app_log = subprocess.Popen(
+        ["perl", "-e", "alarm shift; exec @ARGV or die", str(limit),
+         "xcrun", "simctl", "spawn", SIM_NAME, "log", "stream", "--level", "info", "--style", "compact",
+         "--predicate", 'subsystem == "com.lmsstream"'],
+        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    out.close()   # the stream has its own handle
+    atexit.register(stop_app_log)
+    print(f"app log → {path}")
+
+
+def stop_app_log():
+    global _app_log
+    if _app_log is not None:
+        try:
+            os.killpg(_app_log.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            _app_log.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        _app_log = None
+
+
+class scenario_limit:
+    """A hard limit on one scenario (SIGALRM): whatever it waits on, the run
+    goes on to the next scenario and the rig lock is released in the end."""
+
+    def __init__(self, seconds=None):
+        self.seconds = seconds or SCENARIO_TIMEOUT
+
+    def _expired(self, *_):
+        raise CheckFailed(f"scenario still running after {self.seconds}s (LYRPLAY_SCENARIO_TIMEOUT): given up")
+
+    def __enter__(self):
+        self.previous = signal.signal(signal.SIGALRM, self._expired)
+        signal.alarm(self.seconds)
+
+    def __exit__(self, *_):
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, self.previous)
+
+
+def parse_args(argv, known, default):
+    """(scenario ids in run order, ids to relaunch the app before, app log path).
+    Named scenarios run in the order given, repeats included (`P1 O32 P1`);
+    with none named, `default` in table order. `--fresh` relaunches the app
+    before every scenario, `--fresh=O6,C4` before those."""
+    order, fresh, app_log = [], set(), None
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--fresh":
+            fresh = None
+        elif a.startswith("--fresh="):
+            if fresh is not None:
+                fresh |= {x.upper() for x in a.split("=", 1)[1].split(",") if x}
+        elif a == "--app-log":
+            if not args:
+                raise SystemExit("--app-log needs a file")
+            app_log = args.pop(0)
+        elif a.startswith("-"):
+            raise SystemExit(f"unknown option {a} (options: --fresh, --fresh=ID,ID, --app-log FILE)")
+        else:
+            order.append(a.upper())
+    order = order or [sid for sid in known if sid in default]
+    unknown = sorted((set(order) | (fresh or set())) - set(known))
+    if unknown:
+        raise SystemExit(f"unknown scenario(s): {', '.join(unknown)} — choose from {', '.join(known)}")
+    return order, (set(order) if fresh is None else fresh), app_log
+
+
 # -- scenarios ---------------------------------------------------------------
 
 
@@ -401,14 +619,12 @@ SCENARIOS = [
 
 
 def main():
-    known = {sid for sid, _, _ in SCENARIOS}
-    selected = set(a.upper() for a in sys.argv[1:]) or known
-    unknown = selected - known
-    if unknown:
-        print(f"unknown scenario(s): {', '.join(sorted(unknown))} — "
-              f"choose from {', '.join(sorted(known))}")
-        return 2
+    table = {sid: (label, fn) for sid, label, fn in SCENARIOS}
+    order, fresh, app_log = parse_args(sys.argv[1:], list(table), set(table))
 
+    import appinfo
+    print(f"lane {LANE['lane']}: simulator {pin_simulator()}, player {PLAYER_NAME!r}")
+    appinfo.report(SIM_NAME)
     oracle = Oracle(LMS_HOST, LMS_PORT)
     try:
         if not oracle.player_id:
@@ -420,25 +636,30 @@ def main():
     except (CheckFailed, OSError) as e:
         print(f"SETUP FAILED — {e}")
         return 1
+    if app_log:
+        start_app_log(app_log)
 
     results = []
-    for sid, label, fn in SCENARIOS:
-        if sid not in selected:
-            continue
+    for sid in order:
+        label, fn = table[sid]
         try:
-            fn(oracle, album_id)
+            with scenario_limit():
+                if sid in fresh:
+                    fresh_app(oracle)
+                fn(oracle, album_id)
             results.append((sid, label, "PASS", ""))
         except CheckFailed as e:
             results.append((sid, label, "FAIL", str(e)))
         except Exception as e:  # network errors etc. — fail the scenario, keep going
             results.append((sid, label, "FAIL", f"{type(e).__name__}: {e}"))
         print(f"{sid} {label:<24} {results[-1][2]}"
-              + (f"  — {results[-1][3]}" if results[-1][3] else ""))
+              + (f"  — {results[-1][3]}" if results[-1][3] else ""), flush=True)
 
     try:
         oracle.player_rpc(["stop"])
     except Exception:
         pass  # teardown must never eat the report
+    stop_app_log()
 
     failed = [r for r in results if r[2] == "FAIL"]
     print(f"\n{len(results) - len(failed)}/{len(results)} scenarios passed")

@@ -1,5 +1,4 @@
 // File: ContentView.swift
-// Enhanced with Material skin settings integration
 import SwiftUI
 import WebKit
 import os.log
@@ -10,23 +9,21 @@ import SafariServices  // iOS-only; absent on tvOS (which has no in-app browser)
 
 struct ContentView: View {
     @StateObject private var settings = SettingsManager.shared
-    @StateObject private var audioManager: AudioManager  // ← FIXED: Remove .shared here
+    @StateObject private var audioManager: AudioManager
     @StateObject private var slimProtoCoordinator: SlimProtoCoordinator
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var hasConnected = false
+    /// This view has seen the app without a finished setup.
+    @State private var awaitingSetup = false
     @State private var showingSettings = false
     private let logger = OSLog(subsystem: "com.lmsstream", category: "ContentView")
     @State private var isAppInBackground = false
     /// When the first appear ran the cold-launch recovery check: the scene's
     /// willEnterForeground of the same launch must not run it again.
     @State private var coldLaunchCheckedAt: Date?
-    @State private var hasLoadedInitially = false
     @State private var webView: WKWebView?
     @State private var hasConnectionError = false
-    @State private var hasHandledError = false
-    @State private var hasShownError = false
-    @State private var previousActiveServer: SettingsManager.ServerType?
     @State private var coldLaunchRecoveryChecked = false
     // bd toz7: Material link restarts (see nudgeMaterial)
     @State private var slimProtoConnections = 0
@@ -50,20 +47,15 @@ struct ContentView: View {
     @State private var loadingRetried = false
     @State private var showLoadingEscape = false
     @State private var lastCrumbState = ""
-    @State private var gaveUpLoadingAt: Date?
+    @State private var cantConnectSince: Date?
     private static let offlineBannerHeight: CGFloat = 30
     /// GH#75: hardware volume rocker → external player forwarding
     @StateObject private var volumeRocker = VolumeRockerForwarder()
 
-    /// Detect if running as iPad app on Mac (no status bar, so ignore top safe area)
-    private var isRunningOnMac: Bool {
-        ProcessInfo.processInfo.isiOSAppOnMac
-    }
-
     init() {
         os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"), "ContentView initializing with Material Settings Integration")
 
-        // ✅ FIXED: Use the same singleton instance for EVERYTHING
+        // Use the same singleton instance for EVERYTHING
         let audioMgr = AudioManager.shared
         self._audioManager = StateObject(wrappedValue: audioMgr)
 
@@ -79,8 +71,6 @@ struct ContentView: View {
             audioMgr.slimClient = coordinator
         }
         self._slimProtoCoordinator = StateObject(wrappedValue: coordinator)
-
-        os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"), "✅ FIXED: Single AudioManager and SlimProtoCoordinator instances shared")
     }
     
     var body: some View {
@@ -94,8 +84,13 @@ struct ContentView: View {
             }
         }
         .onReceive(settings.$isConfigured) { isConfigured in
-            guard isConfigured else { return }
-            hasShownError = false  // Reset error flag
+            guard isConfigured else {
+                awaitingSetup = true
+                return
+            }
+            // The publisher also delivers its current value when this view appears.
+            let setupJustFinished = awaitingSetup
+            awaitingSetup = false
             leaveCantConnectScreen()
             // Setup just finished: on first run, or after Reset All Settings and
             // setup again. A connection that already exists (from before the
@@ -103,7 +98,7 @@ struct ContentView: View {
             // server, name or player ID, so drop it and connect with the values
             // just entered. Keeping it left the player off the new server until
             // the next background/foreground cycle reconnected (bd t4o5).
-            if hasConnected || slimProtoCoordinator.isConnected {
+            if setupJustFinished && (hasConnected || slimProtoCoordinator.isConnected) {
                 os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"),
                        "🔄 Setup finished with a connection already up - reconnecting with the new settings")
                 hasConnected = true   // mainAppView's onAppear must not start a second connect
@@ -118,12 +113,9 @@ struct ContentView: View {
                 connectToLMS()
             }
         }
-        // ADD THE .sheet MODIFIER HERE (after .onReceive):
         .sheet(isPresented: $showingSettings, onDismiss: {
             // Reset error states when dismissing settings
             leaveCantConnectScreen()
-            hasShownError = false
-            hasHandledError = false
             loadError = nil
 
             // Reset All Settings: there is no server to reconnect to until setup
@@ -136,16 +128,21 @@ struct ContentView: View {
                 return
             }
 
-            // IMPROVED: Force update server settings and reconnect if ANY server setting changed
+            // Force update server settings and reconnect if ANY server setting changed
             let currentHost = settings.activeServerHost
-            let currentWebPort = settings.activeServerWebPort
             let currentSlimPort = settings.activeServerSlimProtoPort
 
             // Check if any critical settings changed (including backup server changes)
             let hostChanged = currentHost != slimProtoCoordinator.lastKnownHost
             let portChanged = currentSlimPort != Int(slimProtoCoordinator.lastKnownPort)
 
-            if hostChanged || portChanged {
+            // The web port or http/https changed with the same host and
+            // SlimProto port: the socket would stay, but the server's
+            // identity is only asked (and offline copies only downloaded) on
+            // a connection opened to the server Settings name (bd 92bz.3).
+            let webChanged = slimProtoCoordinator.connectionIsToAnotherAddressThanSettings
+
+            if hostChanged || portChanged || webChanged {
                 os_log(.info, log: OSLog(subsystem: "com.lmsstream", category: "ContentView"),
                        "🔄 Server settings changed - force updating and reconnecting (host: %{public}s, port: %d)",
                        currentHost, currentSlimPort)
@@ -189,11 +186,18 @@ struct ContentView: View {
             // Loading screen overlay that covers the entire view when loading.
             // Never over the can't-connect screen: there is no web view loading then,
             // and the loading screen would hide that screen's buttons (bd f9r0).
-            if loadingScreenVisible {
-                lyrPlayLoadingScreen
-                    .ignoresSafeArea(.all)
-                    .zIndex(1) // Ensure it appears above WebView
+            // It appears at once and fades out over the page, which is fully there
+            // below it (bd 92bz.35). Before, it went in one step and the WebView
+            // faded in, with the gray background in view between the two.
+            ZStack {
+                if loadingScreenVisible {
+                    lyrPlayLoadingScreen
+                        .ignoresSafeArea(.all)
+                        .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                }
             }
+            .animation(.easeInOut(duration: 0.5), value: loadingScreenVisible)
+            .zIndex(1) // Ensure it appears above WebView
             
             // WebView - on iOS respects top safe area for status bar, on Mac ignores all safe areas
             if let url = URL(string: materialWebURL), !hasConnectionError {
@@ -251,8 +255,7 @@ struct ContentView: View {
                 // NOT from here — a GeometryReader under .ignoresSafeArea reads 0. WebView reacts
                 // to topInset changes in updateUIView (rotation, cold launch / CarPlay foreground).
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
-                .opacity(isLoading ? 0 : 1) // Hide WebView while loading for smooth transition
-                .animation(.easeInOut(duration: 0.5), value: isLoading)
+                .opacity(isLoading ? 0 : 1) // Hidden while loading; the loading screen fades out over it
                 .onChange(of: webView) { newWebView in
                     // Pass webView reference to coordinator for Material UI refresh
                     if let webView = newWebView {
@@ -263,11 +266,6 @@ struct ContentView: View {
                 serverErrorView
             }
             
-            // Error overlay (only show when there's an error)
-            if loadError != nil {
-                errorOverlay
-            }
-
             if showsOfflineBanner {
                 offlineBanner
                     .zIndex(2)
@@ -335,7 +333,7 @@ struct ContentView: View {
                     if slimProtoCoordinator.pendingRecoveryTrigger == .none,
                        localState == "No Stream" || localState == "Stopped",
                        settings.enableAppOpenRecovery,
-                       UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil {
+                       RecoveryStore.shared.hasPositionToRestore {
                         os_log(.info, log: logger, "❄️ Cold launch + recovery data → setting appOpen trigger")
                         slimProtoCoordinator.pendingRecoveryTrigger = .appOpen
                         if slimProtoCoordinator.isConnected {
@@ -355,6 +353,9 @@ struct ContentView: View {
             // App open recovery for warm resume is handled by the phone scene's
             // UIScene.willEnterForegroundNotification below; cold launches by the block above.
         }
+        .onChange(of: hasConnectionError) { shown in
+            cantConnectSince = shown ? Date() : nil
+        }
         .onReceive(audioManager.audioPlayer.$currentStreamInfo) { _ in
             pushStreamInfoToWebView()
         }
@@ -371,14 +372,10 @@ struct ContentView: View {
             let player = isAppInBackground ? nil : slimProtoCoordinator.offlinePlayerState
             if player != offlinePlayer { offlinePlayer = player }
             if hasConnectionError && !showingSettings && slimProtoCoordinator.connectionIsLive
-                && !(gaveUpLoadingAt.map { Date().timeIntervalSince($0) < LoadingWatchdog.retryAfterGiveUp } ?? false) {
+                && LoadingWatchdog.leavesCantConnectScreen(shownSince: cantConnectSince, connectedAt: slimProtoCoordinator.connectedAt) {
                 // Launched offline and the server is back: load Material (as closing Settings does).
-                // Not right after the watchdog gave up: the can't-connect screen stays up
-                // a while instead of flashing for a second (review, bd f9r0).
                 os_log(.info, log: logger, "🌐 Server reachable again - loading Material")
                 leaveCantConnectScreen()
-                hasShownError = false
-                hasHandledError = false
                 loadError = nil
             }
             if player != nil && slimProtoCoordinator.offlinePlayerRequested {
@@ -472,56 +469,18 @@ struct ContentView: View {
         .onReceive(settings.$shouldReloadWebView) { shouldReload in
             print("🔄 shouldReloadWebView changed to: \(shouldReload)")
             if shouldReload {
-                print("🔄 Attempting to reload WebView...")
                 // Reset the trigger
                 settings.shouldReloadWebView = false
                 
                 // Force WebView reload by updating the URL with a new timestamp
                 if let webView = webView, let newURL = URL(string: materialWebURL) {
-                    print("🔄 WebView found, reloading...")
                     webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
-                    print("🔄 WebView reload requested")
+                    // This load is for the current server and login: updateUIView must
+                    // not follow it with a cached one (a login read after unlock).
+                    (webView.navigationDelegate as? WebView.Coordinator)?.requestedTarget = MaterialURL.target(of: newURL)
                 } else {
                     print("❌ WebView is nil!")
                 }
-            }
-        }
-        .onReceive(settings.$currentActiveServer) { newServer in
-            // Track previous value and update at end of handler
-            defer { previousActiveServer = newServer }
-
-            // Skip first fire (initial subscription during view creation)
-            guard let previous = previousActiveServer else {
-                os_log(.debug, log: logger, "⏭️ Skipping initial currentActiveServer subscription (value: %{public}s)", newServer.displayName)
-                return
-            }
-
-            // Skip if server didn't actually change
-            guard previous != newServer else {
-                os_log(.debug, log: logger, "⏭️ Skipping - currentActiveServer unchanged (still: %{public}s)", newServer.displayName)
-                return
-            }
-
-            // Server actually changed - reload WebView and reconnect
-            os_log(.info, log: logger, "🔄 Active server changed: %{public}s → %{public}s - reloading WebView",
-                   previous.displayName, newServer.displayName)
-
-            // Force WebView reload with new server URL
-            if let webView = webView, let newURL = URL(string: materialWebURL) {
-                webView.load(WebView.materialRequest(url: newURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
-                os_log(.info, log: logger, "✅ WebView reloaded for server switch to: %{public}s", settings.activeServerHost)
-            }
-
-            // Update SlimProto connection to new server
-            slimProtoCoordinator.updateServerSettings(
-                host: settings.activeServerHost,
-                port: UInt16(settings.activeServerSlimProtoPort)
-            )
-
-            // Reconnect SlimProto to new server
-            Task {
-                await slimProtoCoordinator.restartConnection()
-                os_log(.info, log: logger, "✅ SlimProto reconnected to: %{public}s:%d", settings.activeServerHost, settings.activeServerSlimProtoPort)
             }
         }
     }
@@ -571,7 +530,8 @@ struct ContentView: View {
             }
 
             // Nothing saved to restore (never played, or already restored).
-            guard UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil else {
+            // (Or one that waits for the server to say which LMS it is.)
+            guard RecoveryStore.shared.hasPositionToRestore else {
                 audioManager.cancelPreMute(reason: "no recovery data")
                 return
             }
@@ -596,7 +556,7 @@ struct ContentView: View {
 
                 os_log(.error, log: logger, "[APP-RECOVERY] 🎯 APP OPEN RECOVERY TRIGGERED (connection live: %{public}s)",
                        connectionWasLive ? "yes" : "no")
-                os_log(.error, log: logger, "[APP-RECOVERY] 📊 Audio format: %{public}s", settings.audioFormat.displayName)
+                os_log(.error, log: logger, "[APP-RECOVERY] 📊 Audio format: %{public}s", String(describing: settings.audioFormat))
                 os_log(.error, log: logger, "[APP-RECOVERY] 📊 Current player state: %{public}s", audioManager.getPlayerState())
 
                 // UNIFIED RECOVERY: Set trigger and let slimProtoDidConnect handle recovery (LMS_StreamTest-6lb)
@@ -761,7 +721,7 @@ struct ContentView: View {
         // Add player parameter to show only LyrPlay when iOS Player Focus is enabled
         let playerName = settings.iOSPlayerFocus ? MaterialURL.queryValue(getLyrPlayPlayerName()) : ""
 
-        // REMOVED: Cache busting timestamp - let browser cache Material skin static assets
+        // No cache busting timestamp: let the browser cache Material skin static assets
         // Material skin handles data freshness via its own API calls
 
         // Material topPad: Material's own parameter for apps that draw under the status
@@ -817,8 +777,8 @@ struct ContentView: View {
                 .foregroundColor(.white)
 
             Text(errorMessage)
-                .font(.caption)
-                .foregroundColor(.secondary)
+                .font(.subheadline)
+                .foregroundColor(.white)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal)
 
@@ -869,39 +829,32 @@ struct ContentView: View {
 
     // Error message helpers for serverErrorView
     private var errorIcon: String {
-        if let error = loadError, error.contains("Authentication") {
+        if loadError == WebView.authenticationError {
             return "lock.shield"
         }
         return "exclamationmark.triangle"
     }
 
     private var errorColor: Color {
-        if let error = loadError, error.contains("Authentication") {
+        if loadError == WebView.authenticationError {
             return .red
         }
         return .orange
     }
 
     private var errorTitle: String {
-        if let error = loadError {
-            if error.contains("Authentication") {
-                return "Authentication Required"
-            } else if error.contains("Cannot find") {
-                return "Server Not Found"
-            }
+        if loadError == WebView.authenticationError {
+            return String(localized: "Authentication Required")
         }
-        return "Connection Error"
+        return String(localized: "Connection Error")
     }
 
     private var errorMessage: String {
-        if let error = loadError {
-            if error.contains("Authentication") {
-                return "Please check your username and password in settings. Most LMS servers don't require authentication."
-            } else if error.contains("Cannot find") {
-                return "Cannot reach the server. Check your server address and network connection."
-            }
+        guard let loadError else { return String(localized: "Check your server configuration and network connection.") }
+        if loadError == WebView.authenticationError {
+            return String(localized: "Please check your username and password in settings. Most LMS servers don't require authentication.")
         }
-        return "Check your server configuration and network connection."
+        return loadError
     }
     
     // MARK: - Loading watchdog (bd f9r0)
@@ -981,9 +934,8 @@ struct ContentView: View {
     /// server answers, offlinePoll builds a new web view as for any failed load.
     private func giveUpLoading() {
         webView?.stopLoading()
-        gaveUpLoadingAt = Date()
         isLoading = false
-        loadError = "Material did not load. Check the connection, or open Settings."
+        loadError = String(localized: "Material did not load. Check the connection, or open Settings.")
         hasConnectionError = true
     }
 
@@ -1095,11 +1047,11 @@ struct ContentView: View {
 
     private var offlineBannerText: (main: String, detail: String) {
         if let offline = offlineStatus {
-            let left = offline.minutesLeft < 1 ? "under 1 min" : "\(offline.minutesLeft) min"
-            return (offline.isPaused ? "Offline · paused" : "Offline · playing saved music", "· \(left) left")
+            let left = offline.minutesLeft < 1 ? String(localized: "under 1 min left") : String(localized: "\(offline.minutesLeft) min left")
+            return (offline.isPaused ? String(localized: "Offline · paused") : String(localized: "Offline · playing saved music"), "· \(left)")
         }
         // Paused (or stopped) and the server unreachable: the copies can take over.
-        return ("Offline · saved music ready", "· \(savedMusicOffer?.minutesLeft ?? 0) min")
+        return (String(localized: "Offline · saved music ready"), "· \(String(localized: "\(savedMusicOffer?.minutesLeft ?? 0) min"))")
     }
 
     /// Material can't reach the server and freezes, but the music goes on from
@@ -1136,75 +1088,12 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.25), value: offlineStatus?.isPaused)
     }
 
-    private var errorOverlay: some View {
-        VStack {
-            Spacer()
-            
-            if let error = loadError, !hasHandledError {
-                VStack(spacing: 12) {
-                    HStack {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundColor(.red)
-                            .font(.title2)
-                        Text(error)
-                            .font(.body)
-                            .foregroundColor(.white)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.center)
-                    }
-                    
-                    Button("Check Settings") {
-                        showingSettings = true
-                    }
-                    .buttonStyle(.bordered)
-                    .foregroundColor(.blue)
-                }
-                .padding(.vertical, 20)
-                .padding(.horizontal, 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(.black.opacity(0.85))
-                        .background(
-                            RoundedRectangle(cornerRadius: 16)
-                                .stroke(.white.opacity(0.2), lineWidth: 1)
-                        )
-                )
-                .onAppear {
-                    // Only handle the error ONCE
-                    hasHandledError = true
-                    hasConnectionError = true
-                    
-                    // Auto-show settings after 10 seconds, but not while the app
-                    // is in the background: the user would come back to Settings
-                    // instead of the error. The Check Settings button stays.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) {
-                        if self.loadError != nil && !self.showingSettings && !self.showingOfflinePlayer
-                            && !self.isAppInBackground {
-                            self.showingSettings = true
-                        }
-                    }
-                }
-            }
-            
-            Spacer()
-                .frame(height: 50) // Account for home indicator
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .allowsHitTesting(loadError != nil) // Allow touches only when there's an error
-    }
-
     private func connectToLMS() {
         guard !hasConnected else { return }
 
         os_log(.info, log: logger, "Connecting to LMS server with Material Integration: %{public}s", settings.activeServerHost)
 
         audioManager.setSlimClient(slimProtoCoordinator)
-
-        // Update coordinator with current settings
-        slimProtoCoordinator.updateServerSettings(
-            host: settings.activeServerHost,
-            port: UInt16(settings.activeServerSlimProtoPort)
-        )
 
         // Only connect if not already connected (e.g., when reusing coordinator from CarPlay)
         if !slimProtoCoordinator.isConnected {
@@ -1325,6 +1214,9 @@ struct WebView: UIViewRepresentable {
     let topInset: CGFloat
     @Binding var isLoading: Bool
     @Binding var loadError: String?
+    /// `loadError` for a refused login. Compared, never shown: the can't-connect
+    /// screen has its own text for it.
+    static let authenticationError = "Authentication"
     @Binding var hasConnectionError: Bool
     @Binding var webViewReference: WKWebView?
     let onSettingsPressed: () -> Void
@@ -1359,14 +1251,14 @@ struct WebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.allowsBackForwardNavigationGestures = true
+        // Leave edge swipes to Material. WebKit can reveal an older page behind Home.
+        webView.allowsBackForwardNavigationGestures = false
         
         // Set background color to match LMS skin - CRITICAL: Set BEFORE loading
         webView.backgroundColor = UIColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1.0)
         webView.scrollView.backgroundColor = UIColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1.0)
         webView.isOpaque = false
         
-        // ADD THESE CRITICAL LINES:
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
         
@@ -1436,9 +1328,27 @@ struct WebView: UIViewRepresentable {
             recalcWebViewLayout(uiView)
         }
 
-        // Check if host changed - reload if server switched
-        if let currentURL = uiView.url, currentURL.host != url.host {
-            uiView.load(Self.materialRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData))
+        // The server or its login changed (switch, failover, or edited): load it.
+        // Another server loads with the normal cache policy: WebKit revalidates the
+        // page as its cache headers say, and Material's files carry its version in
+        // their address, so an update is normally picked up. Another login on the
+        // same server ignores the cache (MaterialURL.Reload).
+        let coordinator = context.coordinator
+        let target = MaterialURL.target(of: url)
+        let reload = MaterialURL.reload(loaded: coordinator.requestedTarget, wanted: target)
+        if reload != .none {
+            coordinator.requestedTarget = target
+            os_log(.info, log: logger, "Server or login changed - loading Material from %{public}s", target.server)
+            // Behind the loading screen, as at launch: the old server's page is not
+            // left in use while this one loads, and the first-render watch
+            // (didCommit) has a loading screen to take down. Queued before any
+            // callback of this load; not set here, inside a view update.
+            DispatchQueue.main.async {
+                guard !coordinator.isDismantled else { return }
+                coordinator.parent.isLoading = true
+            }
+            uiView.load(Self.materialRequest(url: url, cachePolicy: reload == .ignoringCache
+                                             ? .reloadIgnoringLocalAndRemoteCacheData : .useProtocolCachePolicy))
         }
     }
     
@@ -1456,6 +1366,13 @@ struct WebView: UIViewRepresentable {
         /// value (including 0) always injects once. Prevents redundant JS on every
         /// updateUIView call (which SwiftUI fires for many unrelated reasons).
         var lastInjectedTopInset: CGFloat = -1
+        /// What Material was last asked to load (server and login). Not uiView.url:
+        /// WebKit rewrites that, so deciding loads by it could load forever.
+        var requestedTarget: MaterialURL.Target
+        /// The server of the page WebKit last committed; nil before the first.
+        /// It trails requestedTarget while a load is on its way, and stays behind
+        /// when that load never commits (content process ended, load failed).
+        var committedServer: String?
         /// Set by dismantleUIView: this web view is off screen for good (bd f9r0).
         var isDismantled = false
         private let logger = OSLog(subsystem: "com.lmsstream", category: "WebViewCoordinator")
@@ -1472,8 +1389,42 @@ struct WebView: UIViewRepresentable {
         
         init(_ parent: WebView) {
             self.parent = parent
+            self.requestedTarget = MaterialURL.target(of: parent.url)
             super.init()
             os_log(.info, log: logger, "Coordinator initialized")
+        }
+
+        // MARK: - Material's first render (bd 92bz.35)
+        /// Names the page load being watched. Every new load raises it, which ends
+        /// the watch on the page before.
+        private var firstRenderWatch = 0
+
+        /// Ask the page whether Material has drawn, every pollInterval from the
+        /// commit until it has (or the page is not Material, or maxWait is up),
+        /// then take the loading screen down. Ends by itself when a new load
+        /// starts, the web view is dismantled, or the loading screen is already
+        /// down (didFinish, a failure, or a reload made with the page in view).
+        private func probeFirstRender(_ webView: WKWebView, watch: Int, committedAt: Date) {
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self, let webView, watch == self.firstRenderWatch, !self.isDismantled,
+                      self.parent.isLoading else { return }
+                webView.evaluateJavaScript(MaterialFirstRender.probeScript) { [weak self, weak webView] result, _ in
+                    guard let self, let webView, watch == self.firstRenderWatch, !self.isDismantled,
+                          self.parent.isLoading else { return }
+                    let state = (result as? String).flatMap(MaterialFirstRender.PageState.init(rawValue:))
+                    let elapsed = Date().timeIntervalSince(committedAt)
+                    guard MaterialFirstRender.decide(state: state, elapsed: elapsed) == .showPage else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + MaterialFirstRender.pollInterval) { [weak self, weak webView] in
+                            guard let webView else { return }
+                            self?.probeFirstRender(webView, watch: watch, committedAt: committedAt)
+                        }
+                        return
+                    }
+                    os_log(.info, log: self.logger, "WebView: showing the page %.2fs after commit (%{public}s)",
+                           elapsed, state?.rawValue ?? "no answer")
+                    self.parent.isLoading = false
+                }
+            }
         }
 
 
@@ -1505,6 +1456,7 @@ struct WebView: UIViewRepresentable {
         
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             os_log(.info, log: logger, "📡 WebView: Started loading Material interface")
+            firstRenderWatch += 1  // the page being watched is on its way out
             DispatchQueue.main.async {
                 guard !self.isDismantled else { return }  // bd f9r0
                 self.parent.loadError = nil
@@ -1515,13 +1467,15 @@ struct WebView: UIViewRepresentable {
         
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             // didCommit fires when the first byte of content arrives (HTML received).
-            // Show the WebView now for progressive loading instead of waiting for
-            // didFinish (all sub-resources). Users see the page building like a browser.
-            os_log(.info, log: logger, "WebView committed - showing interface (progressive load)")
-            DispatchQueue.main.async {
-                guard !self.isDismantled else { return }  // bd f9r0
-                self.parent.isLoading = false
-            }
+            // The loading screen used to go here, so a slow connection would not wait
+            // for didFinish (all sub-resources). But Material draws nothing until Vue
+            // has mounted, so the user got the web view's plain gray background
+            // instead, for seconds on a cold web view (bd 92bz.35). It now goes at
+            // Material's first render, or after MaterialFirstRender.maxWait.
+            os_log(.info, log: logger, "WebView committed - waiting for Material's first render")
+            committedServer = webView.url.map(MaterialURL.server(of:))
+            firstRenderWatch += 1
+            probeFirstRender(webView, watch: firstRenderWatch, committedAt: Date())
 
             // Inject topPad early — on slow connections, didFinish may be minutes away.
             // The DOM exists at didCommit, so the CSS variable is set while the page is
@@ -1552,7 +1506,7 @@ struct WebView: UIViewRepresentable {
                         os_log(.error, log: self.logger, "🔐 Detected 401 error page in WebView - title: %{public}s", title)
                         DispatchQueue.main.async {
                             self.parent.isLoading = false
-                            self.parent.loadError = "Authentication required - Please enter credentials in Settings"
+                            self.parent.loadError = WebView.authenticationError
                             self.parent.hasConnectionError = true
                             SettingsManager.shared.showFallbackSettingsButton = true
                         }
@@ -1575,6 +1529,9 @@ struct WebView: UIViewRepresentable {
                 // later and the 1 s re-check that stood here is gone (bd hpqx).
 
                 // CRITICAL: Inject JavaScript to handle Material's appSettings integration
+                let settingsRowName = String(localized: "LyrPlay Settings", comment: "Row in Material's menu that opens the app's settings")
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "'", with: "\\'")
                 let settingsHandlerScript = """
                 (function() {
                     console.log('LyrPlay: Injecting Material settings handler...');
@@ -1590,8 +1547,8 @@ struct WebView: UIViewRepresentable {
                     // Our listener is added after Material's, so it runs after it.
                     var nameSettingsRow = function() {
                         if (typeof TB_APP_SETTINGS !== 'undefined') {
-                            TB_APP_SETTINGS.stitle = 'LyrPlay Settings';
-                            TB_APP_SETTINGS.title = 'LyrPlay Settings';
+                            TB_APP_SETTINGS.stitle = '\(settingsRowName)';
+                            TB_APP_SETTINGS.title = '\(settingsRowName)';
                         }
                     };
                     nameSettingsRow();
@@ -1635,8 +1592,12 @@ struct WebView: UIViewRepresentable {
             // bd f9r0: reload() does nothing for a view that never committed a page
             // (it returns nil), and an off-screen view must not raise the loading
             // screen at all: either left it up with nothing to take it down.
+            // The page it has may be the old server's: a switch's load that had not
+            // committed died with the process, and reload() would bring the old
+            // server's page back under a coordinator that thinks the new one is up.
             let recovery = ContentProcessRecovery.decide(dismantled: isDismantled,
-                                                         hasPage: webView.backForwardList.currentItem != nil)
+                                                         hasPage: webView.backForwardList.currentItem != nil,
+                                                         pageIsCurrentServer: committedServer == MaterialURL.server(of: parent.url))
             os_log(.error, log: logger, "WebView content process terminated by iOS - %{public}s",
                    String(describing: recovery))
             Breadcrumbs.note("webview content process ended -> \(recovery)")
@@ -1659,7 +1620,8 @@ struct WebView: UIViewRepresentable {
                 guard !self.isDismantled else { return }  // bd f9r0
                 os_log(.debug, log: self.logger, "❌ WebView: Setting isLoading = false (didFail)")
                 self.parent.isLoading = false
-                self.parent.loadError = "Failed to load Material: \(error.localizedDescription)"
+                self.parent.loadError = String(localized: "Failed to load Material: \(error.localizedDescription)")
+                self.parent.hasConnectionError = true
                 // Enable fallback settings button on error
                 SettingsManager.shared.showFallbackSettingsButton = true
             }
@@ -1689,11 +1651,11 @@ struct WebView: UIViewRepresentable {
 
             let message: String
             if status == 401 {
-                message = "Authentication failed - Wrong username or password"
+                message = WebView.authenticationError
             } else if status == 400 && !SettingsManager.shared.activeServerWebUseHTTPS {
-                message = "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS\" in Server Config."
+                message = String(localized: "Server rejected the request (HTTP 400). If it requires HTTPS, turn on \"Use HTTPS for web interface\" for this server in Settings.")
             } else {
-                message = "Server returned HTTP \(status)"
+                message = String(localized: "Server returned HTTP \(String(status))")
             }
 
             DispatchQueue.main.async {
@@ -1721,16 +1683,6 @@ struct WebView: UIViewRepresentable {
 
             // Detect HTTP authentication errors (401) and other HTTP failures
             var isAuthError = false
-            var httpStatusCode: Int = 0
-
-            if let urlError = error as? URLError {
-                // Check for HTTP errors via underlying NSError
-                if let underlyingError = urlError.userInfo[NSUnderlyingErrorKey] as? NSError {
-                    if let httpResponse = underlyingError.userInfo["_kCFStreamErrorCodeKey"] as? Int {
-                        httpStatusCode = httpResponse
-                    }
-                }
-            }
 
             // NSURLErrorDomain with code -1012 is HTTP authentication failure
             // NSURLErrorDomain with code -1003 is cannot find host
@@ -1751,10 +1703,10 @@ struct WebView: UIViewRepresentable {
 
                 // Set specific error messages based on error type
                 if isAuthError {
-                    self.parent.loadError = "Authentication failed - Wrong username or password"
+                    self.parent.loadError = WebView.authenticationError
                     self.parent.hasConnectionError = true
                 } else {
-                    self.parent.loadError = "Connection failed: \(error.localizedDescription)"
+                    self.parent.loadError = String(localized: "Connection failed: \(error.localizedDescription)")
                     self.parent.hasConnectionError = true
                 }
 
@@ -1840,23 +1792,10 @@ struct WebView: UIViewRepresentable {
                 let urlString = url.absoluteString
                 os_log(.info, log: logger, "📄 Material requesting iframe/popup for: %{public}s", urlString.maskingURLCredentials)
                 
-                // Check if this is a server administration page (like server.log)
-                if let host = url.host {
-                    let serverHost = SettingsManager.shared.serverHost
-                    
-                    // If it's from our LMS server, load it in the main WebView
-                    if host == serverHost || host.hasSuffix(".\(serverHost)") {
-                        os_log(.info, log: logger, "✅ Loading LMS admin page in main WebView: %{public}s", urlString.maskingURLCredentials)
-                        
-                        // Load the URL in the main WebView instead of creating a new one
-                        webView.load(navigationAction.request)
-                        return nil
-                    }
-                }
-                
-                // For external URLs (Material weblinks open via window.open, which routes here),
-                // present an in-app Safari sheet instead of ejecting to the system Safari app.
-                os_log(.info, log: logger, "🌐 Opening external URL in in-app Safari sheet: %{public}s", urlString.maskingURLCredentials)
+                // Material weblinks and LMS's own pages (Default skin settings) open via
+                // window.open, which routes here. Never load one in this web view: it
+                // replaces Material, with no way back.
+                os_log(.info, log: logger, "🌐 Opening URL in in-app Safari sheet: %{public}s", urlString.maskingURLCredentials)
                 presentInAppBrowser(url, from: webView)
             }
 
@@ -1870,6 +1809,8 @@ struct WebView: UIViewRepresentable {
         /// back to player controls. This whole file is iOS-only (it uses WKWebView); the
         /// `canImport(SafariServices)` guard just keeps the new dependency honestly conditional.
         private func presentInAppBrowser(_ url: URL, from webView: WKWebView) {
+            // A relative link takes over the login in Material's own address.
+            let url = MaterialURL.withoutLogin(url)
             #if canImport(SafariServices)
             // SFSafariViewController only supports http/https; anything else falls through to the system.
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {

@@ -28,3 +28,31 @@ struct MonotonicGate {
         return true
     }
 }
+
+/// Orders the replies of the 3 s status poll (5 s timeout, so two can be in
+/// flight and land reversed) and drops one issued for another server or
+/// another SlimProto connection: its time belongs to a different session.
+/// Main thread only, like MonotonicGate.
+struct StatusPollGate {
+    struct Stamp: Equatable {
+        let seq: Int
+        let server: String
+        let connection: Date?
+    }
+
+    private var issued = 0
+    private var gate = MonotonicGate()
+
+    /// Stamps a poll as it is sent.
+    mutating func stamp(server: String, connection: Date?) -> Stamp {
+        issued += 1
+        return Stamp(seq: issued, server: server, connection: connection)
+    }
+
+    /// True if the reply is for the current server and connection and newer
+    /// than every reply admitted so far.
+    mutating func admit(_ stamp: Stamp, server: String, connection: Date?) -> Bool {
+        guard stamp.server == server, stamp.connection == connection else { return false }
+        return gate.admit(stamp.seq)
+    }
+}

@@ -11,7 +11,12 @@ struct ContentView: View {
     @State private var remoteCommandsRegistered: Bool = false
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "tvOSContentView")
-    private let pollTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    private let pollTimer: Publishers.Autoconnect<Timer.TimerPublisher>
+
+    /// `pollInterval`: tests set it so one path at a time is under test.
+    init(pollInterval: TimeInterval = 1.0) {
+        pollTimer = Timer.publish(every: pollInterval, on: .main, in: .common).autoconnect()
+    }
 
     var body: some View {
         Group {
@@ -61,19 +66,18 @@ struct ContentView: View {
                 // Attached at TabView level so it catches the press regardless of which
                 // tab/sub-view has focus. Both this and MPRC route to sendLockScreenCommand.
                 // With another player chosen (bd 9dtq) the press controls it.
-                .onPlayPauseCommand {
-                    if ControlledPlayer.shared.isRemote {
-                        ControlledPlayer.shared.togglePlayPause()
-                    } else {
-                        coordinator.toggleLockScreenPlayPause()
-                    }
-                }
+                .playPauseTogglesChosenPlayer(coordinator)
             } else {
                 connectingView
             }
         }
         .onAppear { startPlayerRegistration() }
         .onReceive(pollTimer) { _ in refreshConnectionStatus() }
+        // LMS's first frame on a new connection: the socket is alive and LMS has
+        // read our HELO, so show the tabs now, not at the next tick of the 1 s
+        // poll. (It does not say JSON-RPC is ready.) A server that drops us or
+        // never sends a frame is left to the poll.
+        .onReceive(NotificationCenter.default.publisher(for: .slimProtoSessionEstablished)) { _ in refreshConnectionStatus() }
     }
 
     // MARK: - Connecting state
@@ -156,7 +160,10 @@ struct ContentView: View {
         // (startPlayerRegistration) and points it at the new server. A new
         // one would run next to this one with the same player MAC, as
         // Change Server did (CLAUDE.md rule #8).
-        coordinator?.disconnect()
+        // End the session before the settings go: playback stops, the
+        // connection (also one still connecting) closes without saving a
+        // position, and late replies write nothing (bd 92bz.11).
+        coordinator?.endSessionForReset()
         coordinator = nil
         unregisterRemoteCommands()
         ControlledPlayer.shared.selectThisDevice()
@@ -299,6 +306,21 @@ struct ContentView: View {
         center.previousTrackCommand.removeTarget(nil)
         center.changePlaybackPositionCommand.removeTarget(nil)
         remoteCommandsRegistered = false
+    }
+}
+
+extension View {
+    /// Siri Remote Play/Pause for the player chosen in the picker. A
+    /// fullScreenCover and a `.searchable` screen do not pass the press on to
+    /// the TabView, so each needs this itself.
+    func playPauseTogglesChosenPlayer(_ coordinator: SlimProtoCoordinator) -> some View {
+        onPlayPauseCommand {
+            if ControlledPlayer.shared.isRemote {
+                ControlledPlayer.shared.togglePlayPause()
+            } else {
+                coordinator.toggleLockScreenPlayPause()
+            }
+        }
     }
 }
 

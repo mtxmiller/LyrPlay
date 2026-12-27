@@ -6,11 +6,63 @@ import os.log
 
 protocol SlimProtoCommandHandlerDelegate: AnyObject {
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float)
-    func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) // NEW: For gapless push streams. autostart from SlimProto strm packet ('0'/'1' for direct, '0' = wait for u).
+    func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) // For gapless push streams. autostart from SlimProto strm packet ('0'/'1' for direct, '0' = wait for u).
     func didPauseStream()
     func didResumeStream()
     func didStopStream()
+    func didFlushStream()
     func didReceiveStatusRequest()
+}
+
+/// Where a synchronized unpause hands its start deadline (the coordinator).
+protocol SlimProtoSyncStartTarget: AnyObject {
+    /// `deadline` is on the `systemUptime` clock, in seconds.
+    func startAtJiffies(_ deadline: TimeInterval)
+}
+
+extension SlimProtoCoordinator: SlimProtoSyncStartTarget {}
+
+extension SlimProtoCommandHandlerDelegate {
+    /// strm 'f' is a stop to a delegate that does not tell them apart.
+    func didFlushStream() { didStopStream() }
+}
+
+/// The volume LMS gave as the listener's, and what its audg frames did since.
+struct ListenerVolume {
+    let source: String
+    let gain: Float
+    private var last: Float
+    /// Only the steps of a fade-out came: the volume first, then ever lower ones.
+    private var fadeOut = true
+    private var paused = false
+
+    init(source: String, volume: Double) {
+        self.source = source
+        gain = Self.gain(volume: volume)
+        last = gain
+    }
+
+    mutating func received(_ volume: Float) {
+        // Gains are sent in 1/65536; the fade computes its first step anew.
+        func isGain(_ v: Float) -> Bool { abs(v - gain) <= gain * 0.005 + 1 / 65536 }
+        fadeOut = fadeOut && !paused && (volume < last || (isGain(volume) && isGain(last)))
+        last = volume
+    }
+
+    mutating func serverPaused() { paused = last == 0 }
+
+    /// What an offline Play is heard at. A frame other than LMS's fade before a
+    /// pause may be a newer volume: the lower one, then.
+    var offlineGain: Float { fadeOut && paused ? gain : min(gain, last) }
+
+    /// LMS's volume (0-100, negative when muted) as the gain in its audg frame:
+    /// Slim/Player/SqueezePlay.pm getVolumeParameters, Squeezebox2.pm getVolume and dBToFixed.
+    static func gain(volume: Double) -> Float {
+        guard volume > 0 else { return 0 }
+        let dB = volume > 25 ? 37.0 / 75 * (min(volume, 100) - 100) : 1.48 * volume - 74
+        let gain = pow(10, dB / 20)
+        return Float(dB >= -30 ? floor(gain * 256 + 0.5) / 256 : floor(gain * 65536 + 0.5) / 65536)
+    }
 }
 
 class SlimProtoCommandHandler: ObservableObject {
@@ -20,7 +72,7 @@ class SlimProtoCommandHandler: ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "SlimProtoCommands")
     
     // MARK: - State
-    private var isStreamActive = false
+    private(set) var isStreamActive = false
     var isPausedByLockScreen = false
     private var lastKnownPosition: Double = 0.0
     private var isManualSkipInProgress = false
@@ -36,7 +88,7 @@ class SlimProtoCommandHandler: ObservableObject {
         os_log(.info, log: logger, "SlimProtoCommandHandler initialized with FLAC support")
     }
     
-    // MARK: - Command Processing (ENHANCED with SETD support)
+    // MARK: - Command Processing
     func processCommand(_ command: SlimProtoCommand) {
         switch command.type {
         case "strm":
@@ -90,7 +142,7 @@ class SlimProtoCommandHandler: ObservableObject {
                 // Server is setting our player name
                 let nameData = payload.subdata(in: 1..<payload.count)
                 if let newName = String(data: nameData, encoding: .utf8) {
-                    let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedName = SettingsManager.cleanPlayerName(newName)
                     os_log(.info, log: logger, "📛 Server setting player name to: '%{public}s'", trimmedName)
                     
                     // Update our settings with the server-provided name
@@ -168,7 +220,7 @@ class SlimProtoCommandHandler: ObservableObject {
         streamCommand == UInt8(ascii: "s") && formatName(forStrmFormatByte: format) == nil
     }
 
-    // MARK: - Stream Command Processing (UPDATED for FLAC)
+    // MARK: - Stream Command Processing
     private func processServerCommand(_ command: String, payload: Data) {
         guard command == "strm" else { return }
 
@@ -193,7 +245,6 @@ class SlimProtoCommandHandler: ObservableObject {
 
             let commandChar = String(UnicodeScalar(streamCommand) ?? "?")
 
-            // NEW CODE (only log for non-status commands):
             if streamCommand != UInt8(ascii: "t") {  // 't' = status request
                 os_log(.info, log: logger, "🎵 Server strm - command: '%{public}s' (%d), format: %d (0x%02x), replayGain: %.4f",
                        commandChar, streamCommand, format, format, replayGainFloat)
@@ -207,20 +258,14 @@ class SlimProtoCommandHandler: ObservableObject {
 
             if Self.rejectsFormat(streamCommand: streamCommand, format: format) {
                 os_log(.error, log: logger, "❓ Unknown format: %d (0x%02x)", format, format)
-                os_log(.info, log: logger, "🔄 Rejecting unknown format, requesting transcode")
                 slimProtoClient?.sendStatus("STMn")
                 return
             }
 
-            if streamCommand == UInt8(ascii: "s") {
-                os_log(.info, log: logger, "✅ Server offering %{public}s", formatName)
-            }
-
-
             if payload.count > 24 {
                 let httpData = payload.subdata(in: 24..<payload.count)
                 if let httpRequest = String(data: httpData, encoding: .utf8) {
-                    os_log(.info, log: logger, "HTTP request for %{public}s: %{public}s", formatName, httpRequest)
+                    os_log(.info, log: logger, "HTTP request for %{public}s: %{public}s", formatName, Self.strmRequestSummary(httpRequest))
                     
                     if let extractedURL = extractURLFromHTTPRequest(httpRequest) {
                         // Inject credentials into URL for password-protected LMS servers
@@ -237,16 +282,16 @@ class SlimProtoCommandHandler: ObservableObject {
                         switch streamCommand {
                         case UInt8(ascii: "s"): // start
                             handleStartCommand(url: url, format: formatName, startTime: 0.0, replayGain: replayGainFloat, autostart: autostart)
-                        case UInt8(ascii: "p"): // pause (PHASE 4: check for timed pause)
+                        case UInt8(ascii: "p"): // pause (check for timed pause)
                             // For strm 'p', replay_gain field may contain interval for timed pause (play silence)
                             let interval = replayGainFixed  // Interval in milliseconds
                             handlePauseCommand(interval: interval)
-                        case UInt8(ascii: "u"): // unpause (PHASE 2: with timing for sync)
+                        case UInt8(ascii: "u"): // unpause (with timing for sync)
                             // For strm 'u' commands, replay_gain field contains jiffies timestamp (not actual gain)
                             // Extract jiffies from bytes 14-17 (same as replay_gain field)
                             let jiffiesTimestamp = replayGainFixed  // Already extracted above
                             handleUnpauseCommand(jiffies: jiffiesTimestamp)
-                        case UInt8(ascii: "a"): // skip ahead (PHASE 4: sync drift correction)
+                        case UInt8(ascii: "a"): // skip ahead (sync drift correction)
                             // For strm 'a', replay_gain field contains interval to skip ahead (consume buffer)
                             let interval = replayGainFixed  // Interval in milliseconds
                             handleSkipAheadCommand(interval: interval)
@@ -276,14 +321,14 @@ class SlimProtoCommandHandler: ObservableObject {
                 case UInt8(ascii: "s"): // start - but no URL!
                     os_log(.error, log: logger, "🚨 Server sent START command but no HTTP data!")
                     slimProtoClient?.sendStatus("STMn")
-                case UInt8(ascii: "p"): // pause (PHASE 4: check for timed pause)
+                case UInt8(ascii: "p"): // pause (check for timed pause)
                     let interval = replayGainFixed
                     handlePauseCommand(interval: interval)
-                case UInt8(ascii: "u"): // unpause (PHASE 2: with timing for sync)
+                case UInt8(ascii: "u"): // unpause (with timing for sync)
                     // For strm 'u' commands, replay_gain field contains jiffies timestamp
                     let jiffiesTimestamp = replayGainFixed  // Already extracted above
                     handleUnpauseCommand(jiffies: jiffiesTimestamp)
-                case UInt8(ascii: "a"): // skip ahead (PHASE 4: sync drift correction)
+                case UInt8(ascii: "a"): // skip ahead (sync drift correction)
                     let interval = replayGainFixed
                     handleSkipAheadCommand(interval: interval)
                 case UInt8(ascii: "q"): // stop
@@ -331,16 +376,13 @@ class SlimProtoCommandHandler: ObservableObject {
         // Route streams based on autostart mode - all formats use same logic
         if isDirectStream {
             // Direct stream - use push stream for gapless (autostart 0 or 1)
-            os_log(.info, log: logger, "📊 Routing to DIRECT stream (push stream for gapless)")
             delegate?.didStartDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain, autostart: autostart)
         } else {
             // HTTP URL stream - use traditional pull stream (autostart 2 or 3)
-            os_log(.info, log: logger, "🌐 Routing to HTTP stream (traditional URL stream)")
             delegate?.didStartStream(url: url, format: format, startTime: startTime, replayGain: replayGain)
         }
     }
 
-    // ADD THESE NEW METHODS:
     func handleStreamConnected() {
         os_log(.info, log: logger, "🔗 Stream connected - track transition complete")
         waitingForNextTrack = false  // Reset flag - stream successfully created
@@ -357,13 +399,7 @@ class SlimProtoCommandHandler: ObservableObject {
         return waitingForNextTrack
     }
 
-    // REMOVED: HTTP header handling - let StreamingKit handle format detection naturally
-    // func handleHTTPHeaders(_ headers: String) {
-    //     os_log(.info, log: logger, "📄 HTTP headers received")
-    //     slimProtoClient?.sendRESP(headers)
-    // }
-    
-    // PHASE 4: Enhanced pause command with timed pause support for sync drift correction
+    // Pause command with timed pause support for sync drift correction
     private func handlePauseCommand(interval: UInt32 = 0) {
         if interval == 0 {
             // Regular pause (no interval)
@@ -378,7 +414,7 @@ class SlimProtoCommandHandler: ObservableObject {
             // Note: SimpleTimeTracker in coordinator handles time tracking
 
             delegate?.didPauseStream()
-            // REMOVED: client status sending - let coordinator handle it
+            // The coordinator sends the STMp.
         } else {
             // Timed pause - play silence for interval milliseconds (sync drift correction)
             let intervalSeconds = TimeInterval(interval) / 1000.0
@@ -387,7 +423,6 @@ class SlimProtoCommandHandler: ObservableObject {
             // Forward to coordinator which routes to AudioManager → AudioPlayer
             if let coordinator = delegate as? SlimProtoCoordinator {
                 coordinator.playSilence(duration: intervalSeconds)
-                os_log(.debug, log: logger, "✅ Timed pause initiated")
             } else {
                 os_log(.error, log: logger, "❌ Cannot access coordinator for timed pause - falling back to regular pause")
                 delegate?.didPauseStream()
@@ -403,7 +438,6 @@ class SlimProtoCommandHandler: ObservableObject {
         // Forward to coordinator which routes to AudioManager → AudioPlayer
         if let coordinator = delegate as? SlimProtoCoordinator {
             coordinator.skipAhead(duration: intervalSeconds)
-            os_log(.debug, log: logger, "✅ Skip ahead initiated")
         } else {
             os_log(.error, log: logger, "❌ Cannot access coordinator for skip ahead")
         }
@@ -428,8 +462,10 @@ class SlimProtoCommandHandler: ObservableObject {
         return SlimProtoStatTelemetry()
     }
 
-    // PHASE 2: Enhanced unpause command with synchronized start timing
-    func handleUnpauseCommand(jiffies: UInt32 = 0) {
+    // Unpause command with synchronized start timing
+    /// The clock parameters are for tests.
+    func handleUnpauseCommand(jiffies: UInt32 = 0, uptimeSeconds: TimeInterval? = nil,
+                              baseUptime: TimeInterval = SlimProtoClient.jiffiesBaseUptime) {
         os_log(.info, log: logger, "▶️ Server unpause command (jiffies: %u)", jiffies)
 
         // The user paused on the phone and LMS has not confirmed it: this 'u'
@@ -457,7 +493,7 @@ class SlimProtoCommandHandler: ObservableObject {
             }
         }
 
-        // PHASE 2+3: Handle synchronized unpause with jiffies timestamp
+        // Handle synchronized unpause with jiffies timestamp
         if jiffies == 0 {
             // Immediate unpause - no synchronization needed
             os_log(.info, log: logger, "▶️ Immediate unpause (jiffies=0) - starting playback now")
@@ -465,19 +501,22 @@ class SlimProtoCommandHandler: ObservableObject {
             delegate?.didResumeStream()
         } else {
             // Synchronized unpause - start at specific jiffies time
-            // Convert jiffies (milliseconds) to TimeInterval (seconds)
-            let startAtJiffies = TimeInterval(jiffies) / 1000.0
+            // Convert wrapping 32-bit jiffies (milliseconds) to a deadline on the
+            // unwrapped systemUptime clock (seconds) that the start timers compare with
+            let now = uptimeSeconds ?? ProcessInfo.processInfo.systemUptime
+            let startAtJiffies = SlimProtoClient.appSyncStartDeadline(
+                targetJiffies: jiffies, uptimeSeconds: now, baseUptime: baseUptime)
 
-            os_log(.info, log: logger, "🎯 Synchronized unpause - start at jiffies %.3f seconds", startAtJiffies)
+            // Never log the deadline itself: it is raw system uptime.
+            os_log(.info, log: logger, "🎯 Synchronized unpause - start at jiffies %u, in %.0f ms",
+                   jiffies, (startAtJiffies - now) * 1000)
 
             // Call AudioPlayer.startAt() for synchronized multi-room playback
-            if let coordinator = delegate as? SlimProtoCoordinator {
+            if let coordinator = delegate as? SlimProtoSyncStartTarget {
                 // Forward to coordinator which routes to AudioManager → AudioPlayer
                 coordinator.startAtJiffies(startAtJiffies)
 
                 isPausedByLockScreen = false
-
-                os_log(.debug, log: logger, "✅ Synchronized start initiated via coordinator")
             } else {
                 // Fallback if coordinator not available
                 os_log(.error, log: logger, "❌ Cannot access coordinator for synchronized start - falling back to immediate resume")
@@ -506,7 +545,7 @@ class SlimProtoCommandHandler: ObservableObject {
         isStreamActive = false
         lastKnownPosition = 0.0
         
-        delegate?.didStopStream()
+        delegate?.didFlushStream()
         slimProtoClient?.sendStatus("STMf")
     }
     
@@ -555,8 +594,43 @@ class SlimProtoCommandHandler: ObservableObject {
         let path = parts[1]
         let fullURL = settings.buildURLString(path: path)
         
-        os_log(.info, log: logger, "🔍 Extracted stream URL: %{public}s", fullURL)
+        os_log(.info, log: logger, "🔍 Extracted stream URL: %{public}s",
+               settings.buildURLString(path: Self.pathWithoutQueryValues(path)))
         return fullURL
+    }
+
+    /// What a strm command's HTTP request is logged as: the method, the path with
+    /// its query values removed (names kept) and the names of the headers. Never
+    /// header values or a body: LMS adds Authorization and Cookie lines, and a
+    /// remote station's request can carry tokens. bd 92bz.2
+    static func strmRequestSummary(_ httpRequest: String) -> String {
+        let lines = httpRequest.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let requestLine = (lines.first ?? "").components(separatedBy: " ")
+        let method = requestLine.first ?? ""
+        let path = requestLine.count >= 2 ? pathWithoutQueryValues(requestLine[1]) : ""
+        // Headers end at the first empty line; what follows is a body.
+        let names = lines.dropFirst().prefix { !$0.isEmpty }.compactMap { line -> String? in
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            let name = line[..<colon]
+            let isName = !name.isEmpty && name.count <= 40
+                && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+            return isName ? String(name) : nil
+        }
+        return "\(method) \(path) [headers: \(names.joined(separator: ", "))]"
+    }
+
+    /// A request path for the log: `/stream.mp3?player=…&x=…`. Query values and
+    /// any fragment are dropped, and a login if the path is a whole URL.
+    static func pathWithoutQueryValues(_ path: String) -> String {
+        let beforeFragment = path.prefix { $0 != "#" }
+        guard let mark = beforeFragment.firstIndex(of: "?") else {
+            return String(beforeFragment).maskingURLCredentials
+        }
+        let names = beforeFragment[beforeFragment.index(after: mark)...]
+            .split(separator: "&")
+            .map { String($0.prefix { $0 != "=" }) + "=…" }
+        return String(beforeFragment[..<mark]).maskingURLCredentials + "?" + names.joined(separator: "&")
     }
     
     // MARK: - Public Interface
@@ -619,16 +693,6 @@ class SlimProtoCommandHandler: ObservableObject {
         skipProtectionTimer = nil
     }
     
-    var streamState: String {
-        if !isStreamActive {
-            return "Stopped"
-        } else if isPausedByLockScreen {
-            return "Paused"
-        } else {
-            return "Playing"
-        }
-    }
-    
     
     // MARK: - Volume Command Processing
     // AUDG packet layout (slimserver Squeezebox2.pm pack 'NNCCNN'):
@@ -672,7 +736,7 @@ class SlimProtoCommandHandler: ObservableObject {
         #endif
 
         if let coordinator = delegate as? SlimProtoCoordinator {
-            coordinator.setPlayerVolume(clampedVolume)
+            coordinator.setPlayerVolume(clampedVolume, fixed: dvc == 0)
         }
     }
 

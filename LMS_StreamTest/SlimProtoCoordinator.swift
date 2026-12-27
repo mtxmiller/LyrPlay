@@ -4,17 +4,28 @@ import Foundation
 import Combine
 import UIKit
 import os.log
+import AVFoundation
 #if os(iOS)
 import WebKit
 import MediaPlayer
-import AVFoundation
 #endif
 
 extension Notification.Name {
     static let slimProtoDidConnect = Notification.Name("SlimProtoDidConnect")
+    #if os(tvOS)
+    /// A reply of the 3 s status poll for this player, as userInfo["result"]
+    /// (Up Next follows the queue from it instead of polling itself).
+    static let lmsPlayerStatusPolled = Notification.Name("LMSPlayerStatusPolled")
+    #endif
+    /// The server sent its first frame on the current connection (main
+    /// thread). The socket is alive and LMS has read our HELO; it does not
+    /// say JSON-RPC is ready.
+    static let slimProtoSessionEstablished = Notification.Name("SlimProtoSessionEstablished")
     /// Settings changed the player's ReplayGain mode; `userInfo["mode"]` is the
     /// raw value. The offline copies' gain follows (bd i1qs).
     static let replayGainModeChanged = Notification.Name("LyrPlayReplayGainModeChanged")
+    /// The login of a server was saved to the Keychain (SettingsManager).
+    static let serverLoginChanged = Notification.Name("LyrPlayServerLoginChanged")
 }
 
 // MARK: - Recovery Trigger Types
@@ -31,11 +42,11 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Components
     private let client: SlimProtoClient
     private let commandHandler: SlimProtoCommandHandler
-    private let connectionManager: SlimProtoConnectionManager
+    let connectionManager: SlimProtoConnectionManager
     private let audioManager: AudioManager
-    private let simpleTimeTracker: SimpleTimeTracker // NEW: Material-style time tracking
+    private let simpleTimeTracker: SimpleTimeTracker // Material-style time tracking
     #if os(iOS)
-    private weak var webView: WKWebView? // NEW: WebView for Material UI refresh
+    private weak var webView: WKWebView? // WebView for Material UI refresh
     #endif
     
     // MARK: - Dependencies
@@ -43,7 +54,7 @@ class SlimProtoCoordinator: ObservableObject {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "SlimProtoCoordinator")
     
     
-    // MARK: - Settings Tracking (ADD THESE LINES)
+    // MARK: - Settings Tracking
     private(set) var lastKnownHost: String = ""
     private(set) var lastKnownPort: UInt16 = 3483
     private var playbackHeartbeatTimer: Timer?
@@ -71,8 +82,10 @@ class SlimProtoCoordinator: ObservableObject {
     // only (all fetch sites dispatch to main), so no atomics needed. The accept
     // decision lives in MonotonicGate so it is unit-testable in isolation —
     // applyParsedMetadata depends on AudioManager and isn't unit-testable.
-    private var metadataFetchSeq: Int = 0
+    private(set) var metadataFetchSeq: Int = 0
     private var metadataGate = MonotonicGate()
+    // Same guard for the 3 s status poll, plus the server and connection it was sent on.
+    private var statusPollGate = StatusPollGate()
 
     // MARK: - Background State Tracking
     private var isAppInBackground: Bool = false
@@ -86,10 +99,11 @@ class SlimProtoCoordinator: ObservableObject {
     private var wasPlayingBeforeDisconnect: Bool = false
 
     // Slow link (bd jbbf, tes3; policies in LinkStarvationPolicy.swift)
-    /// When the user's pause was applied on the phone and LMS has yet to confirm it (strm 'p').
+    /// When the user's pause was applied on the phone; nil once LMS has carried it out
+    /// (strm 'p', or its status says so): what plays after that is a new wish.
     private var userPausePendingSince: Date?
     /// The user's latest pause press; a later play, next, previous or stop clears it.
-    /// A pause whose send was delayed (reconnect wait, the 0.5 s wait, a retry) is
+    /// A pause whose send was delayed (reconnect wait, a retry) is
     /// dropped when it no longer matches: it would land on top of the newer command
     /// (bd th5j, car log 2026-12-04: pause then play 0.9 s apart on a dead connection).
     private var userPauseIntent: UUID?
@@ -149,6 +163,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// strm may hand back too (device log 2026-10-21 15:52: the retry re-sent
     /// a target 15 s behind the copy, and the stream restarted the song there).
     private func retargetRetryToPlayingCopy() {
+        dropRecoveryTargetsOfAnotherServer()
         guard let copy = playingCopy, audioManager.getPlayerState() == "Playing",
               let kept = audibleRecoveryTarget, kept.index == copy.index else { return }
         let position = audioManager.getAudioPlayerTimeForFallback()
@@ -228,14 +243,71 @@ class SlimProtoCoordinator: ObservableObject {
     /// the new stream waiting forever (bd 6lvg, captured in the outage rig).
     private var lastConnectedAt: Date?
     private var lastServerStreamStartAt: Date?
+    /// nil: LMS hasn't said, or the output is fixed at 100%.
+    private var listenerVolume: ListenerVolume?
+    private var volumeQuestion: (id: UUID, task: URLSessionDataTask?)?
+    /// `lastServerStreamStartAt` of the stream whose download was cut.
+    private var cutStreamStartedAt: Date?
+    /// The last jump over a cut download, and how much audio was still buffered then.
+    private var lastCutJump: (at: Date, buffered: Double)?
     /// When the last STMd went out. A strm after it is LMS's answer: the next song.
     private var decodeEndSentAt: Date?
     /// When our own silent recovery sent its jump (main thread). The stream LMS
     /// starts right after is that jump's, not LMS restarting a playing client.
     private var silentRecoveryJumpSentAt: Date?
-    /// The server ("host:port") of the last connection in this process: a
-    /// reconnect HELO is only for the server that has our session.
-    private var sessionServer: String?
+    /// The server ("host:port", SlimProto) that has our session: the one
+    /// the last connection LMS SPOKE on was opened to, taken from the socket
+    /// (Settings may have moved on while it connected). A reconnect HELO is
+    /// only for that server. A socket that connects and stays silent (a
+    /// tunnel or proxy with no LMS behind it, bd 92bz.20) takes nothing over.
+    private(set) var sessionServer: String?
+    /// The connection (`streamConnectionEpoch`) the session was handed to:
+    /// set by the first frame the server sends on it.
+    private var sessionEstablishedOnEpoch: Int?
+    /// From the start of a deliberate disconnect to the next connection:
+    /// nothing that still arrives on the old socket counts for the session.
+    private var connectionTearingDown = false
+    /// What is known about the LMS behind the current connection (bd 92bz.3,
+    /// part 4): see ServerVerification. Main thread only.
+    private(set) var serverVerification: ServerVerification = .none
+    /// When the current connection's identity was asked (for `identityAnswerWait`).
+    private var identityAskedAt: Date?
+    /// A saved position waits this long for the web port's first answer on a
+    /// new connection before it is used on what is recorded for the address.
+    static let identityAnswerWait: TimeInterval = 1.5
+    /// LMS lists a player as connected for up to ~20 s after its connection
+    /// died silently (Slimproto.pm check_all_clients), and a second device
+    /// with our MAC is listed too: an address recorded as one LMS is only
+    /// recorded as another after it listed us twice, this far apart, on one
+    /// connection.
+    static var staleListingWindow: TimeInterval = 20
+    /// The first listing by another LMS than the address is recorded as.
+    private var changedAddressListing: (token: ServerIdentityProbe.Token, identity: ServerIdentity, at: Date)?
+    /// The address the connection LMS's current stream arrived on was opened to.
+    private var streamArrivedAt: ServerEndpoint?
+    /// `RecoveryStore.generation` the jump targets kept in memory are for
+    /// (`audibleRecoveryTarget`, `reconnectTarget`, `handbackCandidate`).
+    private var recoveryTargetsGeneration = 0
+    /// The server the saved copies' session is on (bd 92bz.3): the one the
+    /// last ESTABLISHED socket was opened to (from the socket, as
+    /// `recoverySession`; Settings may have moved on while it connected), or
+    /// the server in Settings when saved music was started with no
+    /// connection yet. See `LifeboatCache.Connection.resolve`.
+    private var copiesSession: ServerIdentityProbe.Target?
+    /// Whose saved copy is in use, and what a change of server left to stop.
+    var copyOwnership = CopyOwnership()
+    /// The connection LMS's current stream arrived on, and the LMS verified
+    /// on a connection (by `streamConnectionEpoch`): together, the server
+    /// that supplied the stream. A copy takes over from a stream only if it
+    /// is that server's (`streamIsFromCopiesServer`), and only that server's
+    /// stream teaches what its FLAC files stream as.
+    private var streamArrivedOnEpoch: Int?
+    private var verifiedOnEpoch: [Int: ServerIdentity] = [:]
+    /// The server Settings named when automatic failover first moved them
+    /// with no connection, and the servers failover moves between: until a
+    /// socket is established the saved copies stay those of the session
+    /// (an attempt that reaches nothing changes nothing). nil otherwise.
+    private var failoverPending: (from: ServerIdentityProbe.Target, configured: [ServerIdentityProbe.Target], userSwitches: Int)?
     /// The streaming track's decode ended while we couldn't reach the server.
     /// A cut download ends exactly like a finished one, so its STMd (and the
     /// STMu when the buffer drains) wait until a reconnect HELO, when LMS can
@@ -246,7 +318,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// Where the audio was (track, time) when a reconnect HELO went out under
     /// an outage hold. After LMS's 300s forget time it ignores the bit and
     /// restarts at its own saved position; this is where to put it instead.
-    private var reconnectTarget: RecoveryTarget?
+    var reconnectTarget: RecoveryTarget?
     /// reconnectTarget is where downloaded copies took us: any track, not just LMS's.
     private var reconnectTargetFromLifeboat = false
     /// The song at reconnectTarget's index when the HELO went out (id, duration).
@@ -256,7 +328,13 @@ class SlimProtoCoordinator: ObservableObject {
     /// LMS's forgotten-player restart was muted (it would play the wrong place).
     private var lifeboatRestartMuted = false
     /// Downloaded copies of the queue (ride out network loss, phase 2).
-    private let lifeboat = LifeboatCache()
+    /// The cache asks which server this is before every use and exposes only
+    /// that server's copies (bd 92bz.3): see `lifeboatConnection`.
+    private lazy var lifeboat: LifeboatCache = {
+        let cache = LifeboatCache(connection: { [unowned self] in self.lifeboatConnection })
+        cache.onServerChange = { [weak self] server in self?.savedCopiesServerChanged(to: server) }
+        return cache
+    }()
     /// Playing a downloaded copy now (no stream from LMS).
     private var lifeboatActive = false
     /// A downloaded copy of a LATER track played since LMS last streamed to
@@ -266,6 +344,69 @@ class SlimProtoCoordinator: ObservableObject {
     private var lifeboatUsed = false
     private var lifeboatWatchTimer: Timer?
     private var lifeboatPlanAt: Date?
+    /// Orders the plan replies: one older than the last applied is dropped.
+    private var lifeboatPlanIssued = 0
+    private var lifeboatPlanGate = MonotonicGate()
+    /// When the identity probe of this connection ended without a verified
+    /// server (a 401, our player not listed): asked again at most every
+    /// `identityReprobeInterval` while a download plan waits for it.
+    private var identityProbeEndedAt: Date?
+    static let identityReprobeInterval: TimeInterval = 30
+    /// While a saved position waits for the server to say which LMS it is
+    /// (`RecoveryStore.hasUndecidedPosition`), it is asked again after this
+    /// long, then twice as long each time, up to `identityReprobeInterval`.
+    static var undecidedReprobeInterval: TimeInterval = 5
+    /// An app-open (silent) recovery found no position it may use here, but
+    /// one that may well be this server's: the web port has not said which
+    /// LMS it is (a 401, no answer) at an address nothing is recorded for.
+    /// Kept until the server says, and the position is then restored. It is
+    /// for one connection to one address, as the server was when it was
+    /// made, for `pendingResumeLifetime`: a play or pause by the user, a
+    /// stream the server starts, anything another controller did to the
+    /// player or its queue meanwhile, another server in Settings, saved
+    /// copies taking over, the setting switched off or Reset All Settings
+    /// ends it, and the position stays stored (bd 92bz.3 part 4).
+    struct PendingSilentResume: Equatable {
+        let session: Int
+        let connection: Int
+        let destination: ServerEndpoint?
+        let landPausedEvenIfPlaying: Bool
+        /// The player on the server when it was made (`serverStateFingerprint`).
+        let serverState: String?
+        let since: Date
+        var asks = 0
+        /// Which intent this is: anything that ends it sets the pending
+        /// resume to nil (or to another one), up to the moment its jump is sent.
+        var intent = 0
+        /// The save it restores (`ResumeUnit.revision`), from when the
+        /// server said which LMS it is; nil before.
+        var revision: Int?
+    }
+    private(set) var silentResumeAwaitingIdentity: PendingSilentResume?
+    private var silentResumeIntents = 0
+    /// The recovery that a pending resume started (its generation): its
+    /// jump is only sent while that intent still stands.
+    private var resumeRecovery: (generation: Int, intent: Int)?
+    static var pendingResumeLifetime: TimeInterval = 60
+    /// The player's state on the server as the last silent recovery found it.
+    private var silentPreflightServerState: String?
+
+    /// What another controller would have changed: the queue, the track, the place in it.
+    static func serverStateFingerprint(_ status: [String: Any]?) -> String? {
+        guard let status = status else { return nil }
+        let time = (status["time"] as? Double) ?? Double(status["time"] as? String ?? "") ?? 0
+        return "\(status["playlist_timestamp"] ?? "-")|\(playlistIndex(fromStatus: status).map(String.init) ?? "-")|\(Int(time))"
+    }
+    private var serverLoginObserver: NSObjectProtocol?
+    /// The clock belongs to a server. After a change of server it says
+    /// nothing about the new one until that one gives it a source (its
+    /// reported time, a track it starts, a position saved for it that is
+    /// jumped to, a saved copy of its): nothing is saved from it meanwhile.
+    /// Not while the old server's song plays on: that position is saved for
+    /// the old server (`playbackOwnerIfNotTheSessions`).
+    private(set) var playbackClockIsUnknown = false
+    /// Recoveries put off just before their jump, in a row (see `suspendRecoveryBeforeJump`).
+    private var recoverySuspensions = 0
     /// Asks LMS for the queue's `playlist_timestamp` while the 3 s status
     /// poll isn't running (connected, idle), so the copies follow the queue
     /// without a stream (bd tcr5); seen/last: the first reply of a connection
@@ -295,15 +436,13 @@ class SlimProtoCoordinator: ObservableObject {
     private var formatChangedAt: Date?
     /// When the current decode end was held (a server restart after it supersedes it).
     private var decodeEndHeldAt: Date?
-    /// Copies that couldn't be switched to (format, no match): never retried.
-    private var unusableCopies: Set<String> = []
     /// Connection the lifeboat jump was sent on (one per connection).
     private var lifeboatJumpConnection: Date?
     /// LMS's ReplayGain for the last stream (0 = LMS applies none for us).
     private var lastStreamReplayGain: Float = 0
     private var lifeboatCacheCleared = false
     /// Paused with the lock screen / CarPlay while offline (LMS doesn't know).
-    private var lifeboatPausedLocally = false
+    var lifeboatPausedLocally = false
     /// "Play Saved Music" was pressed with no server: LMS's pause (or stop)
     /// is older than that press, so the reconnect plays over it.
     private var savedMusicStartedOffline = false
@@ -407,9 +546,11 @@ class SlimProtoCoordinator: ObservableObject {
             "method": "slim.request",
             "params": [settings.playerMACAddress, ["status", "-", 1]]
         ]
+        let epoch = currentSessionEpoch
         sendJSONRPCCommandDirect(statusCommand, timeout: 2.0) { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                // No route for an ended session: "recover" would reconnect.
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 let result = response["result"] as? [String: Any]
                 let mode = result?["mode"] as? String
                 let connected = Self.statusPlayerConnected(result)
@@ -575,8 +716,11 @@ class SlimProtoCoordinator: ObservableObject {
         return age > userPlayUndeliveredLimit
     }
 
-    /// Set when a remote play was sent as a plain unpause; checked 3s later.
+    /// Set when a remote play was sent as a plain unpause; checked 3s later, until LMS has answered.
     private var resumeInPlaceCheck: UUID?
+    /// Play was pressed after a pause LMS had not confirmed: the audio outputs
+    /// at the press. nil once LMS pauses us, a call begins, or anything newer is pressed.
+    private var playOverUnconfirmedPause: [String]?
 
     /// True if the server has started a stream since we last (re)connected.
     private var serverStartedStreamSinceConnect: Bool {
@@ -606,7 +750,16 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Player Synchronization (Multi-room Audio)
     private var jiffiesEpoch: TimeInterval = 0  // Offset between server time and local jiffies
     private var jiffiesOffsetList: [TimeInterval] = []  // Track drift for corrections (max 8 entries)
-    private var syncGroupID: String?  // 10-digit sync group ID from serv packet (PHASE 5)
+    private var syncGroupID: String?  // 10-digit sync group ID from serv packet
+
+    /// Guards the two values below (read from URLSession threads).
+    private let sessionLock = NSRecursiveLock()
+    /// Counts the sessions ended by Reset All Settings: a JSON-RPC reply to a
+    /// request sent in an earlier one is reported as failed.
+    private var sessionEpoch = 0
+    /// From `endSessionForReset()` to the next `connect()`: no server reply
+    /// may save a playback position.
+    private var sessionEndedByReset = false
     private let syncController: SyncController  // BASS_ATTRIB_FREQ rate matching for sub-100ms drift
 
     // MARK: - Gapless Playback Tracking
@@ -639,9 +792,237 @@ class SlimProtoCoordinator: ObservableObject {
     private var statElapsedOffset: Double = 0
     /// The last STAT since the last strm was STMn: LMS skips ahead from the failed song.
     private var decodeErrorSinceStrm = false
+    /// Counts LMS's strm 's', 'q' and 'f' (bd 92bz.30).
+    private var streamCommandSerial = 0
+    /// Counts SlimProto connects and disconnects: a failed open belongs to
+    /// the connection its strm arrived on (bd 92bz.30).
+    private var streamConnectionEpoch = 0
+    /// Asks LMS to stream a song again after a superseded request took its
+    /// stream. Main thread only.
+    private lazy var streamRerequest = makeStreamRerequest()
+    /// Address → LMS uuid, kept across launches (bd 92bz.3).
+    let serverIdentityStore = ServerIdentityStore()
+    /// What the probe of a connection found: see `verifiedServerIdentity`.
+    struct ConnectionIdentity: Equatable {
+        let token: ServerIdentityProbe.Token
+        let identity: ServerIdentity
+        /// The LMS listed our player as connected: web and SlimProto reach the same server.
+        let verified: Bool
+    }
+    private var connectionIdentity: ConnectionIdentity?
+    /// The server what is saved for recovery belongs to: the one the last
+    /// connection LMS spoke on went to, kept through failed attempts to
+    /// another; the LMS its web port answered as, once it has (RecoveryStore
+    /// records it with each write). Main thread only.
+    private(set) var recoverySession = RecoveryStore.SessionOwner()
+    /// Where the app is now, for RecoveryStore: it keeps one saved position
+    /// per server and exposes the one of this server (the rule is at the top
+    /// of RecoveryStore.swift).
+    var recoveryConnection: RecoveryStore.Connection {
+        // As for the saved copies: an automatic failover that has reached
+        // nothing is an attempt, and the app is still on the server before it.
+        let target = copiesSettingsTarget
+        let connected = serverSpokeOnThisConnection && serverConnectionToken != nil
+        return RecoveryStore.Connection(
+            owner: recoverySession.owner,
+            settings: target?.endpoint,
+            connected: connected,
+            answered: connected ? serverVerification.answered : nil,
+            awaitingAnswer: connected && awaitingIdentityAnswer,
+            epoch: streamConnectionEpoch,
+            playback: playbackOwnerIfNotTheSessions,
+            configured: configuredEndpoints)
+    }
+
+    /// The primary and, if enabled, the backup in Settings.
+    private var configuredEndpoints: Set<ServerEndpoint> {
+        var configured: Set<ServerEndpoint> = []
+        if !settings.serverHost.isEmpty {
+            configured.insert(ServerEndpoint(host: settings.serverHost, webPort: settings.serverWebPort))
+        }
+        if settings.isBackupServerEnabled, !settings.backupServerHost.isEmpty {
+            configured.insert(ServerEndpoint(host: settings.backupServerHost, webPort: settings.backupServerWebPort))
+        }
+        return configured
+    }
+
+    /// The saved position may go out as a command now: the server has
+    /// spoken on this connection, the connection is not being closed, and
+    /// it is a connection to the server Settings name (commands go to the
+    /// web port in Settings; the position is this connection's server's).
+    private var recoveryCommandsReachThisConnectionsServer: Bool {
+        serverSpokeOnThisConnection && serverConnectionToken != nil
+    }
+
+    /// The server has sent a frame on the current connection, and it is not being closed.
+    private var serverSpokeOnThisConnection: Bool {
+        sessionEstablishedOnEpoch == streamConnectionEpoch && !connectionTearingDown
+            && connectionManager.connectionState.isConnected
+    }
+
+    /// The web port has not answered on this connection yet, and it was asked a moment ago.
+    private var awaitingIdentityAnswer: Bool {
+        guard case .pending(answered: nil) = serverVerification, let asked = identityAskedAt else { return false }
+        return Date().timeIntervalSince(asked) < Self.identityAnswerWait
+    }
+
+    /// The audio now is a stream ANOTHER SERVER than the session's started
+    /// (a switch of server mid-song: the old server's download goes on and
+    /// the song plays to its end; or the same address answers as another
+    /// LMS since). Its position is the server's that supplied it: the LMS
+    /// verified on the connection it arrived on, else the address it
+    /// arrived from. nil when the stream is the session's server's (also
+    /// one that arrived on an earlier connection to it: a reconnect is no
+    /// change of server), and while a saved copy plays.
+    private var playbackOwnerIfNotTheSessions: RecoveryStore.Owner? {
+        guard let arrived = streamArrivedAt, let arrivedOn = streamArrivedOnEpoch,
+              let established = sessionEstablishedOnEpoch, arrivedOn != established,
+              !lifeboatActive, playingCopy == nil else { return nil }
+        guard Self.isAnotherServer(streamVerifiedAs: streamOwner, arrivedAt: arrived, session: recoverySession,
+                                   addressInConflict: serverIdentityStore.inConflict(arrived)) else { return nil }
+        let state = audioManager.getPlayerState()
+        guard audioManager.hasPushStream() || state == "Playing" || state == "Paused" || state == "Buffering" else { return nil }
+        return streamOwner.map { .server($0) } ?? .endpoint(arrived)
+    }
+
+    /// A stream is another server's than the session's. Both verified: by
+    /// their uuids. Otherwise (the stream's connection, or the session's so
+    /// far, never said which LMS it is): the same server when the stream
+    /// came from the session's own address and no other LMS has answered there.
+    static func isAnotherServer(streamVerifiedAs stream: ServerIdentity?, arrivedAt: ServerEndpoint,
+                                session: RecoveryStore.SessionOwner, addressInConflict: Bool) -> Bool {
+        guard let sessions = session.owner else { return false }
+        if let stream = stream, case .server(let now) = sessions { return stream != now }
+        return arrivedAt != session.endpoint || addressInConflict
+    }
+
+    /// A recovery that reads the saved position and acts on it later (a
+    /// delay, a reply): void once Reset All Settings ended the session or
+    /// the app is on another server than when it started. A new connection
+    /// to the same server does not void it: a silent recovery waiting for
+    /// the server and the retries of an outage hold are meant to carry over
+    /// a reconnect.
+    struct RecoveryOperation: Equatable {
+        let session: Int
+        let ownership: Int
+        /// The save the position was read from (`RecoveryStore.ResumeUnit.revision`):
+        /// the jump uses up that one, not a later one.
+        let revision: Int
+        /// The connection it started on.
+        let connection: Int
+        /// The address commands went to when it started.
+        let destination: ServerEndpoint?
+    }
+
+    private func beginRecoveryOperation() -> RecoveryOperation {
+        let unit = RecoveryStore.shared.resumeUnit()
+        return RecoveryOperation(session: currentSessionEpoch, ownership: unit.generation, revision: unit.revision,
+                                 connection: streamConnectionEpoch, destination: settingsTarget?.endpoint)
+    }
+
+    /// A saved position read for `operation` may be sent as a jump now: it
+    /// is still the position of the server the app is on, commands still go
+    /// where they went when it was read, and that is this connection's
+    /// server. Checked immediately before every jump.
+    private func jumpMayGoOut(for operation: RecoveryOperation) -> Bool {
+        isCurrent(operation) && operation.destination == settingsTarget?.endpoint
+            && recoveryCommandsReachThisConnectionsServer
+    }
+
+    /// A recovery is put off just before its jump (the server, the
+    /// connection or the address commands go to changed since it read the
+    /// saved position, or is changing): it starts over a moment later, on
+    /// what is true then. Silent: the mute stays. After `serverWaitAttempts`
+    /// in a row it is given up like a wait for the server that ran out.
+    private func suspendRecoveryBeforeJump(shouldPlay: Bool, landPausedEvenIfPlaying: Bool, why: String) {
+        os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ Not sending the saved position: %{public}s - starting over", why)
+        isRecoveryInProgress = false
+        recoverySuspensions += 1
+        guard recoverySuspensions <= Self.serverWaitAttempts else {
+            recoverySuspensions = 0
+            if shouldPlay {
+                pendingRecoveryTrigger = .networkRestored   // retried by the next reconnect
+            } else {
+                settleSilentRecoveryAudio(reason: "server changed")
+            }
+            return
+        }
+        if !shouldPlay { silentRecoveryWaiting = true }
+        let epoch = currentSessionEpoch
+        let generation = recoveryGeneration
+        // Started by a pending resume: so is the recovery that starts over.
+        let resuming = resumeRecovery.flatMap { $0.generation == generation ? $0.intent : nil }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.serverWaitInterval) { [weak self] in
+            guard let self = self, self.currentSessionEpoch == epoch else { return }
+            guard self.recoveryGeneration == generation else {
+                // Another recovery ran meanwhile: it owns playback (and the mute).
+                if !shouldPlay { self.silentRecoveryWaiting = false }
+                return
+            }
+            self.performPlaylistRecovery(shouldPlay: shouldPlay, serverWaitAttempt: 1,
+                                         landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming)
+        }
+    }
+
+    /// A reply to a request `operation` sent may be acted on, with a jump
+    /// too: the app is on the server, the connection and the address it
+    /// was asked on (the kept-session check, LMS-moved-on, the
+    /// forgotten-restart correction, paused-on-server).
+    private func stillOnItsConnection(_ operation: RecoveryOperation) -> Bool {
+        operation.connection == streamConnectionEpoch && jumpMayGoOut(for: operation)
+    }
+
+    private func isCurrent(_ operation: RecoveryOperation) -> Bool {
+        guard operation.session == currentSessionEpoch else { return false }
+        guard operation.ownership == RecoveryStore.shared.generation else {
+            os_log(.default, log: logger, "🏷️ A recovery step started on another server (connection %d, now %d) - dropped",
+                   operation.connection, streamConnectionEpoch)
+            return false
+        }
+        return true
+    }
+
+    /// The jump targets kept in memory are indexes into one server's queue:
+    /// gone when the app is on another server. Call before using one.
+    /// The clock was just set from a source of the server the app is on.
+    private func clockIsThisServers() {
+        dropRecoveryTargetsOfAnotherServer()
+        playbackClockIsUnknown = false
+    }
+
+    private func dropRecoveryTargetsOfAnotherServer() {
+        let now = RecoveryStore.shared.generation
+        guard now != recoveryTargetsGeneration else { return }
+        recoveryTargetsGeneration = now
+        if playbackOwnerIfNotTheSessions == nil, !lifeboatActive, playingCopy == nil {
+            // The clock is the server's before (its time, or a position
+            // saved for it that a jump went out with): it says nothing about
+            // this server, and must not be saved as its.
+            playbackClockIsUnknown = true
+            suppressServerTimePollsUntil = nil
+            os_log(.default, log: logger, "🏷️ The clock is the server's before - nothing is saved from it here until this server reports its time")
+            updateServerTime(position: 0.0, isPlaying: false)
+            fetchServerTime()
+        }
+        guard audibleRecoveryTarget != nil || reconnectTarget != nil || handbackCandidate != nil
+                || holdTimeUntilRecoveryJump else { return }
+        os_log(.default, log: logger, "🏷️ The app is on another server: the jump targets kept for the one before are dropped")
+        audibleRecoveryTarget = nil
+        reconnectTarget = nil
+        reconnectTargetTrack = nil
+        handbackCandidate = nil
+        holdTimeUntilRecoveryJump = false
+    }
+    /// Asks the LMS behind each new connection for its uuid. Main thread only.
+    private lazy var serverIdentityProbe = makeServerIdentityProbe()
     /// The STMd of a copy queued behind the playing song waits until that copy
     /// plays: at most one song queued behind the playing one.
-    private var copyDecodeEndHeld = false
+    private var copyDecodeEndHeld = false {
+        didSet { if !copyDecodeEndHeld { copyToRestart = nil } }
+    }
+    /// The song queued behind the playing one was cut and its copy can't
+    /// continue it: the copy starts from the top when that song's turn comes.
+    private var copyToRestart: CopySource?
     /// A copy plays the song our reconnect jump is about to target: armed for
     /// real (expectedHandbacks) only when the jump is sent.
     private var handbackCandidate: (index: Int, id: String, at: Date)?
@@ -671,7 +1052,7 @@ class SlimProtoCoordinator: ObservableObject {
         self.client = SlimProtoClient()
         self.commandHandler = SlimProtoCommandHandler()
         self.connectionManager = SlimProtoConnectionManager()
-        self.simpleTimeTracker = SimpleTimeTracker() // NEW: Initialize Material-style tracker
+        self.simpleTimeTracker = SimpleTimeTracker()
         self.syncController = SyncController(audioManager: audioManager)
 
         setupDelegation()
@@ -681,6 +1062,13 @@ class SlimProtoCoordinator: ObservableObject {
         replayGainModeObserver = NotificationCenter.default.addObserver(
             forName: .replayGainModeChanged, object: nil, queue: .main) { [weak self] note in
             self?.replayGainModeChanged(note)
+        }
+        RecoveryStore.shared.connection = { [weak self] in self?.recoveryConnection ?? RecoveryStore.Connection() }
+        // The login for a server was entered or changed: ask which LMS this
+        // is again now (a 401 may have been the only thing in the way).
+        serverLoginObserver = NotificationCenter.default.addObserver(
+            forName: .serverLoginChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.askServerIdentityAgainIfDue(after: 0)
         }
 
         #if DEBUG
@@ -715,10 +1103,6 @@ class SlimProtoCoordinator: ObservableObject {
         audioManager.slimClient = self
     }
     
-    func setupAudioManagerIntegration() {
-        audioManager.setCommandHandler(commandHandler)
-    }
-    
     
     // MARK: - Audio Manager Integration Enhancement
     func setupNowPlayingManagerIntegration() {
@@ -732,6 +1116,14 @@ class SlimProtoCoordinator: ObservableObject {
     // MARK: - Public Interface
     func connect() {
         os_log(.info, log: logger, "Starting connection to %{public}s server...", settings.currentActiveServer.displayName)
+        // Only a connect to a server opens the session again: after Reset All
+        // Settings there is none until setup is done (bd 92bz.11).
+        if !settings.activeServerHost.isEmpty {
+            sessionLock.lock()
+            sessionEndedByReset = false
+            sessionLock.unlock()
+            RecoveryStore.shared.open()
+        }
         
         lastKnownHost = settings.activeServerHost
         lastKnownPort = UInt16(settings.activeServerSlimProtoPort)
@@ -755,20 +1147,170 @@ class SlimProtoCoordinator: ObservableObject {
         }
     }
     
+    // MARK: - Ending the session (Reset All Settings, bd 92bz.11)
+
+    /// Runs `body` unless the session was ended, atomically with the ending:
+    /// a server reply that arrives on a URLSession thread either writes
+    /// before the reset clears the stores or not at all.
+    func whileSessionOpen(_ body: () -> Void) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if !sessionEndedByReset { body() }
+    }
+
+    /// Read when delayed work is set up (a timer, a request whose failure is
+    /// acted on too) and compared before it acts: Reset All Settings ended
+    /// the session it belonged to if the two differ.
+    private var currentSessionEpoch: Int {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return sessionEpoch
+    }
+
+    /// Reset All Settings: end this session for good, before the settings
+    /// are cleared. What a stop from the server does (audio, clock, polling,
+    /// Now Playing), plus: replies still on their way are dropped, nothing
+    /// is left to resume or recover, the offline copies go, and the
+    /// connection is closed at once with no position save. Main thread.
+    func endSessionForReset() {
+        os_log(.default, log: logger, "🧹 Ending the session (Reset All Settings)")
+        sessionLock.lock()
+        sessionEndedByReset = true
+        sessionEpoch += 1
+        sessionLock.unlock()
+        // No saved position is written from here to the next connect, by
+        // anything (the gate is the store's own).
+        RecoveryStore.shared.close()
+
+        audioManager.stop()
+        // stop() only pauses the push stream. Free it, and forget which server
+        // the session was on: the next HELO (even to the same server) must be
+        // a plain one, so LMS does its own stop and restart handling, and a
+        // later unpause finds no old buffer to resume.
+        audioManager.stopPushStreamPlayback()
+        sessionServer = nil
+        sessionEstablishedOnEpoch = nil
+        connectionTearingDown = true   // until the next connection
+        copiesSession = nil
+        copyOwnership.ended()   // the push stream was freed above; claims made before stay void
+        copyOwnership.bufferReleased()
+        _ = copyOwnership.settle()
+        streamArrivedOnEpoch = nil
+        streamArrivedAt = nil
+        verifiedOnEpoch = [:]
+        failoverPending = nil
+        // What the disconnect report does for the stream requests (bd 92bz.30);
+        // no report follows this close.
+        streamConnectionEpoch += 1
+        streamRerequest.void()
+        audioManager.forgetSupersededStreamOpen()
+        standDownRecovery()
+        lifeboatRestartMuted = false
+        // Nothing the user asked for is still wanted: a pause LMS never
+        // confirmed would hold the next server's unpause and be sent again.
+        remotePlayIntent = nil
+        resumeInPlaceCheck = nil
+        playOverUnconfirmedPause = nil
+        playIdentityWaitUntil = nil   // its waiting callback is void
+        recoveryStartsBy = nil
+        // The stream was freed above: it is not a restart still opening, and
+        // the next session's resume is not skipped for it (bd 92bz.43).
+        lastServerStreamStartAt = nil
+        userPauseIntent = nil
+        userPausePendingSince = nil
+        commandHandler.isPausedByLockScreen = false
+        resetSlowLinkStateForNewStream()
+        sendJSONRPCPlayGeneration += 1
+        // What the disconnect report does for the server's identity (no report follows).
+        serverIdentityProbe.cancel()
+        connectionIdentity = nil
+        serverVerification = .none
+        identityAskedAt = nil
+        changedAddressListing = nil
+        recoverySession.ended()
+        silentResumeAwaitingIdentity = nil
+        playbackClockIsUnknown = false
+        recoverySuspensions = 0
+        audibleRecoveryTarget = nil
+        reconnectTarget = nil
+        reconnectTargetTrack = nil
+        handbackCandidate = nil
+        copyDecisionGeneration += 1
+        copyDecisionPending = false
+        decodingCopy = nil
+        playingCopy = nil
+        abandonLifeboat(stopLocal: false)   // ends the outage hold and the offline bookkeeping
+        pendingRecoveryTrigger = .none
+        wasPlayingBeforeDisconnect = false
+        wasPausedBeforeDisconnect = false
+        expectingGaplessTransition = false
+        syncGroupID = nil
+
+        updateServerTime(position: 0.0, duration: 0.0, isPlaying: false)
+        stopServerTimeFetching()
+        stopPlaybackHeartbeat()
+        stopRadioMetadataRefreshTimer()
+        stopQueueWatch()
+        audioManager.getNowPlayingManager().clearNowPlayingInfo()
+
+        lifeboat.removeAll()
+
+        connectionManager.persistForPlayback = false
+        connectionManager.sessionEnded()
+        client.abandonConnection()
+    }
+
+    /// A playlist recovery under way stands down (as when a user play
+    /// takes a silent one over): its server wait, its pause and its
+    /// re-sends are for the old session. Nothing stays muted for the next.
+    /// Stop the audio first.
+    private func standDownRecovery() {
+        recoveryGeneration += 1
+        isRecoveryInProgress = false
+        currentRecoveryIsSilent = false
+        silentRecoveryPauseGeneration = nil
+        silentRecoveryWaiting = false
+        awaitingSilentRecoveryUnmute = false
+        audioManager.disableSilentRecoveryMode()
+    }
+
     func disconnect() {
         os_log(.info, log: logger, "🔌 Disconnecting from server with position save")
         DispatchQueue.main.async { [weak self] in
             self?.endOutageHold(reason: "user disconnect")
         }
         connectionManager.userInitiatedDisconnection()
+        beginConnectionTeardown()
         client.disconnectWithPositionSave()
+    }
+
+    /// A deliberate disconnect starts: the socket closes a moment later
+    /// (after the SHUT; `restartConnection` waits half a second), and its
+    /// report comes later still. From here on the connection's identity is
+    /// void: nothing that is still on its way (an identity answer, a reply
+    /// that would be taken for this server's) counts. Main thread.
+    private func beginConnectionTeardown() {
+        guard !connectionTearingDown else { return }
+        connectionTearingDown = true
+        playOverUnconfirmedPause = nil
+        streamConnectionEpoch += 1
+        serverIdentityProbe.cancel()
+        connectionIdentity = nil
+        serverVerification = .none
+        identityAskedAt = nil
+        changedAddressListing = nil
+        identityProbeEndedAt = nil
+        followSavedCopiesServer()
     }
     
     func restartConnection() async {
         os_log(.info, log: logger, "🔄 Restarting connection to apply new capabilities...")
         
         // Quick disconnect without position saving (just a reconnect)
-        client.disconnect()
+        await MainActor.run {
+            beginConnectionTeardown()
+            client.disconnect()
+        }
         
         // Wait briefly for clean disconnect
         try? await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
@@ -785,11 +1327,29 @@ class SlimProtoCoordinator: ObservableObject {
         // Store current settings for change detection
         lastKnownHost = host
         lastKnownPort = port
+        streamRerequest.void()  // asked of the server we are leaving
 
         // Update the client
         client.updateServerSettings(host: host, port: port)
 
         os_log(.info, log: logger, "Server settings updated and tracked - Host: %{public}s, Port: %d", host, port)
+    }
+
+    /// Settings › Switch: the user's own change of server. (An automatic
+    /// failover connects by itself, see connectionManagerShouldReconnect.)
+    func switchToOtherServer() {
+        if silentRecoveryOwnsMute {
+            // Its muted stream is the old server's: freed before the mute
+            // lifts, even while it is still opening.
+            audioManager.stop()
+            audioManager.stopPushStreamPlayback()
+            copyOwnership.bufferReleased()
+            standDownRecovery()
+        }
+        connectionManager.resetAllReconnectionTracking()
+        settings.switchToOtherServer()
+        updateServerSettings(host: settings.activeServerHost, port: UInt16(settings.activeServerSlimProtoPort))
+        Task { await restartConnection() }
     }
 
     func resetConnectionManager() {
@@ -802,7 +1362,7 @@ class SlimProtoCoordinator: ObservableObject {
         stopPlaybackHeartbeat()
 
         // Only during active playback, send STMt every second like squeezelite
-        // NOTE: Position saving moved to NowPlayingManager.updateNowPlayingTime() (LMS_StreamTest-6lb)
+        // NOTE: Position saving is in NowPlayingManager.updateNowPlayingTime() (LMS_StreamTest-6lb)
         // NowPlayingManager's timer never stops, so position is saved even when disconnected
         //
         // Scheduled on RunLoop.main in .common mode (NOT Timer.scheduledTimer which uses
@@ -890,37 +1450,6 @@ class SlimProtoCoordinator: ObservableObject {
     /// When the current SlimProto connection was established (nil before the first).
     var connectedAt: Date? { lastConnectedAt }
 
-    var streamState: String {
-        return commandHandler.streamState
-    }
-    
-    var networkStatus: String {
-        return connectionManager.networkStatus.displayName
-    }
-    
-    var connectionSummary: String {
-        return connectionManager.connectionSummary
-    }
-    
-    var isInBackground: Bool {
-        return connectionManager.isInBackground
-    }
-    
-    var backgroundTimeRemaining: TimeInterval {
-        return connectionManager.backgroundTimeRemaining
-    }
-    
-    // MARK: - Server Time Debug Info
-    var serverTimeStatus: String {
-        return "Simplified SlimProto Time Tracking"
-    }
-    
-    var timeSourceInfo: String {
-        return audioManager.getTimeSourceInfo()
-    }
-    
-    // REMOVED: ensureRadioMetadataRefreshIsRunning - redundant with fetchCurrentTrackMetadata
-    
     private func setupAudioPlayerIntegration() {
         audioManager.setCommandHandler(commandHandler)
     }
@@ -936,12 +1465,15 @@ class SlimProtoCoordinator: ObservableObject {
         // This is when we should send STMs (track started playing)
         // Only after RESP and STMc have been sent
         sendPlaybackEvent("STMs")
+        // As in handleDecoderDidStartPlayback.
+        if holdUnpauseForPendingUserPause() { audioManager.pause() }
     }
     
     deinit {
         stopServerTimeFetching()  // Stop our simplified server time fetching
         stopQueueWatch()
         if let observer = replayGainModeObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = serverLoginObserver { NotificationCenter.default.removeObserver(observer) }
         // Use position-saving disconnect when app is being deallocated
         client.disconnectWithPositionSave()
     }
@@ -975,7 +1507,7 @@ class SlimProtoCoordinator: ObservableObject {
     private var silentRecoveryWaiting = false
 
     /// A silent recovery owns the mute: waiting, mid jump, or waiting to pause or unmute.
-    private var silentRecoveryOwnsMute: Bool {
+    var silentRecoveryOwnsMute: Bool {   // not private: tests
         silentRecoveryWaiting
             || (isRecoveryInProgress && currentRecoveryIsSilent)
             || silentRecoveryPauseGeneration != nil
@@ -986,49 +1518,75 @@ class SlimProtoCoordinator: ObservableObject {
     
     /// Save current playback position and playlist state for recovery
     func saveCurrentPositionForRecovery() {
+        // Whose position this is is known on the main thread only.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.saveCurrentPositionForRecovery() }
+            return
+        }
         // Get current position from SimpleTimeTracker (most accurate, live position)
         let currentPosition = getCurrentTimeForSaving()
         guard currentPosition > 0 else {
             os_log(.info, log: logger, "💾 No current position to save for recovery")
             return
         }
-        
+        // The reply writes later: the index for the server this was asked
+        // on, the position for the server whose audio plays (the same one,
+        // except just after a switch of server).
+        let owner = RecoveryStore.shared.ownerNow()
+        let positionOwner = RecoveryStore.shared.positionOwnerNow()
+
+        // The request goes to the web port Settings name NOW. If that is not
+        // the session's server (Settings were just edited or switched, and
+        // this is the save before the disconnect), its queue index is
+        // another server's: keep the position we have, ask nothing.
+        guard let session = recoverySession.endpoint, session == settingsTarget?.endpoint else {
+            RecoveryStore.shared.save(position: currentPosition, at: Date(), owner: positionOwner)
+            os_log(.default, log: logger, "💾 Saved %.2f seconds without asking the server for its index: commands go to another server than the session's now",
+                   currentPosition)
+            return
+        }
+
         // Query server for current playlist state (but use local time for position)
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
             "params": [settings.playerMACAddress, ["status", "-", 1, "tags:u,K,c"]]
         ]
-        
+
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
-            guard let self = self,
-                  let result = response["result"] as? [String: Any] else {
-                os_log(.info, log: self?.logger ?? OSLog.default, "💾 Could not get server status for recovery")
-                return
+            // URLSession calls this on its own thread: the save is made on main.
+            DispatchQueue.main.async {
+                guard let self = self,
+                      let result = response["result"] as? [String: Any] else {
+                    os_log(.info, log: self?.logger ?? OSLog.default, "💾 Could not get server status for recovery")
+                    return
+                }
+
+                // Parse playlist_cur_index - could be Int or String
+                let playlistCurIndex: Int
+                if let indexAsInt = result["playlist_cur_index"] as? Int {
+                    playlistCurIndex = indexAsInt
+                } else if let indexAsString = result["playlist_cur_index"] as? String,
+                          let indexParsed = Int(indexAsString) {
+                    playlistCurIndex = indexParsed
+                } else {
+                    os_log(.info, log: self.logger, "💾 Could not parse playlist index for recovery: %{public}@",
+                           String(describing: result["playlist_cur_index"]))
+                    return
+                }
+
+                // Save to user preferences for recovery (using live position, not server time).
+                // Not after Reset All Settings ended the session this was asked in:
+                // the store takes nothing then.
+                // One save: track, second and when are stored together.
+                RecoveryStore.shared.save(index: self.acceptedServerRecoveryIndex(playlistCurIndex, owner: owner), indexOwner: owner,
+                                          position: currentPosition, at: Date(), owner: positionOwner)
+
+                os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
             }
-            
-            // Parse playlist_cur_index - could be Int or String
-            let playlistCurIndex: Int
-            if let indexAsInt = result["playlist_cur_index"] as? Int {
-                playlistCurIndex = indexAsInt
-            } else if let indexAsString = result["playlist_cur_index"] as? String, 
-                      let indexParsed = Int(indexAsString) {
-                playlistCurIndex = indexParsed
-            } else {
-                os_log(.info, log: self.logger, "💾 Could not parse playlist index for recovery: %{public}@", 
-                       String(describing: result["playlist_cur_index"]))
-                return
-            }
-            
-            // Save to user preferences for recovery (using live position, not server time)
-            self.setRecoveryIndexFromServer(playlistCurIndex)
-            UserDefaults.standard.set(currentPosition, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
-            
-            os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
         }
     }
-    
+
     // MARK: - Recovery Index (single write path, bd LMS_StreamTest-433.5.4)
 
     /// lyrplay_recovery_index previously had four racing writers (local
@@ -1039,7 +1597,6 @@ class SlimProtoCoordinator: ObservableObject {
     /// All writes now route through the two methods below. UserDefaults-backed
     /// (thread-safe) because the position-save write arrives on a URLSession
     /// completion thread.
-    private static let recoveryIndexBumpStampKey = "lyrplay_recovery_index_bumped_at"
 
     /// Reject a server-derived index that moves BACKWARD within a short window
     /// after a local boundary bump — it's a stale in-flight response. Backward
@@ -1053,12 +1610,18 @@ class SlimProtoCoordinator: ObservableObject {
     func bumpRecoveryIndexAtBoundary() {
         // Missing index: bumping would invent track 1, a valid jump target.
         // Leave it missing; the 3s poll or recovery's status query fills it in (bd 27ye).
-        guard let bumped = Self.indexAfterBoundary(UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int) else {
+        // The song that just ended came from another server than the session's
+        // (it played on after a switch): the session's index is not its.
+        guard playbackOwnerIfNotTheSessions == nil else {
+            os_log(.info, log: logger, "📍 Track boundary of another server's song - this server's recovery index stays")
+            return
+        }
+        guard let bumped = Self.indexAfterBoundary(RecoveryStore.shared.index().value) else {
             os_log(.info, log: logger, "📍 Track boundary: no recovery index saved - not bumping")
             return
         }
-        UserDefaults.standard.set(bumped, forKey: "lyrplay_recovery_index")
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.recoveryIndexBumpStampKey)
+        RecoveryStore.shared.setIndex(bumped)
+        RecoveryStore.shared.setIndexBumpedAt(Date().timeIntervalSince1970)
         os_log(.info, log: logger, "📍 Track boundary: recovery index incremented to %d", bumped)
     }
 
@@ -1068,26 +1631,32 @@ class SlimProtoCoordinator: ObservableObject {
     }
 
     /// Server-derived index (status poll / position-save roundtrip), stale-guarded.
-    func setRecoveryIndexFromServer(_ index: Int) {
+    func setRecoveryIndexFromServer(_ index: Int, owner: RecoveryStore.OwnerAtStart? = nil) {
+        if let index = acceptedServerRecoveryIndex(index, owner: owner) {
+            RecoveryStore.shared.setIndex(index, owner: owner)
+        }
+    }
+
+    /// `index` if it may be written as the recovery index; nil when it is not ours or stale.
+    private func acceptedServerRecoveryIndex(_ index: Int, owner: RecoveryStore.OwnerAtStart?) -> Int? {
         // Playing downloaded copies: LMS's index is where it was left, not where
         // we are (device log 2026-10-19: a save on a reconnect timeout put back
         // track A after an offline skip to B, and the jump went to A).
         guard !lifeboatUsed else {
             os_log(.info, log: logger, "📍 Ignoring server recovery index %d - playing downloaded copies", index)
-            return
+            return nil
         }
-        let current = UserDefaults.standard.integer(forKey: "lyrplay_recovery_index")
-        let bumpedAt = UserDefaults.standard.double(forKey: Self.recoveryIndexBumpStampKey)
+        // Against the set this index is written to: the owner's, which is
+        // not the current one when the reply is for the server before.
+        let (current, bumpedAt) = RecoveryStore.shared.indexState(for: owner)
         let sinceBump = Date().timeIntervalSince1970 - bumpedAt
-        if Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) {
-            UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
-        } else {
+        guard Self.acceptServerRecoveryIndex(current: current, proposed: index, secondsSinceBoundaryBump: sinceBump) else {
             os_log(.info, log: logger, "📍 Rejected stale server recovery index %d (current %d, %.1fs after boundary bump)", index, current, sinceBump)
+            return nil
         }
+        return index
     }
 
-    /// Perform playlist jump recovery with context-aware play/pause behavior
-    /// - Parameter shouldPlay: If true, starts playing after jump (noplay=0). If false, stays paused (noplay=1)
     /// Clear the silent-recovery unmute latch and restore DSP gain, always on the main
     /// queue so the flag access is serialized with the arming and fallback timers (also on
     /// main). Safe no-op if the latch isn't armed. Call sites (didPauseStream/didStopStream)
@@ -1102,6 +1671,8 @@ class SlimProtoCoordinator: ObservableObject {
         }
     }
 
+    /// How many times `pauseSilentRecoveryWhenPlaying` looks, 0.5 s apart.
+    static var silentStreamChecks = 16
     /// Fallback for streams that don't report playback start: pause once the
     /// player says Playing. A pause sent before the stream starts is a no-op on
     /// the server (Pause while buffering), so don't send it early. Checks every
@@ -1135,7 +1706,7 @@ class SlimProtoCoordinator: ObservableObject {
             guard let self = self, self.awaitingSilentRecoveryUnmute, attemptsLeft > 0,
                   self.recoveryGeneration == generation, !self.silentPauseResendCancelled else { return }
             os_log(.info, log: self.logger, "⏸️ Silent recovery: pause not confirmed - sending again")
-            self.sendNormalJSONRPCCommand("pause")
+            self.sendJSONRPCCommand("pause")
             self.resendSilentRecoveryPauseIfUnconfirmed(generation: generation, attemptsLeft: attemptsLeft - 1)
         }
     }
@@ -1158,9 +1729,7 @@ class SlimProtoCoordinator: ObservableObject {
         // is what leaked the intermittent (~10%) blip.
         awaitingSilentRecoveryUnmute = true
 
-        // Straight to the server: sendJSONRPCCommand("pause") waits 0.5s first,
-        // and every 1/10s here is played (muted) past the saved position.
-        sendNormalJSONRPCCommand("pause")
+        sendJSONRPCCommand("pause")
         resendSilentRecoveryPauseIfUnconfirmed(generation: generation, attemptsLeft: 6)
 
         // Fallback ceiling: if the pause confirmation never arrives, unmute anyway
@@ -1201,7 +1770,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// recovery's intended end state; the re-sent pause re-aligns the server
     /// whenever it lands (didPauseStream then runs the full bookkeeping).
     /// Must be called on main.
-    private func settleSilentRecoveryAudio(reason: String) {
+    private func settleSilentRecoveryAudio(reason: String, pauseOnServer: Bool = true) {
         // This recovery is over: its pause must not fire on a later stream (the user's own play).
         silentRecoveryPauseGeneration = nil
         silentRecoveryWaiting = false
@@ -1211,7 +1780,7 @@ class SlimProtoCoordinator: ObservableObject {
                 os_log(.info, log: logger, "⏸️ %{public}s: state '%{public}s' may still be audible - pausing locally + retrying server pause", reason, state)
                 audioManager.pause()
                 simpleTimeTracker.updateFromServer(time: simpleTimeTracker.getCurrentTimeDouble(), playing: false)
-                sendJSONRPCCommand("pause")
+                if pauseOnServer { sendJSONRPCCommand("pause") }
                 // The retried pause lands asynchronously — poll Material again
                 // after it should have settled so the UI doesn't sit on "playing".
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -1232,13 +1801,13 @@ class SlimProtoCoordinator: ObservableObject {
     /// unmuted the first one's STILL-PLAYING muted stream ~1s before any pause landed.
     /// For !shouldPlay, settle instead: pause BEFORE unmuting. pause is sent as
     /// explicit ["pause","1"], so the extra send is idempotent.
-    private func finishRecoveryWithoutJump(shouldPlay: Bool) {
+    private func finishRecoveryWithoutJump(shouldPlay: Bool, pauseOnServer: Bool = true) {
         if shouldPlay {
             audioManager.disableSilentRecoveryMode()
             sendJSONRPCCommand("play")
         } else {
-            settleSilentRecoveryAudio(reason: "no recovery data")
-            sendJSONRPCCommand("pause")
+            settleSilentRecoveryAudio(reason: "no recovery data", pauseOnServer: pauseOnServer)
+            if pauseOnServer { sendJSONRPCCommand("pause") }
         }
         isRecoveryInProgress = false
     }
@@ -1247,6 +1816,22 @@ class SlimProtoCoordinator: ObservableObject {
     /// `serverWaitInterval`, up to `serverWaitAttempts` times (10s).
     static let serverWaitInterval: TimeInterval = 0.25
     static let serverWaitAttempts = 40
+    /// How long a play waits for the server to say which LMS it is.
+    static var identityWaitForPlay: TimeInterval = 10
+    /// A play waits for the server's identity until then (one wait at a time).
+    private var playIdentityWaitUntil: Date?
+    /// A recovery was decided on and starts within this time.
+    private var recoveryStartsBy: Date?
+    /// A recovery on this connection has not decided yet what to do with
+    /// the saved position (it is about to start, waits, is under way, or
+    /// is a resume pending): the saved target is its, whole, until it has.
+    /// Once it has (it ran, was skipped or rejected, is switched off, ran
+    /// out of time) the server's status is followed again.
+    private var savedTargetAwaitsRecovery: Bool {
+        guard RecoveryStore.shared.hasPositionToRestore else { return false }
+        return isRecoveryInProgress || silentRecoveryWaiting || silentResumeAwaitingIdentity != nil
+            || playIdentityWaitUntil != nil || (recoveryStartsBy.map { $0 > Date() } ?? false)
+    }
 
     /// `landPausedEvenIfPlaying`: a silent recovery lands paused even when LMS
     /// says it's playing (it only "plays" because it never got our offline
@@ -1254,13 +1839,14 @@ class SlimProtoCoordinator: ObservableObject {
     /// shared flag: LMS's own strm s can arrive (on the socket queue) between
     /// the request and the status reply (rig O20, 2026-10-19).
     func performPlaylistRecovery(shouldPlay: Bool = true, serverWaitAttempt: Int = 0,
-                                 landPausedEvenIfPlaying: Bool = false) {
+                                 landPausedEvenIfPlaying: Bool = false, resuming: Int? = nil) {
         // Check-and-set must happen on the same queue that clears the lock (main).
         // The old recoveryQueue hop didn't serialize against main-thread clears, so
         // two near-simultaneous triggers could both pass the guard and interleave
         // (double playlist jump / double mute-unmute). bd LMS_StreamTest-433.3.2
+        let epoch = currentSessionEpoch   // Reset All Settings ends what was queued or waiting
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.currentSessionEpoch == epoch else { return }
 
             // Saved copies ride out a dead command channel: a recovery started
             // by a status that was already in flight would re-seed the clock to
@@ -1301,22 +1887,44 @@ class SlimProtoCoordinator: ObservableObject {
 
             // Only jump while the server is actually talking to us on this
             // connection — otherwise LMS can't stream to us and runs through the
-            // whole queue (see serverHeardRecently).
-            if !self.serverHeardRecently {
+            // whole queue (see serverHeardRecently). And only once it is known
+            // whose saved position this is (see savedPositionWaitsForServer).
+            let heard = self.serverHeardRecently
+            // A play that waits only for the server's identity: one wait at
+            // a time (Play pressed again joins it), until `identityWaitForPlay`
+            // is over. Then it goes ahead: with the position if it may be
+            // used here by then, else as a plain play.
+            let playWaitsForIdentity = heard && shouldPlay && self.recoveryCommandsReachThisConnectionsServer
+            if playWaitsForIdentity, serverWaitAttempt == 0, let until = self.playIdentityWaitUntil, until > Date() {
+                os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ A play already waits for the server's identity - this one joins it")
+                return
+            }
+            let identityWaitRanOut = playWaitsForIdentity && (self.playIdentityWaitUntil.map { Date() >= $0 } ?? false)
+            if !identityWaitRanOut && (!heard || self.savedPositionWaitsForServer(shouldPlay: shouldPlay)) {
                 // LMS answers HELO within milliseconds, so check often; same 10s cap as before.
-                if serverWaitAttempt < Self.serverWaitAttempts {
+                if serverWaitAttempt < Self.serverWaitAttempts || playWaitsForIdentity {
+                    if playWaitsForIdentity && self.playIdentityWaitUntil == nil {
+                        self.playIdentityWaitUntil = Date().addingTimeInterval(Self.identityWaitForPlay)
+                    }
+                    let waitUntil = self.playIdentityWaitUntil
                     if serverWaitAttempt == 0 {
-                        os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ Server not heard on this connection yet - waiting (up to %.0fs)",
+                        os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ %{public}s - waiting (up to %.0fs)",
+                               heard ? "Which server this is has not been answered yet" : "Server not heard on this connection yet",
                                Double(Self.serverWaitAttempts) * Self.serverWaitInterval)
                     }
                     let connectionStamp = self.lastConnectedAt
                     let generationAtWait = self.recoveryGeneration
                     let copiesOwnedAtWait = self.offlinePlaybackOwnsRecovery
+                    // A wait for the server's identity alone (the server is
+                    // heard) goes on without an outage hold too (CarPlay's
+                    // app-open resume has none); a pause ends it either way.
+                    let holdAtWait = self.outageHoldActive
+                    let pauseAtWait = self.userPauseIntent
                     if !shouldPlay {
                         self.silentRecoveryWaiting = true
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + Self.serverWaitInterval) { [weak self] in
-                        guard let self = self else { return }
+                        guard let self = self, self.currentSessionEpoch == epoch else { return }
                         // Silent, but another recovery ran meanwhile (an audible one: it
                         // lifted the mute and owns playback now). Restoring paused would
                         // undo it.
@@ -1333,17 +1941,22 @@ class SlimProtoCoordinator: ObservableObject {
                         // never ran, muted until the 20s ceiling).
                         // Copies took over during the wait (bd kpu0): the lifeboat jump
                         // moves LMS. (A wait that is the lifeboat jump's own goes on.)
-                        guard !shouldPlay || (self.lastConnectedAt == connectionStamp && self.outageHoldActive
+                        let holdAsNeeded = heard ? self.outageHoldActive == holdAtWait && self.userPauseIntent == pauseAtWait
+                                                     && self.playIdentityWaitUntil == waitUntil
+                                                 : self.outageHoldActive
+                        guard !shouldPlay || (self.lastConnectedAt == connectionStamp && holdAsNeeded
                                               && (copiesOwnedAtWait || !self.offlinePlaybackOwnsRecovery)) else {
                             os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ Dropping stale wait (connection changed or playback started)")
+                            if self.playIdentityWaitUntil == waitUntil { self.playIdentityWaitUntil = nil }
                             return
                         }
                         self.performPlaylistRecovery(shouldPlay: shouldPlay, serverWaitAttempt: serverWaitAttempt + 1,
-                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying)
+                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming)
                     }
                     return
                 }
-                os_log(.error, log: self.logger, "[APP-RECOVERY] ⏳ Server still not heard - not sending recovery on this connection")
+                os_log(.error, log: self.logger, "[APP-RECOVERY] ⏳ %{public}s - not sending recovery on this connection",
+                       heard ? "Settings name another server than this connection's" : "Server still not heard")
                 if shouldPlay {
                     // Retried by the next reconnect (health check drops this one).
                     self.pendingRecoveryTrigger = .networkRestored
@@ -1354,6 +1967,8 @@ class SlimProtoCoordinator: ObservableObject {
             }
             if !shouldPlay {
                 self.silentRecoveryWaiting = false
+            } else {
+                self.playIdentityWaitUntil = nil
             }
 
             // LMS restarts a known playing client by itself on reconnect, and
@@ -1392,9 +2007,11 @@ class SlimProtoCoordinator: ObservableObject {
                 self.silentPauseResendCancelled = false
             }
             self.recoveryGeneration += 1
+            self.resumeRecovery = resuming.map { (self.recoveryGeneration, $0) }
             os_log(.error, log: self.logger, "[APP-RECOVERY] 🔒 PLAYLIST RECOVERY STARTED (shouldPlay: %{public}s, gen %d)", shouldPlay ? "YES" : "NO", self.recoveryGeneration)
 
             guard !shouldPlay else {
+                self.silentResumeAwaitingIdentity = nil   // the user's play wins
                 self.executePlaylistRecovery(shouldPlay: true)
                 return
             }
@@ -1408,10 +2025,21 @@ class SlimProtoCoordinator: ObservableObject {
                 "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", 1]]
             ]
+            // The answer is the server's it was asked on, over the connection
+            // it was asked on: nothing of it is used on another.
+            let asked = self.beginRecoveryOperation()
             self.sendJSONRPCCommandDirect(statusCommand, timeout: 2.0) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
+                    guard asked.connection == self.streamConnectionEpoch, asked.session == self.currentSessionEpoch,
+                          asked.destination == self.settingsTarget?.endpoint,
+                          self.recoveryCommandsReachThisConnectionsServer else {
+                        self.suspendRecoveryBeforeJump(shouldPlay: false, landPausedEvenIfPlaying: landPausedEvenIfPlaying,
+                                                       why: "the connection or the server in Settings changed while its status was asked")
+                        return
+                    }
                     let mode = (response["result"] as? [String: Any])?["mode"] as? String
+                    self.silentPreflightServerState = Self.serverStateFingerprint(response["result"] as? [String: Any])
                     if mode == "play" && !landPausedEvenIfPlaying {
                         os_log(.info, log: self.logger, "[APP-RECOVERY] 🔄 Server is already playing us - not restoring paused")
                         self.isRecoveryInProgress = false
@@ -1419,7 +2047,7 @@ class SlimProtoCoordinator: ObservableObject {
                         self.audioManager.disableSilentRecoveryMode()
                         return
                     }
-                    self.executePlaylistRecovery(shouldPlay: false)
+                    self.executePlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: landPausedEvenIfPlaying)
                 }
             }
         }
@@ -1441,7 +2069,7 @@ class SlimProtoCoordinator: ObservableObject {
         }
     }
 
-    private func executePlaylistRecovery(shouldPlay: Bool) {
+    private func executePlaylistRecovery(shouldPlay: Bool, landPausedEvenIfPlaying: Bool = false) {
         os_log(.error, log: logger, "[APP-RECOVERY] 🎯 EXECUTING PLAYLIST RECOVERY (shouldPlay: %{public}s)", shouldPlay ? "YES" : "NO")
 
         // Capture this recovery's identity: closures below no-op if a newer
@@ -1470,13 +2098,16 @@ class SlimProtoCoordinator: ObservableObject {
             }
         }
 
-        // NOTE: FLAC restriction removed - FLAC now uses legacy URL streaming (not push streams)
-        // which supports seeking via server-side transcoding. Playlist jump recovery works for all formats.
-
-        // Check if we have recovery data (no time limit - like other music players)
-        let hasTimestamp = UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil
-        let savedIndex = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
-        let savedPosition = UserDefaults.standard.double(forKey: "lyrplay_recovery_position")
+        // Check if we have recovery data (no time limit - like other music players).
+        // Read as one unit: index, position and timestamp of ONE save for THIS
+        // server (the store exposes no other server's), and what happens to it
+        // after the jump is for the same unit (`operation`).
+        dropRecoveryTargetsOfAnotherServer()
+        let operation = beginRecoveryOperation()
+        let unit = RecoveryStore.shared.resumeUnit()
+        let hasTimestamp = unit.hasTimestamp
+        let savedIndex = unit.index
+        let savedPosition = unit.position
         let isAudibleRetry = shouldPlay && outageHoldActive && audibleRecoveryTarget != nil
 
         // Position saved but no index (before 1.8.1 build 4 a successful jump
@@ -1496,6 +2127,20 @@ class SlimProtoCoordinator: ObservableObject {
             sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
+                    // The app is on another server than the position was read
+                    // for: its index says nothing about that position.
+                    guard self.isCurrent(operation) else {
+                        self.continuePlaylistRecovery(saved: nil, shouldPlay: shouldPlay, isAudibleRetry: false,
+                                                      generation: generation, operation: self.beginRecoveryOperation(),
+                                                      landPausedEvenIfPlaying: landPausedEvenIfPlaying)
+                        return
+                    }
+                    // Asked on this connection of this server, and still on it.
+                    guard operation.connection == self.streamConnectionEpoch, self.jumpMayGoOut(for: operation) else {
+                        self.suspendRecoveryBeforeJump(shouldPlay: shouldPlay, landPausedEvenIfPlaying: landPausedEvenIfPlaying,
+                                                       why: "the connection or the server in Settings changed while its track was asked")
+                        return
+                    }
                     let index = Self.serverRecoveryIndex(fromStatus: response["result"] as? [String: Any])
                     if let index = index {
                         self.setRecoveryIndexFromServer(index)
@@ -1504,14 +2149,57 @@ class SlimProtoCoordinator: ObservableObject {
                     }
                     self.continuePlaylistRecovery(
                         saved: index.map { RecoveryTarget(index: $0, position: savedPosition) },
-                        shouldPlay: shouldPlay, isAudibleRetry: isAudibleRetry, generation: generation)
+                        shouldPlay: shouldPlay, isAudibleRetry: isAudibleRetry, generation: generation, operation: operation,
+                        landPausedEvenIfPlaying: landPausedEvenIfPlaying)
                 }
             }
             return
         }
 
         let saved = Self.savedRecoveryTarget(hasTimestamp: hasTimestamp, index: savedIndex, position: savedPosition)
-        continuePlaylistRecovery(saved: saved, shouldPlay: shouldPlay, isAudibleRetry: isAudibleRetry, generation: generation)
+        continuePlaylistRecovery(saved: saved, shouldPlay: shouldPlay, isAudibleRetry: isAudibleRetry, generation: generation,
+                                 operation: operation, landPausedEvenIfPlaying: landPausedEvenIfPlaying)
+    }
+
+    /// A recovery must wait before it reads the saved position: a connection
+    /// is up, but it is not known yet whose it is. Either Settings name
+    /// another server than this socket's (the connection is about to be
+    /// replaced, and commands would go to the other one), or the web port
+    /// has not answered on this connection yet and was asked less than
+    /// `identityAnswerWait` ago. Only with a saved position that has an
+    /// owner: nothing else could be told apart by waiting. Bounded by the
+    /// caller's wait for the server.
+    ///
+    /// The ordinary single-server path: the answer arrives within
+    /// milliseconds of the first frame, a 401 at once (then nothing is
+    /// awaited), and a web port that does not answer costs at most
+    /// `identityAnswerWait` before the position is used as it always was.
+    private func savedPositionWaitsForServer(shouldPlay: Bool) -> Bool {
+        guard connectionManager.connectionState.isConnected else { return false }
+        let store = RecoveryStore.shared
+        let unit = store.resumeUnit()
+        if unit.hasTimestamp {
+            // Being closed, not spoken on yet, or not the server Settings
+            // name: the position is not this connection's to use.
+            if !recoveryCommandsReachThisConnectionsServer { return true }
+            guard unit.owner != nil else { return false }
+            if case .failed = serverVerification { askServerIdentityAgainIfDue() }
+            return awaitingIdentityAnswer
+        }
+        // Nothing that may be used here, but a position that may be this
+        // server's (review finding 1): ask which LMS this is again, and
+        // wait for that answer as for the first.
+        guard recoveryCommandsReachThisConnectionsServer, store.hasUndecidedPosition else { return false }
+        if shouldPlay {
+            // A play the user asked for: a plain play would start the track
+            // from its beginning and the position would be gone. It waits
+            // for the server to say which LMS it is, asked every second, as
+            // long as a recovery waits for a server (review round 2, B1).
+            askServerIdentityAgainIfDue(after: 1)
+            return true
+        }
+        askServerIdentityAgainIfDue(after: Self.undecidedReprobeInterval)
+        return awaitingIdentityAnswer
     }
 
     /// Ask LMS for the track index only when there's a position to resume
@@ -1530,10 +2218,16 @@ class SlimProtoCoordinator: ObservableObject {
     }
 
     /// The rest of executePlaylistRecovery, once the saved target is known.
-    private func continuePlaylistRecovery(saved: RecoveryTarget?, shouldPlay: Bool, isAudibleRetry: Bool, generation: Int) {
+    private func continuePlaylistRecovery(saved: RecoveryTarget?, shouldPlay: Bool, isAudibleRetry: Bool, generation: Int,
+                                          operation: RecoveryOperation, landPausedEvenIfPlaying: Bool = false) {
+        dropRecoveryTargetsOfAnotherServer()
+        let isAudibleRetry = isAudibleRetry && audibleRecoveryTarget != nil
         guard let target = Self.resolveRecoveryTarget(saved: saved, kept: audibleRecoveryTarget, isAudibleRetry: isAudibleRetry) else {
             os_log(.error, log: logger, "[APP-RECOVERY] 🔄 No recovery data - using simple %{public}s command", shouldPlay ? "play" : "pause")
-            finishRecoveryWithoutJump(shouldPlay: shouldPlay)
+            // A resume that waits for the server's identity sends it no pause of its own meanwhile.
+            let waits = keepSilentResumeIfAPositionIsUndecided(shouldPlay: shouldPlay, landPausedEvenIfPlaying: landPausedEvenIfPlaying)
+            // (Only when nothing arrived on this connection that could be playing.)
+            finishRecoveryWithoutJump(shouldPlay: shouldPlay, pauseOnServer: !waits || serverStartedStreamSinceConnect)
             return
         }
         if isAudibleRetry {
@@ -1548,6 +2242,32 @@ class SlimProtoCoordinator: ObservableObject {
             finishRecoveryWithoutJump(shouldPlay: shouldPlay)
             return
         }
+
+        // Immediately before the jump: still this server's position, and
+        // commands still reach the server it was read for (review finding 2).
+        // A recovery that a pending resume started: only while that intent
+        // stands, for the save it was for (review round 3, B3).
+        if let resume = resumeRecovery, resume.generation == generation {
+            let pending = silentResumeAwaitingIdentity
+            guard let pending = pending, pending.intent == resume.intent, pendingResumeStands(pending),
+                  pending.revision == operation.revision, silentPreflightServerState == pending.serverState else {
+                os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The resume that waited for the server's identity was ended before its jump - nothing is restored")
+                if pending?.intent == resume.intent { silentResumeAwaitingIdentity = nil }
+                isRecoveryInProgress = false
+                settleSilentRecoveryAudio(reason: "pending resume ended", pauseOnServer: false)
+                return
+            }
+        }
+        // And the position read is still the one this server's set holds,
+        // usable here now (an outage's kept target is its own).
+        let unit = RecoveryStore.shared.resumeUnit()
+        guard isAudibleRetry || (unit.hasTimestamp && unit.revision == operation.revision), jumpMayGoOut(for: operation) else {
+            suspendRecoveryBeforeJump(shouldPlay: shouldPlay, landPausedEvenIfPlaying: landPausedEvenIfPlaying,
+                                      why: "the position, or the server it was read for, is not the one to use now")
+            return
+        }
+        recoverySuspensions = 0
+        silentResumeAwaitingIdentity = nil
 
         if shouldPlay && outageHoldActive {
             audibleRecoveryTarget = target
@@ -1572,6 +2292,7 @@ class SlimProtoCoordinator: ObservableObject {
         simpleTimeTracker.updateFromServer(time: savedPosition, playing: shouldPlay)
         suppressServerTimePollsUntil = Date().addingTimeInterval(3.0)
         holdTimeUntilRecoveryJump = false
+        clockIsThisServers()   // if the position turns out to be another server's, so does the clock
         os_log(.info, log: logger, "⏱️ Seeded time tracker at %.2f, suppressing server-time polls for 3s", savedPosition)
 
         // Arm the pause before the jump: the stream can start before its reply arrives.
@@ -1647,7 +2368,7 @@ class SlimProtoCoordinator: ObservableObject {
                 // report it, so also watch the player state.
                 if !shouldPlay {
                     os_log(.info, log: self.logger, "⏸️ App foreground recovery: pausing once the silent stream plays")
-                    self.pauseSilentRecoveryWhenPlaying(generation: generation, checksLeft: 16)
+                    self.pauseSilentRecoveryWhenPlaying(generation: generation, checksLeft: Self.silentStreamChecks)
                 }
 
                 // Clear recovery flag after completion
@@ -1661,20 +2382,144 @@ class SlimProtoCoordinator: ObservableObject {
                 // read only the index. Deleting it left a car with copies and no
                 // way to find them when the next Play hit a weak link (2026-11-17).
                 // (A boundary bump since the jump was sent wins: it is newer.)
-                if UserDefaults.standard.double(forKey: Self.recoveryIndexBumpStampKey) < jumpSentAt {
-                    UserDefaults.standard.set(savedIndex, forKey: "lyrplay_recovery_index")
+                // Not if the app is on another server than the position was
+                // read for (its identity arrived after the jump went out, or
+                // the server changed): the jump cannot be unsent, but that
+                // server's position stays its own, and nothing of it is
+                // written into this server's.
+                switch RecoveryStore.shared.jumpLanded(at: savedIndex, sentAt: jumpSentAt, generation: operation.ownership,
+                                                       revision: operation.revision) {
+                case .used:
+                    break
+                case .serverChanged:
+                    os_log(.error, log: self.logger, "[APP-RECOVERY] 🏷️ The jump went to a server that turned out not to be the one the position was saved for - its position is kept for that server")
+                case .savedSince:
+                    os_log(.default, log: self.logger, "[APP-RECOVERY] 💾 A position was saved after this jump read its own - that one is kept")
                 }
-                UserDefaults.standard.removeObject(forKey: "lyrplay_recovery_position")
-                UserDefaults.standard.removeObject(forKey: "lyrplay_recovery_timestamp")
             }
         }
+    }
+
+    // MARK: - A saved position that waits for the server's identity (review finding 1)
+
+    /// A recovery found nothing it may use here. If a saved position may be
+    /// this server's (nothing says whose address this is), a silent recovery
+    /// is kept pending: the identity is asked again, and the position is
+    /// restored when the server says it is its own. An audible one is the
+    /// user's play: it goes ahead as it is, and nothing is kept.
+    @discardableResult
+    private func keepSilentResumeIfAPositionIsUndecided(shouldPlay: Bool, landPausedEvenIfPlaying: Bool) -> Bool {
+        guard !shouldPlay else {
+            silentResumeAwaitingIdentity = nil
+            return false
+        }
+        guard RecoveryStore.shared.hasUndecidedPosition else { return false }
+        let before = silentResumeAwaitingIdentity.flatMap { $0.connection == streamConnectionEpoch ? $0 : nil }
+        silentResumeAwaitingIdentity = PendingSilentResume(
+            session: currentSessionEpoch, connection: streamConnectionEpoch, destination: settingsTarget?.endpoint,
+            landPausedEvenIfPlaying: landPausedEvenIfPlaying, serverState: before?.serverState ?? silentPreflightServerState,
+            since: before?.since ?? Date(), asks: before?.asks ?? 0, intent: before?.intent ?? silentResumeIntents + 1)
+        silentResumeIntents = max(silentResumeIntents, silentResumeAwaitingIdentity?.intent ?? 0)
+        os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ A saved position may be this server's, which has not said which LMS it is - no blind jump; it is restored when it says")
+        if before == nil { askIdentityForUndecidedPositionLater() }
+        return true
+    }
+
+    /// Asks the server's identity again while a silent resume waits for it:
+    /// after `undecidedReprobeInterval`, then twice as long each time.
+    private func askIdentityForUndecidedPositionLater() {
+        guard var pending = silentResumeAwaitingIdentity else { return }
+        let delay = min(Self.identityReprobeInterval, Self.undecidedReprobeInterval * pow(2, Double(min(pending.asks, 8))))
+        pending.asks += 1
+        silentResumeAwaitingIdentity = pending
+        let asks = pending.asks
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, let now = self.silentResumeAwaitingIdentity, now.asks == asks,
+                  now.session == self.currentSessionEpoch else { return }
+            self.resumeSilentlyIfTheServerIsKnownNow()
+            guard self.silentResumeAwaitingIdentity != nil else { return }
+            self.askServerIdentityAgainIfDue(after: 0)
+            self.askIdentityForUndecidedPositionLater()
+        }
+    }
+
+    /// The server's identity was learned (or anything else changed whose
+    /// position is used here): a silent resume that waited for it runs now,
+    /// unless playback is under way by then.
+    private func resumeSilentlyIfTheServerIsKnownNow() {
+        guard var pending = silentResumeAwaitingIdentity else { return }
+        guard pendingResumeStands(pending) else {
+            os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The resume that waited for the server's identity is over (server, connection, setting or time) - the position stays saved")
+            silentResumeAwaitingIdentity = nil
+            return
+        }
+        guard pending.revision == nil else { return }   // its recheck or its recovery is under way
+        let store = RecoveryStore.shared
+        let unit = store.resumeUnit()
+        guard unit.hasTimestamp else {
+            if !store.hasUndecidedPosition {
+                // It was another server's after all.
+                silentResumeAwaitingIdentity = nil
+            }
+            return
+        }
+        guard recoveryCommandsReachThisConnectionsServer, !isRecoveryInProgress else { return }   // asked again later
+        guard playbackIsNotUnderWay else {
+            os_log(.default, log: logger, "[APP-RECOVERY] 🏷️ The saved position is this server's, but playback is under way - left alone")
+            silentResumeAwaitingIdentity = nil
+            return
+        }
+        // The intent stays, and can be ended, until its jump is sent. The
+        // player on the server must be as it was when the resume was put
+        // off: nobody else has played, moved or changed its queue meanwhile.
+        pending.revision = unit.revision
+        silentResumeAwaitingIdentity = pending
+        let operation = beginRecoveryOperation()
+        let status: [String: Any] = ["id": 1, "method": "slim.request", "params": [settings.playerMACAddress, ["status", "-", 1]]]
+        sendJSONRPCCommandDirect(status, timeout: 2.0) { [weak self] response in
+            DispatchQueue.main.async {
+                guard let self = self, self.silentResumeAwaitingIdentity?.intent == pending.intent else { return }   // ended meanwhile
+                let result = response["result"] as? [String: Any]
+                guard self.pendingResumeStands(pending), self.stillOnItsConnection(operation),
+                      !self.isRecoveryInProgress, self.playbackIsNotUnderWay,
+                      RecoveryStore.shared.resumeUnit().revision == pending.revision,
+                      let now = Self.serverStateFingerprint(result), result?["mode"] as? String != "play",
+                      pending.serverState == now else {
+                    os_log(.default, log: self.logger, "[APP-RECOVERY] 🏷️ The saved position is this server's, but the player, the save or the setting changed meanwhile - left alone")
+                    self.silentResumeAwaitingIdentity = nil
+                    return
+                }
+                os_log(.default, log: self.logger, "[APP-RECOVERY] 🏷️ The server said which LMS it is: the saved position is its own - restoring it now")
+                self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: pending.landPausedEvenIfPlaying,
+                                             resuming: pending.intent)
+            }
+        }
+    }
+
+    /// The pending resume is still the one wanted: nothing ended it, and it
+    /// is on the session, connection and address it was made for, within
+    /// its time, with the setting on.
+    private func pendingResumeStands(_ pending: PendingSilentResume) -> Bool {
+        silentResumeAwaitingIdentity?.intent == pending.intent
+            && pending.session == currentSessionEpoch && pending.connection == streamConnectionEpoch
+            && pending.destination == settingsTarget?.endpoint
+            && Date().timeIntervalSince(pending.since) < Self.pendingResumeLifetime
+            && settings.enableAppOpenRecovery && !offlinePlaybackOwnsRecovery
+    }
+
+    /// Nothing plays, is about to, or is being got back.
+    private var playbackIsNotUnderWay: Bool {
+        let state = audioManager.getPlayerState()
+        return state != "Playing" && state != "Buffering" && !outageHoldActive && !remotePlayPending
+            && !(serverStartedStreamSinceConnect && serverStartedStreamRecently)
     }
 
     // MARK: - Unified Recovery Handler (LMS_StreamTest-6lb)
 
     /// Handle pending recovery based on trigger type - called from slimProtoDidConnect()
-    /// This is the SINGLE entry point for all recovery scenarios, preventing conflicts
     func handlePendingRecovery() {
+        let epoch = currentSessionEpoch   // the delayed starts below are dropped after Reset All Settings
+        dropRecoveryTargetsOfAnotherServer()
         let trigger = pendingRecoveryTrigger
         pendingRecoveryTrigger = .none  // Reset immediately to prevent double-execution
 
@@ -1696,7 +2541,7 @@ class SlimProtoCoordinator: ObservableObject {
                 return
             }
             // Left by builds that gated recovery on background time; nothing reads it now.
-            UserDefaults.standard.removeObject(forKey: "lyrplay_backgrounded_at")
+            RecoveryStore.shared.remove(.backgroundedAt)
 
             // Double-trigger suppression (bd 34l, captured in device log): the
             // background reconnect timer can race the foreground wake and fire a
@@ -1751,8 +2596,10 @@ class SlimProtoCoordinator: ObservableObject {
             let carPlayConnected = AVAudioSession.sharedInstance().currentOutputs.contains(.carAudio)
             if carPlayConnected {
                 os_log(.info, log: logger, "🚗 App open recovery: CarPlay connected - resuming (jump + play, no mute/pause)")
+                recoveryStartsBy = Date().addingTimeInterval(1)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.performPlaylistRecovery(shouldPlay: true)
+                    guard let self = self, self.currentSessionEpoch == epoch else { return }
+                    self.performPlaylistRecovery(shouldPlay: true)
                 }
                 return
             }
@@ -1769,8 +2616,9 @@ class SlimProtoCoordinator: ObservableObject {
             // Lock screen recovery: not muted + playing
             os_log(.info, log: logger, "🔊 Lock screen recovery: playing")
 
+            recoveryStartsBy = Date().addingTimeInterval(1)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // A pause meanwhile ended the hold: don't start playing anyway.
                 guard self.outageHoldActive else {
                     os_log(.info, log: self.logger, "🔊 Lock screen recovery: paused meanwhile - not playing")
@@ -1800,8 +2648,9 @@ class SlimProtoCoordinator: ObservableObject {
 
             let shouldPlay = wasPlayingBeforeDisconnect
 
+            recoveryStartsBy = Date().addingTimeInterval(1)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self = self else { return }
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
                 // LMS restarts a known playing client itself right after HELO.
                 // Jumping on top of that collides; let the server's restart run
                 // and the outage-hold watchdog retry if it doesn't produce audio.
@@ -1854,7 +2703,8 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         // so our buffer would play on out of sync with the others: keep the fresh HELO.
         let reconnect = settings.loadSyncGroupID() == nil && Self.heloShouldReconnect(
             enabled: settings.seamlessReconnect,
-            sameServerAsSession: sessionServer == currentSessionServer,
+            // The socket this HELO goes out on, not Settings (bd 92bz.3 part 4).
+            sameServerAsSession: sessionServer != nil && sessionServer == socketSessionServer,
             // Offline playback: we still hold the session even when stopped
             // (copies ran out) or with an app-open trigger (review H3).
             trigger: offlinePlaybackOwnsRecovery ? .none : pendingRecoveryTrigger,
@@ -1866,9 +2716,10 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
             client.discardHeldEvents()
         }
         reconnectTargetFromLifeboat = lifeboatUsed
+        dropRecoveryTargetsOfAnotherServer()
         reconnectTarget = (reconnect && (outageHoldActive || lifeboatUsed)) ? Self.savedRecoveryTarget(
             hasTimestamp: true,
-            index: UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+            index: RecoveryStore.shared.index().value,
             position: getCurrentTimeForSaving()) : nil
         reconnectTargetTrack = reconnectTarget.flatMap { lifeboat.track(at: $0.index) }.map { ($0.id, $0.duration) }
         os_log(.info, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
@@ -1881,6 +2732,9 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
     func slimProtoDidConnect() {
         os_log(.info, log: logger, "✅ Connection established")
         lastConnectedAt = Date()
+        streamConnectionEpoch += 1
+        connectionTearingDown = false
+        serverVerification = .none   // until the server speaks on it (sessionEstablished)
         audibleRecoveryRetries = 0  // retry budget is per connection (bd 6lvg)
         connectionManager.didConnect()
         syncControllerReset(reason: "slimProtoDidConnect")
@@ -1898,12 +2752,15 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         applyProxiedStreamingPolicy()
 
         let reconnectHelo = client.lastHeloWasReconnect
-        sessionServer = currentSessionServer
+        // The session (whose reconnect HELO, whose saved copies, whose saved
+        // position) is handed to this connection when the server speaks on
+        // it: `sessionEstablished`. A socket that only connects takes nothing.
         queueTimestampSeen = false  // this connection's first status reply plans the copies
         serverPrioritizeNative = nil  // another server, or the setting changed meanwhile
         prioritizeNativeOneShot = nil
         serverReplayGainMode = nil
         startQueueWatch()
+        identityProbeEndedAt = nil
 
         // UNIFIED RECOVERY: Handle based on trigger type (LMS_StreamTest-6lb)
         // This replaces separate recovery calls in ContentView and sendLockScreenCommand
@@ -1929,8 +2786,56 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         NotificationCenter.default.post(name: .slimProtoDidConnect, object: nil)
     }
 
+    /// The server sent its first frame on the current connection: the
+    /// session is this connection's from here (bd 92bz.20). Until then a
+    /// socket that connected to another address than the session's (a
+    /// failover whose backup address is answered by a tunnel or proxy with
+    /// no LMS behind it) changes nothing: the reconnect HELO decision, the
+    /// saved copies and the saved position stay the session's. Main thread.
+    private func sessionEstablished() {
+        sessionEstablishedOnEpoch = streamConnectionEpoch
+        recoverySession.connectionEstablished(to: client.socketServer?.endpoint)
+        sessionServer = socketSessionServer
+        copiesSession = client.socketServer
+        failoverPending = nil      // a server is reached: Settings are what they say again
+        // No token (Settings name another server than this socket's): the
+        // probe asks nothing, so it counts as ended and may be asked again.
+        if serverConnectionToken == nil {
+            identityProbeEndedAt = Date()
+            serverVerification = .failed(answered: nil)
+            identityAskedAt = nil
+        } else {
+            identityProbeEndedAt = nil
+            serverVerification = .pending(answered: nil)
+            identityAskedAt = Date()
+        }
+        changedAddressListing = nil
+        followSavedCopiesServer()  // the saved copies exposed are this socket's server's from here on
+        dropRecoveryTargetsOfAnotherServer()
+        serverIdentityProbe.start()
+        NotificationCenter.default.post(name: .slimProtoSessionEstablished, object: nil)
+    }
+
+    /// Playing, or silent only because the data ran out.
+    private var meantToBePlaying: Bool {
+        let playerState = audioManager.getPlayerState()
+        return playerState == "Playing" || playerState == "Buffering" || audioManager.isPushStreamStalled()
+            || rebufferPausedByServer  // LMS paused us only to refill
+    }
+
     func slimProtoDidDisconnect(error: Error?) {
         os_log(.info, log: logger, "🔌 Connection lost")
+        playOverUnconfirmedPause = nil
+        streamConnectionEpoch += 1
+        streamRerequest.void()  // the failed open belonged to this connection
+        serverIdentityProbe.cancel()
+        connectionIdentity = nil
+        serverVerification = .none
+        identityAskedAt = nil
+        changedAddressListing = nil
+        identityProbeEndedAt = nil
+        followSavedCopiesServer()  // no verified server now: the copies' downloads stop here
+        audioManager.forgetSupersededStreamOpen()
         serverUnreachableSince = serverUnreachableSince ?? Date()
         // Copies riding out a dead command channel: now a plain outage, and the
         // reconnect moves LMS to them as after any other.
@@ -1951,12 +2856,9 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
 
         // UNIFIED RECOVERY: Capture playback state for networkRestored recovery (LMS_StreamTest-6lb)
         let playerState = audioManager.getPlayerState()
-        // "Buffering" = stalled waiting for data, still meant to be playing. An
-        // active outage hold means a previous drop interrupted playback we're
-        // still trying to resume (bd 6lvg).
-        wasPlayingBeforeDisconnect = (playerState == "Playing" || playerState == "Buffering"
-                                      || audioManager.isPushStreamStalled() || outageHoldActive
-                                      || rebufferPausedByServer)  // LMS paused us only to refill
+        // An active outage hold means a previous drop interrupted playback
+        // we're still trying to resume (bd 6lvg).
+        wasPlayingBeforeDisconnect = outageHoldActive || meantToBePlaying
         wasPausedBeforeDisconnect = (playerState == "Paused") && !wasPlayingBeforeDisconnect
         os_log(.info, log: logger, "📊 Disconnect state: wasPlaying=%{public}s, wasPaused=%{public}s (player: %{public}s, hold: %{public}s)",
                wasPlayingBeforeDisconnect ? "YES" : "NO", wasPausedBeforeDisconnect ? "YES" : "NO",
@@ -1969,8 +2871,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         // Use interpolated server time (not decoder position) for accurate recovery
         let position = getCurrentTimeForSaving()
         if position > 0 {
-            UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+            RecoveryStore.shared.save(position: position, at: Date())
             os_log(.info, log: logger, "💾 Saved recovery state on disconnect: %.2f seconds (interpolated)", position)
         }
 
@@ -1996,6 +2897,9 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         let silence = lastServerMessageAt.map { Date().timeIntervalSince($0) } ?? 0
         lastServerMessageAt = Date()
         serverUnreachableSince = nil
+        if sessionEstablishedOnEpoch != streamConnectionEpoch && !connectionTearingDown {
+            sessionEstablished()
+        }
         if offlinePlaybackOwnsRecovery && silence > Self.liveConnectionWindow {
             // The socket never dropped (no reconnect will run), but we played or
             // paused offline meanwhile: move LMS to us now (review M4).
@@ -2055,10 +2959,12 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
            !settings.backupServerHost.isEmpty {
 
             os_log(.info, log: logger, "🔄 Primary server failed after %d attempts - switching to backup (session-only)", reconnectionAttempts)
+            noteAutomaticFailover()
             settings.failoverToBackupServer()
+            followSavedCopiesServer()
 
             // Update client with backup server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
@@ -2077,10 +2983,12 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
                 !settings.serverHost.isEmpty {
 
             os_log(.info, log: logger, "🔄 Backup server failed after %d attempts - falling back to primary (session-only)", reconnectionAttempts)
+            noteAutomaticFailover()
             settings.failoverToPrimaryServer()
+            followSavedCopiesServer()
 
             // Update client with primary server settings
-            client.updateServerSettings(
+            updateServerSettings(
                 host: settings.activeServerHost,
                 port: UInt16(settings.activeServerSlimProtoPort)
             )
@@ -2316,7 +3224,23 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
 extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {
+        // What a change of server left to stop is stopped before this stream
+        // starts (not after), no copy's late result is wanted any more, and
+        // a push stream that holds copy audio is freed: this stream plays
+        // on the URL player, and an unpause would find the copy's.
+        stopStaleCopies()
+        copyOwnership.ended()
+        freeBufferedCopyAudio()
+        DispatchQueue.main.async { [weak self] in
+            // The server plays something: a position restored later would stop it.
+            guard let self = self, self.silentResumeAwaitingIdentity != nil, !self.isRecoveryInProgress else { return }
+            self.silentResumeAwaitingIdentity = nil
+        }
+        streamArrivedOnEpoch = streamConnectionEpoch
+        streamArrivedAt = client.socketServer?.endpoint
         lastServerStreamStartAt = Date()
+        streamCommandSerial += 1
+        streamRerequest.streamStartAccepted()
         userPlayUndeliveredSince = nil
         resetSlowLinkStateForNewStream()
         clearHeldTrackEnd()
@@ -2333,16 +3257,15 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         os_log(.info, log: logger, "🎵 Starting stream: %{public}s from %.2f with replayGain %.4f", format, startTime, replayGain)
 
         // Stop any existing playback and timers first
-        //audioManager.stop() - removed - testing faux gapless
         stopPlaybackHeartbeat()
-
-        // Track end detection now handled exclusively by BASS_SYNC_END callback
 
         if startTime > 0 {
             audioManager.playStreamAtPositionWithFormat(urlString: url, startTime: startTime, format: format, replayGain: replayGain)
         } else {
             audioManager.playStreamWithFormat(urlString: url, format: format, replayGain: replayGain)
         }
+        // The stream opened and the song before it was freed: nothing to queue the next song behind.
+        if !audioManager.hasPushStream() { expectingGaplessTransition = false }
         
         // Start periodic server time fetching for lock screen updates
         startServerTimeFetching()
@@ -2366,7 +3289,15 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) {
         userPlayUndeliveredSince = nil
+        streamArrivedOnEpoch = streamConnectionEpoch
+        streamArrivedAt = client.socketServer?.endpoint
         lastServerStreamStartAt = Date()
+        streamCommandSerial += 1
+        DispatchQueue.main.async { [weak self] in
+            // The server plays something: a position restored later would stop it.
+            guard let self = self, self.silentResumeAwaitingIdentity != nil, !self.isRecoveryInProgress else { return }
+            self.silentResumeAwaitingIdentity = nil
+        }
         // A stream that starts while we play is the next track's (LMS sends it
         // after our STMd); a start, seek or jump flushes playback first.
         // (A copy kept playing over our own jump's stop is not a next track.)
@@ -2382,6 +3313,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             lifeboat.removeAll()  // switched off: don't keep copies around
         }
         muteForgottenRestartOverCopies()
+        streamRerequest.streamStartAccepted()  // after the mute above: it counts as a recovery
         // A saved copy riding out a dead command channel: this strm may be a
         // late landing of the press's jump or play. If LMS can't answer which
         // song it is, its stream can't load either: keep the copy (below).
@@ -2443,7 +3375,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // With no copy at all there is nothing to ask. (autostart '0' is not
         // only sync groups: LMS starts a playlist jump with it too. The status
         // below tells a sync group.)
-        guard lifeboatEnabled, lifeboat.server == currentSessionServer,
+        guard lifeboatEnabled, lifeboat.server != nil,
               !handbacks.isEmpty || lifeboat.hasSavedCopies else {
             if !isGapless { statElapsedOffset = 0 }  // gapless: the handed-back song still plays
             startDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain,
@@ -2600,7 +3532,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // reply): this strm answers the one LMS's time is nearest to.
         let handback = CopyPlaybackDecision.expectedJump(handbacks, nearest: server.time)
         let decision = CopyPlaybackDecision.decide(
-            strmFormat: strmFormat, enabled: lifeboatEnabled, sameServer: lifeboat.server == currentSessionServer,
+            strmFormat: strmFormat, enabled: lifeboatEnabled, sameServer: lifeboat.server != nil,
+            serverVerified: lifeboat.token != nil,  // on THIS connection: until its probe answers, the song streams
             afterDecodeEnd: afterDecodeEnd, afterDecodeError: afterDecodeError,
             server: server, copies: copies, playing: playing, handback: handback)
         if case .handback = decision, let handback = handback {
@@ -2664,13 +3597,44 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     /// the decoder has cleared any boundary it is reporting).
     private func releaseHeldCopyDecodeEnd() {
         guard copyDecodeEndHeld else { return }
-        copyDecodeEndHeld = false
-        DispatchQueue.main.async { [weak self] in self?.sendTrackDecodeComplete() }
+        DispatchQueue.main.async { [weak self] in
+            // Not if a stop or another song came in between.
+            guard let self = self, self.copyDecodeEndHeld else { return }
+            let restart = self.copyToRestart
+            self.copyDecodeEndHeld = false
+            // By its id: the queue may have been edited since.
+            let index = restart.flatMap { copy in
+                self.lifeboat.plan.filter { $0.id == copy.id }.map { $0.index }.min { abs($0 - copy.index) < abs($1 - copy.index) }
+            }
+            if let index = index, self.restartCopy(index: index, at: 0) {
+                os_log(.default, log: self.logger, "🛟 Starting the copy of track %d (its stream was cut while it was queued)", index)
+                if self.linkUsable { self.lifeboatUsed = false }  // LMS is at the start of this song too
+                RecoveryStore.shared.setIndex(index)
+                if let track = self.lifeboat.track(at: index) {
+                    self.audioManager.updateTrackMetadata(title: track.title, artist: track.artist, album: track.album,
+                                                          artworkURL: self.lifeboat.artworkURL(forIndex: index)?.absoluteString,
+                                                          duration: track.duration)
+                }
+                return
+            }
+            self.sendTrackDecodeComplete(mayHold: restart == nil)
+        }
     }
 
     /// Start decoding the strm's song: LMS's stream, or the saved copy chosen for it.
     private func startDirectStream(url: String, format: String, startTime: Double, replayGain: Float,
                                    waitForUnpause: Bool, isGapless: Bool, copy: CopySource?, connectedSent: Bool) {
+        if copy != nil {
+            guard claimCopy() != nil else {
+                // Its server's copies stopped being exposed since the caller looked: nothing of it plays.
+                os_log(.error, log: logger, "📼 The saved copy's server is not the one exposed any more - not started")
+                return
+            }
+        } else {
+            stopStaleCopies()
+            copyOwnership.ended()  // LMS's stream supersedes a copy's pending results (a splice)
+            if !isGapless { copyOwnership.bufferReleased() }  // flushed: no copy audio is left
+        }
         decodingCopy = copy
         if !isGapless {
             playingCopy = copy  // flushed: nothing else plays
@@ -2742,9 +3706,14 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     func didPauseStream() {
         os_log(.info, log: logger, "⏸️ Server pause command")
+        listenerVolume?.serverPaused()
+        playOverUnconfirmedPause = nil
         if userPausePendingSince != nil {
-            os_log(.default, log: logger, "⏸️ LMS confirmed the user's pause")
-            userPausePendingSince = nil
+            // Right after our STMo this may be LMS's rebuffer, which resumes by itself.
+            if !OutputUnderrunPolicy.pauseIsRebuffer(reportedAt: outputUnderrunReportedAt, now: Date()) {
+                os_log(.default, log: logger, "⏸️ LMS confirmed the user's pause")
+                userPausePendingSince = nil
+            }
             rebufferPausedByServer = false
         } else {
             rebufferPausedByServer = OutputUnderrunPolicy.pauseIsRebuffer(reportedAt: outputUnderrunReportedAt, now: Date())
@@ -2757,7 +3726,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         endOutageHold(reason: "paused")
         // Paused on purpose (Material, another controller): don't treat the
         // missing audio as a failed resume.
-        DispatchQueue.main.async { [weak self] in self?.resumeInPlaceCheck = nil }
+        resumeInPlaceCheck = nil
 
         // CRITICAL FIX: Update SimpleTimeTracker with pause state
         let currentTime = simpleTimeTracker.getCurrentTimeDouble()
@@ -2822,11 +3791,24 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // owner per protocol reply. bd LMS_StreamTest-433.3.3
     }
 
+    /// strm 'f': LMS flushes the song it was streaming ahead; handled as a
+    /// stop, as before, except that a copy's push stream is kept (the
+    /// playing song may go on: only 'q' ends it).
+    func didFlushStream() {
+        stopStream(freeCopyAudio: false)
+    }
+
     func didStopStream() {
+        stopStream(freeCopyAudio: true)
+    }
+
+    private func stopStream(freeCopyAudio: Bool) {
         os_log(.info, log: logger, "⏹️ Server stop command")
+        streamCommandSerial += 1
+        streamRerequest.void()
         // The strm after this stop may be another song: its first status
         // answer can still carry this song's elapsed (CopyPlaybackDecision.askAgainDelay).
-        indexAtLastStop = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
+        indexAtLastStop = RecoveryStore.shared.index().value
         resetSlowLinkStateForNewStream()
         copyDecisionGeneration += 1  // a status reply for the strm before this stop is void
         reportZeroElapsedWhileDeciding = false
@@ -2862,6 +3844,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         statElapsedOffset = 0
         decodingCopy = nil
         playingCopy = nil
+        copyOwnership.ended()  // a splice still under way ends with this stop: its result starts nothing
         // LMS's forgotten-player restart is q then s: decide before the flags clear.
         muteForgottenRestartOverCopies()
         clearHeldTrackEnd()
@@ -2869,16 +3852,21 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         lifeboatActive = false
         lifeboatUsed = false
         savedMusicStartedOffline = false
-        DispatchQueue.main.async { [weak self] in self?.resumeInPlaceCheck = nil }
+        resumeInPlaceCheck = nil
 
         let shownPosition = getCurrentInterpolatedTime().time
         let reconnectStop = Self.isReconnectStop(
             connectedFor: lastConnectedAt.map { Date().timeIntervalSince($0) },
             localState: audioManager.getPlayerState(),
             shownPosition: shownPosition,
-            savedPosition: UserDefaults.standard.double(forKey: "lyrplay_recovery_position"))
+            savedPosition: RecoveryStore.shared.position().value)
 
         audioManager.stop()
+        // stop() pauses the push stream and keeps what is buffered. A copy's
+        // audio must not wait there for an unpause: after a change of server
+        // the next 'u' would play it (bd 92bz.3). LMS's own stream is left
+        // as before. Not for strm 'f'.
+        if freeCopyAudio { freeBufferedCopyAudio() }
 
         // If a silent-recovery pause was turned into a STOP by the server, didPauseStream
         // never fires — clear the latch here too so it can't unmute a later unrelated pause.
@@ -2984,6 +3972,437 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         client.sendStatus("STMn")
     }
 
+    /// The open for the current strm found no start of the song because a
+    /// superseded request had taken it: see StreamRerequest. bd 92bz.30
+    func rerequestStreamLostToSupersededOpen() {
+        streamRerequest.openLostStream()
+    }
+
+    private func makeStreamRerequest() -> StreamRerequest {
+        func request(_ command: [Any]) -> (TimeInterval, @escaping ([String: Any]) -> Void) -> StreamRerequestCancellable? {
+            return { [weak self] timeout, completion in
+                guard let self = self else { return nil }
+                let jsonRPC: [String: Any] = ["id": 1, "method": "slim.request",
+                                              "params": [self.settings.playerMACAddress, command]]
+                return self.sendJSONRPCCommandDirect(jsonRPC, timeout: timeout) { reply in
+                    DispatchQueue.main.async { completion(reply) }
+                }
+            }
+        }
+        return StreamRerequest(environment: StreamRerequest.Environment(
+            origin: { [unowned self] in
+                StreamRerequest.Origin(connectionEpoch: self.streamConnectionEpoch,
+                                       streamCommands: self.streamCommandSerial,
+                                       server: self.settings.buildURLString(path: "/jsonrpc.js"))
+            },
+            conditions: { [unowned self] in
+                StreamRerequest.Conditions(
+                    connectionLive: self.connectionIsLive,
+                    playingCopies: self.decodingCopy != nil || self.playingCopy != nil || self.lifeboatActive
+                        || self.copiesOverDeadCommands,
+                    inSyncGroup: self.syncGroupID != nil,
+                    recovering: self.isRecoveryInProgress || self.silentRecoveryOwnsMute
+                        || self.audioManager.isSilentRecoveryMuted || self.lifeboatRestartMuted)
+            },
+            requestStatus: request(["status", "-", 1, "tags:"]),
+            requestRestart: request(["time", "+0"]),
+            reportFailedOpen: { [weak self] in self?.sendTrackDecodeError() },
+            after: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) }))
+    }
+
+    // MARK: - Server identity (bd 92bz.3)
+
+    /// The connection as it is now: what a probe reply and a stored identity
+    /// are compared with. nil when Settings name another server than the
+    /// socket was opened to (and before the first connection attempt).
+    var serverConnectionToken: ServerIdentityProbe.Token? {
+        ServerIdentityProbe.Token.current(
+            connectionEpoch: streamConnectionEpoch, socket: client.socketServer,
+            settings: ServerIdentityProbe.Target(host: settings.activeServerHost, webPort: settings.activeServerWebPort,
+                                                 slimProtoPort: settings.activeServerSlimProtoPort,
+                                                 webUseHTTPS: settings.activeServerWebUseHTTPS))
+    }
+
+    /// The LMS on the current connection, once it has answered `serverstatus`
+    /// on this connection and listed our player as connected. nil before that,
+    /// after a disconnect or a change of server, and when the server could not
+    /// be asked (password without a login, no answer).
+    var verifiedServerIdentity: ServerIdentity? {
+        guard let found = connectionIdentity, found.verified, found.token == serverConnectionToken else { return nil }
+        return found.identity
+    }
+
+    /// The identity the current connection's web port answered with, verified
+    /// or not (not verified: the server does not list our player as connected).
+    var currentConnectionIdentity: ConnectionIdentity? {
+        guard let found = connectionIdentity, found.token == serverConnectionToken else { return nil }
+        return found
+    }
+
+    private func makeServerIdentityProbe() -> ServerIdentityProbe {
+        ServerIdentityProbe(environment: ServerIdentityProbe.Environment(
+            token: { [unowned self] in self.serverConnectionToken },
+            playerMAC: { [unowned self] in self.settings.playerMACAddress },
+            send: { [weak self] token, timeout, completion in
+                self?.sendServerIdentityRequest(to: token, timeout: timeout, completion: completion)
+            },
+            schedule: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work) },
+            deliver: { [weak self] token, outcome in self?.applyServerIdentity(outcome, for: token) },
+            observe: { [weak self] token, identity in self?.serverIdentityObserved(identity, for: token) }))
+    }
+
+    /// `serverstatus 0 999` to the token's server, which is the one Settings
+    /// name (checked here again, so the login and the session are its own).
+    /// Its own request (not sendJSONRPCCommandDirect): the HTTP status and
+    /// the answering URL are needed, and a probe must not count for or
+    /// against the command channel's health.
+    private func sendServerIdentityRequest(to token: ServerIdentityProbe.Token, timeout: TimeInterval,
+                                           completion: @escaping (ServerIdentityProbe.Transport) -> Void) -> ServerIdentityProbeCancellable? {
+        let jsonRPC: [String: Any] = ["id": 1, "method": "slim.request", "params": ["", ServerIdentityProbe.command]]
+        guard token == serverConnectionToken,
+              let url = URL(string: LMSConnections.buildURLString(useHTTPS: token.target.webUseHTTPS, host: token.endpoint.host,
+                                                                  port: token.endpoint.webPort, path: "/jsonrpc.js")),
+              let body = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
+            DispatchQueue.main.async { completion(ServerIdentityProbe.Transport(statusCode: nil, json: nil)) }
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
+        if let authHeader = settings.generateAuthHeader() {
+            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = body
+        request.timeoutInterval = timeout
+        let task = URLSession.lms.dataTask(with: request) { data, response, _ in
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            let redirected = response != nil && !ServerIdentityProbe.sameOrigin(asked: url, answered: response?.url)
+            DispatchQueue.main.async {
+                completion(ServerIdentityProbe.Transport(statusCode: statusCode, json: json, redirected: redirected))
+            }
+        }
+        task.resume()
+        return task
+    }
+
+    /// The probe's result for the current connection.
+    private func applyServerIdentity(_ outcome: ServerIdentityProbe.Outcome, for token: ServerIdentityProbe.Token) {
+        guard token == serverConnectionToken else { return }  // the probe checked; a second look costs nothing
+        switch outcome {
+        case .identified(let reply):
+            connectionIdentity = ConnectionIdentity(token: token, identity: reply.identity, verified: reply.verified)
+            defer { savedCopiesIdentityResolved(verified: reply.verified) }
+            noteServerAnswered(reply.identity, for: token)
+            guard reply.verified else {
+                // The address is not recorded as this LMS: the SlimProto port may lead elsewhere.
+                if case .pending = serverVerification { serverVerification = .failed(answered: reply.identity) }
+                os_log(.default, log: logger,
+                       "🪪 Server identity %{public}s at %{public}s NOT verified - our player is %{public}s there (connection %d)",
+                       reply.identity.logDescription, token.endpoint.logDescription,
+                       reply.player == .notListed ? "not listed" : "listed, not connected", token.connectionEpoch)
+                return
+            }
+            // Which server supplied a stream that arrived on this connection (or will).
+            verifiedOnEpoch = verifiedOnEpoch.filter { $0.key == streamArrivedOnEpoch }
+            verifiedOnEpoch[token.connectionEpoch] = reply.identity
+            recordVerified(reply.identity, for: token)
+        case .unknown(let why):
+            connectionIdentity = nil
+            // What the web port answered as earlier on this connection
+            // stands: a later request that fails (a 401 once the phone is
+            // locked, a timeout) says nothing new about which LMS this is.
+            switch serverVerification {
+            case .verified, .conflict: break
+            default: serverVerification = .failed(answered: serverVerification.answered)
+            }
+            savedCopiesIdentityResolved(verified: false)
+            os_log(.default, log: logger, "🪪 Server identity unknown at %{public}s - %{public}s (connection %d)",
+                   token.endpoint.logDescription, why == .unauthorized ? "the server asks for a login (401)" : "no usable answer",
+                   token.connectionEpoch)
+        }
+        dropRecoveryTargetsOfAnotherServer()
+        resumeSilentlyIfTheServerIsKnownNow()
+    }
+
+    /// The web port of the current connection's server answered as
+    /// `identity`, listing our player or not. That is the LMS the saved
+    /// position is read from (`status`) and applied to (`playlist jump`):
+    /// both go to the web port, and SlimProto carries no identity. So this
+    /// is the session's owner from here, and RecoveryStore decides by it.
+    /// Whether the address is RECORDED as this LMS is a separate matter
+    /// (`recordVerified`).
+    private func noteServerAnswered(_ identity: ServerIdentity, for token: ServerIdentityProbe.Token) {
+        recoverySession.verified(identity, at: token.endpoint)
+        if serverIdentityStore.noteAnswer(identity, at: token.endpoint) {
+            if serverVerification != .conflict(identity) {
+                os_log(.default, log: logger,
+                       "🪪 %{public}s answers as server %{public}s, not the one recorded for it (%{public}s) - what was saved for that one is not used here (connection %d)",
+                       token.endpoint.logDescription, identity.logDescription,
+                       serverIdentityStore.identity(for: token.endpoint)?.logDescription ?? "?", token.connectionEpoch)
+            }
+            serverVerification = .conflict(identity)
+        } else if case .pending = serverVerification {
+            serverVerification = .pending(answered: identity)
+        }
+    }
+
+    /// The LMS at the token's address lists our player as connected. That
+    /// is not proof of THIS socket: LMS goes on listing a player for up to
+    /// ~20 s after its connection died silently, and a second device with
+    /// our MAC is listed as well. For an address with no record, or the
+    /// record of this same LMS, nothing rests on the difference: it is
+    /// recorded now. An address recorded as ANOTHER LMS is only recorded
+    /// anew after a second listing `staleListingWindow` later on the same
+    /// connection; until then the address stays in conflict (trusted for
+    /// nobody without an answer).
+    private func recordVerified(_ identity: ServerIdentity, for token: ServerIdentityProbe.Token) {
+        let recorded = serverIdentityStore.identity(for: token.endpoint)
+        if let recorded = recorded, recorded != identity {
+            if let first = changedAddressListing, first.token == token, first.identity == identity {
+                guard Date().timeIntervalSince(first.at) >= Self.staleListingWindow else { return }
+                // Listed twice, the stale window apart: recorded below.
+            } else {
+                changedAddressListing = (token, identity, Date())
+                os_log(.default, log: logger,
+                       "🪪 Server identity %{public}s at %{public}s lists our player, but the address is recorded as %{public}s - asking again in %.0fs before recording it (connection %d)",
+                       identity.logDescription, token.endpoint.logDescription, recorded.logDescription,
+                       Self.staleListingWindow, token.connectionEpoch)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.staleListingWindow) { [weak self] in
+                    guard let self = self, token == self.serverConnectionToken,
+                          self.changedAddressListing?.token == token else { return }
+                    self.serverIdentityProbe.start()
+                }
+                return
+            }
+        }
+        changedAddressListing = nil
+        var configured: Set<ServerEndpoint> = [token.endpoint]
+        failoverTargets.filter { !$0.endpoint.host.isEmpty }.forEach { configured.insert($0.endpoint) }
+        let alias: String
+        switch serverIdentityStore.record(identity, for: token.endpoint, keeping: configured) {
+        case .new: alias = "new address"
+        case .unchanged: alias = "known address"
+        case .changed(let old): alias = "address was \(old.logDescription)"
+        }
+        serverVerification = .verified(identity)
+        os_log(.default, log: logger,
+               "🪪 Server identity %{public}s at %{public}s verified - our player is connected (%{public}s, connection %d)",
+               identity.logDescription, token.endpoint.logDescription, alias, token.connectionEpoch)
+    }
+
+    /// The identity request gave up on this connection (a 401 while the
+    /// phone was locked, no answer, our player not listed): one more round,
+    /// at most every `identityReprobeInterval`, on a connection that is
+    /// still live. Asked when something needs the answer: a download plan
+    /// (`reprobeServerIdentityIfDue`) or a recovery about to use the saved
+    /// position.
+    private func askServerIdentityAgainIfDue(after interval: TimeInterval = SlimProtoCoordinator.identityReprobeInterval) {
+        guard let ended = identityProbeEndedAt, Date().timeIntervalSince(ended) >= interval,
+              serverConnectionToken != nil, verifiedServerIdentity == nil, connectionIsLive,
+              serverSpokeOnThisConnection else { return }
+        identityProbeEndedAt = nil
+        serverVerification = .pending(answered: serverVerification.answered)
+        identityAskedAt = Date()
+        os_log(.default, log: logger, "🪪 Server identity asked again on this connection")
+        serverIdentityProbe.start()
+    }
+
+    // MARK: - Saved copies and the server's identity (bd 92bz.3, part 3 of 4)
+
+    /// The active server in Settings as a connection addresses it; nil with none set.
+    private var settingsTarget: ServerIdentityProbe.Target? {
+        let host = settings.activeServerHost
+        guard !host.isEmpty else { return nil }
+        return ServerIdentityProbe.Target(host: host, webPort: settings.activeServerWebPort,
+                                          slimProtoPort: settings.activeServerSlimProtoPort,
+                                          webUseHTTPS: settings.activeServerWebUseHTTPS)
+    }
+
+    /// The socket was opened to another address (host, either port, http or
+    /// https) than Settings name now. The server's identity is only asked,
+    /// and copies only downloaded, on a connection to the server in
+    /// Settings: after an edit of any of these the connection is replaced.
+    var connectionIsToAnotherAddressThanSettings: Bool {
+        guard let socket = client.socketServer else { return false }
+        return socket != settingsTarget
+    }
+
+    /// What the saved copies need to know about the server now. The cache
+    /// (LifeboatCache) asks before every use and exposes one LMS's copies:
+    /// the rule is `LifeboatCache.Connection.resolve`.
+    var lifeboatConnection: LifeboatCache.Connection {
+        var configured: Set<ServerEndpoint> = []
+        if !settings.serverHost.isEmpty {
+            configured.insert(ServerEndpoint(host: settings.serverHost, webPort: settings.serverWebPort))
+        }
+        if settings.isBackupServerEnabled, !settings.backupServerHost.isEmpty {
+            configured.insert(ServerEndpoint(host: settings.backupServerHost, webPort: settings.backupServerWebPort))
+        }
+        // `verifiedServerIdentity` is for the current token: this socket was
+        // opened to the server Settings still name.
+        let verified = currentConnectionIdentity.flatMap { found in
+            found.verified ? LifeboatCache.Connection.Verified(identity: found.identity,
+                                                               connectionEpoch: found.token.connectionEpoch) : nil
+        }
+        return .resolve(settings: copiesSettingsTarget, session: copiesSession, verified: verified, configured: configured)
+    }
+
+    /// The server in Settings as the saved copies see it. Automatic failover
+    /// moves Settings to the other server before anything has connected
+    /// there: until a socket is established, that is an attempt, and the
+    /// copies stay those of the server Settings named before it (paused
+    /// when the connection was lost, they must still play). The user's own
+    /// switch to the other server, or an edit of a server's address, is
+    /// taken at once.
+    private var copiesSettingsTarget: ServerIdentityProbe.Target? {
+        guard let pending = failoverPending else { return settingsTarget }
+        // Both addresses as they were: an edit of either (the one that
+        // supplied the copies too, while Settings name the other) ends it.
+        guard pending.configured == failoverTargets, pending.userSwitches == settings.userServerSwitches else {
+            failoverPending = nil
+            return settingsTarget
+        }
+        return pending.from
+    }
+
+    /// The primary and the backup as Settings have them.
+    private var failoverTargets: [ServerIdentityProbe.Target] {
+        [ServerIdentityProbe.Target(host: settings.serverHost, webPort: settings.serverWebPort,
+                                    slimProtoPort: settings.serverSlimProtoPort, webUseHTTPS: settings.serverWebUseHTTPS),
+         ServerIdentityProbe.Target(host: settings.backupServerHost, webPort: settings.backupServerWebPort,
+                                    slimProtoPort: settings.backupServerSlimProtoPort,
+                                    webUseHTTPS: settings.backupServerWebUseHTTPS)]
+    }
+
+    /// Automatic failover is about to move Settings to the other server (no connection is up).
+    private func noteAutomaticFailover() {
+        guard failoverPending == nil, let from = settingsTarget else { return }
+        failoverPending = (from, failoverTargets, settings.userServerSwitches)
+    }
+
+    /// The server that supplied LMS's current stream, if it was verified on
+    /// the connection the stream arrived on.
+    private var streamOwner: ServerIdentity? {
+        streamArrivedOnEpoch.flatMap { verifiedOnEpoch[$0] }
+    }
+
+    /// LMS's current stream came from the server whose copies are exposed:
+    /// only then may a copy continue it or follow it. A stream from a
+    /// connection that was never verified (another LMS may answer at the
+    /// address now) is continued by nothing.
+    private var streamIsFromCopiesServer: Bool {
+        guard let server = lifeboat.server else { return false }
+        return streamOwner == server
+    }
+
+    /// The push stream holds a copy's audio (playing, or paused by a stop):
+    /// free it, so no unpause plays it.
+    private func freeBufferedCopyAudio() {
+        guard copyOwnership.bufferedOwner != nil else { return }
+        audioManager.stopPushStreamPlayback()
+        copyOwnership.bufferReleased()
+    }
+
+    /// The LMS whose saved copies are exposed now (nil: none).
+    var savedCopiesServer: ServerIdentity? { lifeboat.server }
+
+    /// The web port of the current connection's server answered as
+    /// `identity` (any usable reply of the probe, verified or not).
+    private func serverIdentityObserved(_ identity: ServerIdentity, for token: ServerIdentityProbe.Token) {
+        guard token == serverConnectionToken else { return }
+        noteServerAnswered(identity, for: token)
+        dropRecoveryTargetsOfAnotherServer()
+        lifeboat.noteObserved(identity, at: token.endpoint)
+        stopStaleCopies()
+        resumeSilentlyIfTheServerIsKnownNow()
+    }
+
+    /// Takes in where the connection is now, and stops at once what the
+    /// change left playing of another server's copies.
+    private func followSavedCopiesServer() {
+        _ = lifeboat.server
+        stopStaleCopies()
+    }
+
+    /// The probe of this connection ended. Verified: the copies' plan and
+    /// downloads, which waited for it, start. Not verified: asked again
+    /// later, while a plan waits (`reprobeServerIdentityIfDue`).
+    private func savedCopiesIdentityResolved(verified: Bool) {
+        followSavedCopiesServer()  // the cache takes the result in now
+        guard verified else {
+            identityProbeEndedAt = Date()
+            return
+        }
+        identityProbeEndedAt = nil
+        lifeboatPlanAt = nil
+        scheduleLifeboatPlan(after: 0)
+    }
+
+    /// The probe gave up on this connection (a 401 while the phone was
+    /// locked, our player not listed yet) and a download plan waits for the
+    /// server's identity: one more round of the probe, at most every
+    /// `identityReprobeInterval`, on a connection that is still live.
+    private func reprobeServerIdentityIfDue() {
+        askServerIdentityAgainIfDue()
+    }
+
+    /// The cache exposes another server's copies than a moment ago, or none:
+    /// Settings name another server, or the LMS at this address is not the
+    /// one the copies came from. A copy of the server before must not go on
+    /// playing or be taken for this server's song. The cache calls this
+    /// while it answers a call of ours, so here the copy in use is only
+    /// marked (from now on no result that comes back for it is acted on:
+    /// `copyOwnership`). It is stopped by `stopStaleCopies`: at once where
+    /// the coordinator itself took the change in (`followSavedCopiesServer`),
+    /// before any other copy or stream starts, and otherwise in the next
+    /// turn of the main queue.
+    func savedCopiesServerChanged(to server: ServerIdentity?) {
+        copyOwnership.serverChanged(to: server,
+                                    copyInUse: lifeboatActive || decodingCopy != nil || playingCopy != nil,
+                                    offlineState: lifeboatUsed || lifeboatPausedLocally)
+        guard copyOwnership.stale != nil else { return }
+        DispatchQueue.main.async { [weak self] in self?.stopStaleCopies() }
+    }
+
+    /// Stops what `savedCopiesServerChanged` marked, once. Whatever started
+    /// since is not touched: every start of a copy or a stream settles this
+    /// first, so there is nothing left to stop by then.
+    func stopStaleCopies() {
+        guard let stale = copyOwnership.settle() else { return }
+        os_log(.default, log: logger, "🛟 The saved copies in use are another server's than the one in Settings or on this connection - stopping them, following the server")
+        if stale.audio {
+            // stop() only pauses the push stream, and a paused stream is
+            // resumed by the next unpause: free it, so nothing of the other
+            // server's song is left to play (as endSessionForReset does).
+            audioManager.stop()
+            audioManager.stopPushStreamPlayback()
+            decodingCopy = nil
+            playingCopy = nil
+            copyDecodeEndHeld = false
+            expectingGaplessTransition = false  // nothing to queue the next song behind
+            // A strm 's' being decided as "next song" has nothing to follow either.
+            if copyDecisionPending { drainedDuringCopyDecision = true }
+        }
+        // Our jumps to the copy's song are not answered by a handback any more.
+        expectedHandbacks = []
+        handbackCandidate = nil
+        handbackStopDeferred = false
+        // A strm 's' being decided is left to its status reply: it finds no
+        // copy of this server and streams.
+        abandonLifeboat(stopLocal: false)
+    }
+
+    /// A copy of the exposed server starts decoding or playing: what a
+    /// change of server left is stopped first, and the copy is this
+    /// server's from here. nil: no server's copies are exposed.
+    private func claimCopy() -> CopyOwnership.Claim? {
+        let server = lifeboat.server
+        stopStaleCopies()
+        return server.map { copyOwnership.started(for: $0) }
+    }
+
     /// Send STMu when the output buffer drains after a natural decode completion —
     /// squeezelite's output-underrun signal (slimproto.c:716). The server maps it
     /// to its Stopped event: end-of-playlist → clean stop (strm 'q'); next track
@@ -3001,7 +4420,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // moves LMS to us, as after any copy played offline). Fresh, not gapless:
         // queued onto the drained push stream its boundary never fires (rig O22).
         if !linkUsable, lifeboatEnabled, !lifeboatActive,
-           let index = decodingCopy?.index ?? UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+           let index = decodingCopy?.index ?? RecoveryStore.shared.index().value,
            startCopyAfterDrain(index: index + 1) {
             return
         }
@@ -3011,7 +4430,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // arriving, so it looked delivered): LMS then has no next track (bd v4bu).
         // A strm since the STMd is the next song on its way, however slowly.
         if linkUsable, (lastServerStreamStartAt ?? .distantPast) < (decodeEndSentAt ?? .distantPast),
-           let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int {
+           let index = RecoveryStore.shared.index().value {
             let track = lifeboat.track(at: index)
             confirmLMSMovedOn(fromIndex: index, id: track?.id, duration: track?.duration)
         }
@@ -3039,9 +4458,10 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // CRITICAL FIX: Reset SimpleTimeTracker to 0 when new track starts
         // This ensures lock screen shows 0:00 for the new track, not stale time from previous track
         simpleTimeTracker.updateFromServer(time: 0.0, duration: 0.0, playing: true)
+        clockIsThisServers()   // a track that starts here is this server's
         os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🔄 Reset SimpleTimeTracker to 0.0 for new track start")
 
-        if lifeboatActive, let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+        if lifeboatActive || !linkUsable, let index = RecoveryStore.shared.index().value,
            let track = lifeboat.track(at: index) {
             // Offline: LMS can't tell us what's playing.
             audioManager.updateTrackMetadata(title: track.title, artist: track.artist, album: track.album,
@@ -3071,7 +4491,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         os_log(.error, log: logger, "[BOUNDARY-DRIFT] ✅ STMs sent + time reset + metadata refresh scheduled - lock screen should update in 500ms")
     }
 
-    /// Send STMl (buffer loaded) status to server (PHASE 7.7)
+    /// Send STMl (buffer loaded) status to server
     /// This signals that buffer has reached threshold and player is ready for synchronized start
     func sendBufferLoaded() {
         os_log(.info, log: logger, "📊 Sending STMl (buffer loaded) to server")
@@ -3177,10 +4597,10 @@ extension SlimProtoCoordinator {
     /// Get current jiffies (milliseconds since app start)
     /// This is the player's local timer that gets synchronized with server
     private func gettime_ms() -> UInt32 {
-        // Use system uptime in milliseconds (monotonic, doesn't change with clock adjustments)
-        // Wraps at UInt32.max (~49.7 days uptime) like squeezelite's gettime_ms —
+        // The same clock as the STAT jiffies (monotonic, doesn't change with clock adjustments)
+        // Wraps at UInt32.max (~49.7 days) like squeezelite's gettime_ms —
         // trackJiffiesEpoch re-syncs the epoch after a wrap
-        return SlimProtoClient.jiffies(uptimeSeconds: ProcessInfo.processInfo.systemUptime)
+        return SlimProtoClient.appJiffies()
     }
 
     // MARK: - Sync Group Persistence
@@ -3238,6 +4658,14 @@ extension SlimProtoCoordinator {
         //        position, isPlaying ? "YES" : "NO")
     }
     
+    /// The server a status poll is sent to and its reply is checked against.
+    /// The string the URL is built from, never URL.absoluteString: Foundation
+    /// rewrites it (müsik.example → punycode, the % of an IPv6 zone → %25), and
+    /// a stamp that never matches drops every reply.
+    private var statusPollServer: String {
+        settings.buildURLString(path: "/jsonrpc.js")
+    }
+
     /// Fetch actual server time via JSON-RPC (not audio player time)
     func fetchServerTime() {
         guard !settings.activeServerHost.isEmpty else {
@@ -3261,7 +4689,8 @@ extension SlimProtoCoordinator {
             return
         }
         
-        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")) else {
+        let pollServer = statusPollServer
+        guard let url = URL(string: pollServer) else {
             return
         }
         
@@ -3280,16 +4709,17 @@ extension SlimProtoCoordinator {
         request.timeoutInterval = 5.0
         
         let started = Date()
+        let stamp = statusPollGate.stamp(server: pollServer, connection: lastConnectedAt)
         URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
             self?.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
-                self?.parseServerTimeResponse(data: data, error: error)
+                self?.parseServerTimeResponse(data: data, error: error, stamp: stamp)
             }
         }.resume()
     }
     
     /// Parse JSON-RPC response to extract real server time
-    private func parseServerTimeResponse(data: Data?, error: Error?) {
+    private func parseServerTimeResponse(data: Data?, error: Error?, stamp: StatusPollGate.Stamp) {
         guard let data = data, error == nil else {
             if let error = error {
                 os_log(.error, log: logger, "⏱️ Server time fetch FAILED: %{public}s", error.localizedDescription)
@@ -3308,8 +4738,19 @@ extension SlimProtoCoordinator {
                 os_log(.error, log: logger, "⏱️ Server time parse FAILED: Invalid JSON structure")
                 return
             }
+
+            // Polls overlap (3 s apart, 5 s timeout): a late reply must not put an
+            // older time over a newer one, nor one from another server or connection.
+            guard statusPollGate.admit(stamp, server: statusPollServer,
+                                       connection: lastConnectedAt) else {
+                os_log(.info, log: logger, "⏱️ Dropping stale server-time poll reply (seq %d)", stamp.seq)
+                return
+            }
             
             noteQueueTimestamp(result)
+            #if os(tvOS)
+            NotificationCenter.default.post(name: .lmsPlayerStatusPolled, object: self, userInfo: ["result": result])
+            #endif
 
             // Extract REAL server time from server response
             let serverTime = result["time"] as? Double ?? 0.0
@@ -3324,7 +4765,7 @@ extension SlimProtoCoordinator {
                 userPausePollResends += 1
                 os_log(.default, log: logger, "⏸️ User pause: LMS still playing - sending the pause again (%d/%d)",
                        userPausePollResends, Self.maxUserPauseResends)
-                sendNormalJSONRPCCommand("pause")
+                sendJSONRPCCommand("pause")
             }
             if userPausePendingSince != nil {
                 // The phone is paused where the user pressed; LMS's running clock is not ours yet.
@@ -3357,8 +4798,14 @@ extension SlimProtoCoordinator {
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll: LMS has us disconnected (frozen time %.2f)", serverTime)
                 return
             }
+            // Neither the clock nor the saved track: a save meanwhile would
+            // put this time against that target's track (review round 4, F1).
+            if savedTargetAwaitsRecovery {
+                os_log(.info, log: logger, "⏱️ Ignoring server-time poll: the saved position waits for its recovery (server=%.2f)", serverTime)
+                return
+            }
 
-            // PHASE 1: Track jiffies epoch for player synchronization
+            // Track jiffies epoch for player synchronization
             // Get current local jiffies (milliseconds since app start)
             let currentJiffies = gettime_ms()
             // Update epoch tracking with server timestamp and local jiffies
@@ -3382,7 +4829,15 @@ extension SlimProtoCoordinator {
                 }
             }
 
+            // The time is the session's server's; the audio is still the
+            // server's before (its song plays on after the switch).
+            guard playbackOwnerIfNotTheSessions == nil else {
+                os_log(.info, log: logger, "⏱️ Ignoring server-time poll: the song playing is the server's before (server=%.2f)", serverTime)
+                return
+            }
+
             // Update our time tracking with REAL server time
+            clockIsThisServers()
             updateServerTime(position: serverTime, duration: duration, isPlaying: isPlaying)
 
             // Throttle logging to every 10 seconds to reduce spam
@@ -3393,17 +4848,26 @@ extension SlimProtoCoordinator {
                 shouldLog = true
             }
 
-            // NOTE: Position saving moved to NowPlayingManager.updateNowPlayingTime() (LMS_StreamTest-6lb)
-            // NowPlayingManager's timer never stops, so position is saved even when disconnected
-
             // UNIFIED RECOVERY: Sync track index from server when connected (LMS_StreamTest-6lb)
             // Stale-guarded: a poll response predating a gapless boundary must
             // not rewind the locally-incremented index (bd LMS_StreamTest-433.5.4).
-            if let serverIndex = result["playlist_cur_index"] as? Int {
-                setRecoveryIndexFromServer(serverIndex)
-            } else if let serverIndexString = result["playlist_cur_index"] as? String,
-                      let serverIndex = Int(serverIndexString) {
-                setRecoveryIndexFromServer(serverIndex)
+            let serverIndex = (result["playlist_cur_index"] as? Int) ?? (result["playlist_cur_index"] as? String).flatMap { Int($0) }
+            if let serverIndex = serverIndex {
+                let store = RecoveryStore.shared
+                if store.hasPositionToRestore && audioManager.getPlayerState() != "Playing" {
+                    // A saved position that no recovery is deciding on, and
+                    // nothing plays: its track and seconds are one target,
+                    // so the server's place replaces both or neither (not
+                    // its 0 of a stopped player, and nothing of a position
+                    // that is not known to be this server's).
+                    let unit = store.resumeUnit()
+                    if unit.hasTimestamp, serverTime > 0, let index = acceptedServerRecoveryIndex(serverIndex, owner: nil),
+                       unit.index != index || abs(unit.position - serverTime) > 1 {
+                        store.save(index: index, position: serverTime, at: Date())
+                    }
+                } else {
+                    setRecoveryIndexFromServer(serverIndex)
+                }
             }
 
             if shouldLog {
@@ -3447,22 +4911,35 @@ extension SlimProtoCoordinator {
 
     /// Toggle play/pause for SwiftUI HW handlers (.onPlayPauseCommand on tvOS).
     ///
-    /// Uses the synchronous `commandHandler.isPausedByLockScreen` flag rather than
-    /// `getCurrentInterpolatedTime().playing`. The latter is driven by server STAT
-    /// updates and lags the user's last action by one server roundtrip — fast HW
-    /// presses see stale state and send the wrong command, producing the
-    /// "press-twice-to-resume" bug on tvOS Search/Queue views (hardware-verified
-    /// 2026-05-07). The flag flips the moment we send pause/play locally.
     func toggleLockScreenPlayPause() {
-        if commandHandler.isPausedByLockScreen {
-            sendLockScreenCommand("play")
-        } else {
-            sendLockScreenCommand("pause")
+        sendLockScreenCommand(isPlayingOrAboutTo ? "pause" : "play")
+    }
+
+    /// Follows the audio engine: every pause stops it at once, whether it came
+    /// from here, from LMS or while offline. `commandHandler.isPausedByLockScreen`
+    /// only knows pauses sent from here, so it decides only while no song has
+    /// started.
+    private var isPlayingOrAboutTo: Bool {
+        // Our own Play is on its way: to LMS, or not yet carried out by it.
+        if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil { return true }
+        // A strm 's' whose audio has not begun. The engine may still say
+        // "Paused" (the song before) and the clock "stopped".
+        let songIsStarting = copyDecisionPending || (pendingUnpauseSTMs && commandHandler.isStreamActive)
+        if songIsStarting { return !commandHandler.isPausedByLockScreen }
+
+        switch audioManager.getPlayerState() {
+        case "Playing", "Buffering": return true
+        // Pauses that end by themselves: LMS refilling the buffer, a drift correction.
+        case "Paused": return rebufferPausedByServer || audioManager.isPausedForDriftCorrection
+        default: return !commandHandler.isPausedByLockScreen && getCurrentInterpolatedTime().playing
         }
     }
     
     /// Get current time for position saving
     func getCurrentTimeForSaving() -> Double {
+        // The clock of the server before: not this server's to save.
+        if Thread.isMainThread { dropRecoveryTargetsOfAnotherServer() }
+        guard !playbackClockIsUnknown else { return 0 }
         let (time, _) = getCurrentInterpolatedTime()
         return time
     }
@@ -3517,16 +4994,27 @@ extension SlimProtoCoordinator {
     
     func sendLockScreenCommand(_ command: String) {
         os_log(.default, log: logger, "🔒 Lock Screen command: %{public}s", command)
+        // Saving a position and the user's intent are the main thread's
+        // (a route change calls this from its notification's thread).
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.sendLockScreenCommand(command) }
+            return
+        }
+        silentResumeAwaitingIdentity = nil   // what the user asks for now wins
 
         // A user pause/stop ends any attempt to resume playback (bd 6lvg).
         if command.lowercased() == "pause" || command.lowercased() == "stop" {
             endOutageHold(reason: "user \(command.lowercased())")
+            playIdentityWaitUntil = nil
             userPlayUndeliveredSince = nil
-            resumeInPlaceCheck = nil
             remotePlayIntent = nil
             copyFallbackForPlay = nil
+            sendJSONRPCPlayGeneration += 1   // no late retry of a failed Play
         }
 
+        resumeInPlaceCheck = nil
+        let overUnconfirmedPause = userPausePendingSince != nil || playOverUnconfirmedPause != nil
+        playOverUnconfirmedPause = command.lowercased() == "play" && overUnconfirmedPause ? Self.audioOutputs : nil
         if command.lowercased() != "pause" {
             // Play, next, previous, stop: LMS's next 'u' is wanted again.
             userPausePendingSince = nil
@@ -3540,8 +5028,7 @@ extension SlimProtoCoordinator {
             // Local save first (instant, survives network transitions like CarPlay disconnect)
             let position = getCurrentTimeForSaving()
             if position > 0 {
-                UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-                UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+                RecoveryStore.shared.save(position: position, at: Date())
             }
             // Server roundtrip overwrites with authoritative data if reachable
             saveCurrentPositionForRecovery()
@@ -3600,7 +5087,9 @@ extension SlimProtoCoordinator {
 
                 // Wait briefly for connection
                 let pauseIntent = userPauseIntent
+                let epoch = currentSessionEpoch
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    guard self.currentSessionEpoch == epoch else { return }
                     guard self.delayedPauseStillWanted(command, intent: pauseIntent) else { return }
                     self.sendJSONRPCCommand(command)
                 }
@@ -3651,13 +5140,13 @@ extension SlimProtoCoordinator {
         // completion is now stale, so stay awake with the target in hand: the
         // hold's watchdog retries if that jump failed.
         beginOutageHold(reason: "user play took over silent recovery")
+        dropRecoveryTargetsOfAnotherServer()
         if audibleRecoveryTarget == nil {
+            let unit = RecoveryStore.shared.resumeUnit()
             audibleRecoveryTarget = Self.savedRecoveryTarget(
-                hasTimestamp: UserDefaults.standard.object(forKey: "lyrplay_recovery_timestamp") != nil,
-                index: UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
-                position: UserDefaults.standard.double(forKey: "lyrplay_recovery_position"))
+                hasTimestamp: unit.hasTimestamp, index: unit.index, position: unit.position)
         }
-        sendNormalJSONRPCCommand("play")
+        sendJSONRPCCommand("play")
         return true
     }
 
@@ -3679,9 +5168,10 @@ extension SlimProtoCoordinator {
         // A weak link may never let the server answer: then the copies play.
         scheduleCopyFallbackForPlay()
 
-        let savedPosition = UserDefaults.standard.double(forKey: "lyrplay_recovery_position")
+        let savedPosition = RecoveryStore.shared.position().value
         if savedPosition > 0 && outageHoldActive {
             simpleTimeTracker.updateFromServer(time: savedPosition, playing: false)
+            clockIsThisServers()
             holdTimeUntilRecoveryJump = true
             os_log(.info, log: logger, "⏱️ Holding lock screen at %.2f until the recovery jump", savedPosition)
         }
@@ -3700,28 +5190,50 @@ extension SlimProtoCoordinator {
         // slimProtoDidConnect will call handlePendingRecovery()
     }
 
+    private static var audioOutputs: [String] { AVAudioSession.sharedInstance().currentRoute.outputs.map(\.uid) }
+
+    static var resumedInPlaceWait: TimeInterval = 3
     /// A plain unpause should have audio within a moment. If it doesn't (the
     /// socket died just after the liveness check, or LMS had stopped the
     /// player), recover. Cancelled by any pause or stop meanwhile.
     private func checkResumedInPlace() {
         let check = UUID()
         resumeInPlaceCheck = check
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+        let operation = beginRecoveryOperation()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.resumedInPlaceWait) { [weak self] in
             guard let self = self, self.resumeInPlaceCheck == check else { return }
-            self.resumeInPlaceCheck = nil
             let state = self.audioManager.getPlayerState()
             guard state != "Playing", state != "Buffering",
-                  !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else { return }
+                  !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else {
+                self.resumeInPlaceCheck = nil
+                return
+            }
             // Slow but on its way (LMS says play): leave it.
             let statusCommand: [String: Any] = [
                 "id": 1,
                 "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", 1]]
             ]
+            let epoch = self.currentSessionEpoch
             self.sendJSONRPCCommandDirect(statusCommand, timeout: 2.0) { [weak self] response in
                 DispatchQueue.main.async {
-                    guard let self = self, !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else { return }
-                    let mode = (response["result"] as? [String: Any])?["mode"] as? String
+                    // A pause, a stop or a newer command while LMS was asked wins.
+                    guard let self = self, self.resumeInPlaceCheck == check else { return }
+                    self.resumeInPlaceCheck = nil
+                    guard self.currentSessionEpoch == epoch, operation.destination == self.settingsTarget?.endpoint,
+                          !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else { return }
+                    let result = response["result"] as? [String: Any]
+                    let mode = result?["mode"] as? String
+                    // LMS never got the pause, so it ignored the Play: end our pause here.
+                    // Not in a sync group (we are behind it), nor while LMS rebuffers or a song opens.
+                    if mode == "play", self.stillOnItsConnection(operation), Self.statusPlayerConnected(result) == true,
+                       self.playOverUnconfirmedPause == Self.audioOutputs, BASS_IsStarted() != 3,  // 3: interrupted
+                       result?["sync_master"] == nil, !self.silentRecoveryOwnsMute, self.streamPlaybackStarted,
+                       self.outputUnderrunReportedAt == nil, self.audioManager.getPlayerState() == "Paused" {
+                        os_log(.default, log: self.logger, "🔒 Lock screen PLAY: LMS never got the pause - resuming on the phone")
+                        self.commandHandler.handleUnpauseCommand()
+                        return
+                    }
                     guard mode != "play", self.audioManager.getPlayerState() != "Playing" else { return }
                     os_log(.error, log: self.logger, "🔒 Lock screen PLAY: no audio 3s after resuming in place (server mode %{public}s) - recovering",
                            mode ?? "none")
@@ -3731,26 +5243,6 @@ extension SlimProtoCoordinator {
         }
     }
 
-    private func sendJSONRPCCommand(_ command: String, retryCount: Int = 0) {
-        // CRITICAL FIX: For pause commands, get current server position FIRST
-        if command.lowercased() == "pause" {
-            os_log(.info, log: logger, "🔒 Pause command - getting current server position first")
-            
-            // Wait a moment for sync to complete, then continue with normal pause logic
-            let pauseIntent = userPauseIntent
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard self.delayedPauseStillWanted("pause", intent: pauseIntent) else { return }
-                // Now do the normal pause command processing
-                self.sendNormalJSONRPCCommand("pause", retryCount: retryCount)
-            }
-            return
-        }
-        
-        // For non-pause commands, process normally
-        sendNormalJSONRPCCommand(command, retryCount: retryCount)
-    }
-
-    // ADD this new method right after the sendJSONRPCCommand method:
     /// False for a pause that was waiting to be sent when a newer command replaced it.
     private func delayedPauseStillWanted(_ command: String, intent: UUID?) -> Bool {
         guard UserPausePolicy.sendsDelayedPause(command: command, intentAtPress: intent, intentNow: userPauseIntent) else {
@@ -3760,7 +5252,7 @@ extension SlimProtoCoordinator {
         return true
     }
 
-    private func sendNormalJSONRPCCommand(_ command: String, retryCount: Int = 0) {
+    private func sendJSONRPCCommand(_ command: String, retryCount: Int = 0) {
         let playerID = settings.playerMACAddress
         
         var jsonRPCCommand: [String: Any]
@@ -3836,22 +5328,37 @@ extension SlimProtoCoordinator {
         let started = Date()
         let playGeneration = sendJSONRPCPlayGeneration
         let pauseIntent = userPauseIntent
+        let epoch = currentSessionEpoch
         let task = URLSession.lms.dataTask(with: request) { data, response, error in
+            // Sent in a session Reset All Settings ended: no retry, no reconnect.
+            guard self.currentSessionEpoch == epoch else { return }
             self.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
+                guard self.currentSessionEpoch == epoch else { return }
                 if let error = error {
                     os_log(.error, log: self.logger, "JSON-RPC %{public}s failed: %{public}s", command, error.localizedDescription)
                     
                     if retryCount < 2 && (command.lowercased() == "play" || command.lowercased() == "pause") {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            guard self.currentSessionEpoch == epoch else { return }
                             // Saved copies took over the Play: a late plain play would restart LMS's stream over them.
                             guard command.lowercased() != "play" || playGeneration == self.sendJSONRPCPlayGeneration else { return }
                             guard self.delayedPauseStillWanted(command, intent: pauseIntent) else { return }
+                            // LMS paused, only its reply was lost.
+                            guard command.lowercased() != "pause" || pauseIntent == nil || self.userPausePendingSince != nil else { return }
                             self.sendJSONRPCCommand(command, retryCount: retryCount + 1)
                         }
                     }
                 } else {
-                    os_log(.info, log: self.logger, "✅ JSON-RPC %{public}s command sent successfully", command)
+                    // An answer is not an acceptance (401, a proxy's 502, a body that
+                    // is not LMS's). Not retried: LMS may have run the command.
+                    let status = (response as? HTTPURLResponse)?.statusCode
+                    if Self.jsonRPCReplyAccepted(statusCode: status, data: data) {
+                        os_log(.info, log: self.logger, "✅ JSON-RPC %{public}s command sent successfully", command)
+                        if command.lowercased() == "pause" { self.settlePauseLMSNeedNotAnswer(intent: pauseIntent) }
+                    } else {
+                        os_log(.error, log: self.logger, "❌ JSON-RPC %{public}s was answered but not accepted (HTTP %d)", command, status ?? 0)
+                    }
                     
                     // CRITICAL: For play commands, ensure we have a working SlimProto connection
                     if command.lowercased() == "play" {
@@ -3871,6 +5378,17 @@ extension SlimProtoCoordinator {
     
     
     
+    /// Whether a JSON-RPC reply says LMS accepted the command: HTTP 2xx and a
+    /// JSON object with a `result` and no `error` (LMS always writes `result`,
+    /// see Slim/Web/JSONRPC.pm). Says nothing about the link: any HTTP response
+    /// proves that (noteCommandResult).
+    static func jsonRPCReplyAccepted(statusCode: Int?, data: Data?) -> Bool {
+        guard let statusCode = statusCode, (200..<300).contains(statusCode), let data = data,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              json["result"] != nil else { return false }
+        return json["error"] == nil || json["error"] is NSNull
+    }
+
     // Direct JSON-RPC command sender for preference testing and CarPlay services
     public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         sendJSONRPCCommandDirect(jsonRPC, timeout: 5.0, completion: completion)
@@ -3878,13 +5396,27 @@ extension SlimProtoCoordinator {
 
     /// Same as above with a caller-chosen timeout, for server commands that hold
     /// the request open while they work (e.g. HitsPlaylist waits on Last.fm).
-    public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) {
-        os_log(.debug, log: logger, "🌐 Sending JSON-RPC command: %{public}s", String(describing: jsonRPC))
+    @discardableResult
+    public func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, completion: @escaping ([String: Any]) -> Void) -> URLSessionDataTask? {
+        sendJSONRPCCommandDirect(jsonRPC, timeout: timeout, sameOriginOnly: false, completion: completion)
+    }
+
+    /// `sameOriginOnly`: an answer from another scheme, host or port than the
+    /// one asked (a redirect) is reported as no answer (the saved copies'
+    /// plan: another server's queue must not be planned into this one's folder).
+    @discardableResult
+    func sendJSONRPCCommandDirect(_ jsonRPC: [String: Any], timeout: TimeInterval, sameOriginOnly: Bool,
+                                  completion: @escaping ([String: Any]) -> Void) -> URLSessionDataTask? {
+        // os_log builds its arguments before it checks the level, so only
+        // describe the request when debug logging is on (bd 92bz.10).
+        if logger.isEnabled(type: .debug) {
+            os_log(.debug, log: logger, "🌐 Sending JSON-RPC command: %{public}s", String(describing: jsonRPC))
+        }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: jsonRPC) else {
             os_log(.error, log: logger, "❌ Failed to create JSON-RPC command")
             completion([:])
-            return
+            return nil
         }
 
         // CRITICAL FIX: Use direct LMS endpoint instead of Material's /material/jsonrpc.js
@@ -3896,7 +5428,7 @@ extension SlimProtoCoordinator {
         guard let url = URL(string: urlString) else {
             os_log(.error, log: logger, "❌ Invalid JSON-RPC URL: %{public}s", urlString)
             completion([:])
-            return
+            return nil
         }
         
         var request = URLRequest(url: url)
@@ -3914,7 +5446,15 @@ extension SlimProtoCoordinator {
         request.timeoutInterval = timeout
         
         let started = Date()
+        let epoch = currentSessionEpoch
         let task = URLSession.lms.dataTask(with: request) { data, response, error in
+            guard self.currentSessionEpoch == epoch else {
+                // Reset All Settings ended the session this was sent in: the
+                // answer is about a server we no longer have (bd 92bz.11).
+                os_log(.info, log: self.logger, "🧹 JSON-RPC reply from an ended session - dropped")
+                completion([:])
+                return
+            }
             self.noteCommandResult(started: started, response: response, error: error)
             if let error = error {
                 os_log(.error, log: self.logger, "❌ JSON-RPC request failed: %{public}s", error.localizedDescription)
@@ -3925,6 +5465,11 @@ extension SlimProtoCoordinator {
             if let httpResponse = response as? HTTPURLResponse {
                 os_log(.debug, log: self.logger, "🌐 JSON-RPC response status: %d", httpResponse.statusCode)
             }
+            if sameOriginOnly, !ServerIdentityProbe.sameOrigin(asked: url, answered: response?.url) {
+                os_log(.default, log: self.logger, "❌ JSON-RPC answer came from another server than the one asked - not used")
+                completion([:])
+                return
+            }
 
             guard let data = data else {
                 os_log(.error, log: self.logger, "❌ No data received from JSON-RPC request")
@@ -3934,7 +5479,9 @@ extension SlimProtoCoordinator {
 
             do {
                 if let jsonResult = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    os_log(.debug, log: self.logger, "✅ JSON-RPC response: %{public}s", String(describing: jsonResult))
+                    if self.logger.isEnabled(type: .debug) {
+                        os_log(.debug, log: self.logger, "✅ JSON-RPC response: %{public}s", String(describing: jsonResult))
+                    }
                     completion(jsonResult)
                 } else {
                     os_log(.error, log: self.logger, "❌ Invalid JSON-RPC response format")
@@ -3947,6 +5494,7 @@ extension SlimProtoCoordinator {
         }
         
         task.resume()
+        return task
     }
 
     /// Toggles shuffle mode through LMS's 3-state cycle: off→songs→albums→off
@@ -4228,9 +5776,20 @@ extension SlimProtoCoordinator {
         sendJSONRPCCommandDirect(seekCommand) { _ in }
     }
 
-    /// Verifies server is in paused state, retries pause command if not
+    /// The user's last command is a pause that LMS has not carried out, or
+    /// was not told (offline). False after any newer play.
+    private var pauseStillOwed: Bool {
+        userPausePendingSince != nil || lifeboatPausedLocally
+    }
+
+    /// Verifies server is in paused state, retries pause command if not. On main.
     private func verifyServerPaused(retriesRemaining: Int, completion: ((Bool) -> Void)?) {
+        guard pauseStillOwed else {
+            completion?(true)
+            return
+        }
         let playerID = settings.playerMACAddress
+        let intent = userPauseIntent
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
@@ -4238,37 +5797,46 @@ extension SlimProtoCoordinator {
         ]
 
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
-            guard let self = self else { return }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
 
-            if let result = response["result"] as? [String: Any],
-               let mode = result["mode"] as? String {
+                if let result = response["result"] as? [String: Any],
+                   let mode = result["mode"] as? String {
 
-                if mode == "pause" || mode == "stop" {
-                    os_log(.info, log: self.logger, "✅ Server confirmed paused (mode: %{public}s)", mode)
+                    if mode == "pause" || mode == "stop" {
+                        os_log(.info, log: self.logger, "✅ Server confirmed paused (mode: %{public}s)", mode)
+                        self.userPauseConfirmed(byMode: mode, intent: intent)
+                        completion?(true)
+                        return
+                    }
+
+                    os_log(.info, log: self.logger, "⚠️ Server mode is '%{public}s', not paused", mode)
+                } else {
+                    os_log(.info, log: self.logger, "⚠️ Could not read server status")
+                }
+
+                guard self.pauseStillOwed else {
+                    os_log(.default, log: self.logger, "⏸️ Playing again since the pause - no more retries")
                     completion?(true)
                     return
                 }
 
-                os_log(.info, log: self.logger, "⚠️ Server mode is '%{public}s', not paused", mode)
-            } else {
-                os_log(.info, log: self.logger, "⚠️ Could not read server status")
-            }
+                // Server not paused - retry if we have attempts left
+                if retriesRemaining > 0 {
+                    os_log(.info, log: self.logger, "🔄 Retrying pause command (%d attempts left)", retriesRemaining)
 
-            // Server not paused - retry if we have attempts left
-            if retriesRemaining > 0 {
-                os_log(.info, log: self.logger, "🔄 Retrying pause command (%d attempts left)", retriesRemaining)
+                    // Send pause command again
+                    self.sendLockScreenCommand("pause")
 
-                // Send pause command again
-                self.sendLockScreenCommand("pause")
-
-                // Wait and verify again with exponential backoff
-                let delay = 1.5 + Double(3 - retriesRemaining) * 0.5  // 1.5s, 2.0s, 2.5s
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    self.verifyServerPaused(retriesRemaining: retriesRemaining - 1, completion: completion)
+                    // Wait and verify again with exponential backoff
+                    let delay = 1.5 + Double(3 - retriesRemaining) * 0.5  // 1.5s, 2.0s, 2.5s
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        self.verifyServerPaused(retriesRemaining: retriesRemaining - 1, completion: completion)
+                    }
+                } else {
+                    os_log(.error, log: self.logger, "❌ Failed to confirm server pause after all retries")
+                    completion?(false)
                 }
-            } else {
-                os_log(.error, log: self.logger, "❌ Failed to confirm server pause after all retries")
-                completion?(false)
             }
         }
     }
@@ -4283,7 +5851,9 @@ extension SlimProtoCoordinator {
             
             // Monitor connection establishment
             var waitTime = 0
+            let epoch = currentSessionEpoch
             let connectionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { timer in
+                guard self.currentSessionEpoch == epoch else { timer.invalidate(); return }
                 waitTime += 1
                 
                 if self.connectionManager.connectionState.isConnected {
@@ -4348,7 +5918,11 @@ extension SlimProtoCoordinator {
             return
         }
         
-        var request = URLRequest(url: URL(string: settings.buildURLString(path: "/jsonrpc.js"))!)
+        guard let url = URL(string: settings.buildURLString(path: "/jsonrpc.js")) else {
+            os_log(.error, log: logger, "Invalid server URL for the metadata request")
+            return
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(settings.customUserAgent, forHTTPHeaderField: "User-Agent")
@@ -4390,8 +5964,6 @@ extension SlimProtoCoordinator {
         let duration: Double?          // nil = preserve existing
         let bitrate: String?           // nil = LMS has no bitrate for this source
         let artworkURL: String?        // nil = no artwork (clears the cover)
-        let playlistIndex: Int?        // nil = position not reported this response
-        let playlistTracks: Int?
     }
 
     /// A `duration` from a status playlist_loop entry. LMS sends a number for
@@ -4427,7 +5999,17 @@ extension SlimProtoCoordinator {
         return (title, artist, album)
     }
 
-    // SIMPLIFIED: parseTrackMetadata method using Material skin approach
+    /// The cover URL for a status track. The LMS login is never added here:
+    /// ArtworkRequest sends it as a header, to the LMS server only (bd 92bz.1).
+    static func artworkURLString(from track: [String: Any], settings: SettingsManager) -> String? {
+        if let artwork = track["artwork_url"] as? String, !artwork.isEmpty {
+            return settings.absoluteServerURL(artwork)?.absoluteString
+        } else if let coverid = track["coverid"] as? String, !coverid.isEmpty, coverid != "0" {
+            return settings.absoluteServerURL("/music/\(coverid)/cover.jpg")?.absoluteString
+        }
+        return nil
+    }
+
     private func parseTrackMetadata(data: Data, seq: Int) {
         do {
             if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -4447,18 +6029,7 @@ extension SlimProtoCoordinator {
                 // bitrate for (some remote streams).
                 let trackBitrate = (firstTrack["bitrate"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
-                // SIMPLIFIED: Basic artwork detection
-                var artworkURL: String? = nil
-                if let artwork = firstTrack["artwork_url"] as? String, !artwork.isEmpty {
-                    artworkURL = settings.absoluteServerURL(artwork)?.absoluteString
-                } else if let coverid = firstTrack["coverid"] as? String, !coverid.isEmpty, coverid != "0" {
-                    artworkURL = settings.absoluteServerURL("/music/\(coverid)/cover.jpg")?.absoluteString
-                }
-
-                // Inject credentials for password-protected LMS servers
-                if let url = artworkURL {
-                    artworkURL = settings.injectCredentialsIntoURL(url)
-                }
+                let artworkURL = Self.artworkURLString(from: firstTrack, settings: settings)
 
                 // Log final metadata result
                 os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🎵 Material-style: '%{public}s' by %{public}s%{public}s",
@@ -4470,9 +6041,7 @@ extension SlimProtoCoordinator {
                     album: trackAlbum,
                     duration: serverDuration,
                     bitrate: trackBitrate,
-                    artworkURL: artworkURL,
-                    playlistIndex: result["playlist_cur_index"] as? Int,
-                    playlistTracks: result["playlist_tracks"] as? Int
+                    artworkURL: artworkURL
                 )
 
                 DispatchQueue.main.async {
@@ -4488,9 +6057,9 @@ extension SlimProtoCoordinator {
     }
 
     /// Synchronous last-write-wins apply for a parsed metadata response. Gates the
-    /// ENTIRE apply (playlist position → CarPlay buttons, bitrate → info line, and
-    /// title/artist/album/artwork) on the seq so a stale response can't push ANY
-    /// out-of-date field. Returns `true` if applied, `false` if dropped as stale.
+    /// ENTIRE apply (bitrate → info line, and title/artist/album/artwork) on the
+    /// seq so a stale response can't push ANY out-of-date field. Returns `true` if
+    /// applied, `false` if dropped as stale.
     /// Accepts only responses NEWER than the last one applied, so a failed newer
     /// fetch can't sentence an in-flight good response to "stale until next track."
     /// Must be called on the main thread.
@@ -4501,11 +6070,9 @@ extension SlimProtoCoordinator {
             return false
         }
 
-        // Update CarPlay button states based on server's playlist position
-        if let totalTracks = parsed.playlistTracks, let currentIndex = parsed.playlistIndex {
-            os_log(.info, log: logger, "🎵 Playlist position: %d/%d", currentIndex + 1, totalTracks)
-            audioManager.updatePlaylistPosition(currentIndex: currentIndex, totalTracks: totalTracks)
-        }
+        // Previous and Next stay enabled at the queue's ends: LMS wraps around
+        // there (repeat on or off), a one-item queue restarts or skips inside a
+        // station, and nothing tells us when songs are added behind the last one.
 
         // Apply LMS's authoritative bitrate to the stream-info display.
         audioManager.updateStreamBitrate(text: parsed.bitrate)
@@ -4533,8 +6100,6 @@ extension SlimProtoCoordinator {
         os_log(.info, log: logger, "[BOUNDARY-DRIFT] ✅ METADATA APPLIED TO LOCK SCREEN - new track info should appear now")
         return true
     }
-    // MARK: - Helper Method to Determine Source Type
-    // Add to SlimProtoConnectionManagerDelegate extension
     func connectionManagerShouldStorePosition() {
         os_log(.info, log: logger, "🔒 Connection lost - storing current position for recovery")
         
@@ -4555,9 +6120,46 @@ extension SlimProtoCoordinator {
 
 
     // MARK: - Volume Control
-    func setPlayerVolume(_ volume: Float) {
-        // REMOVED: Noisy volume logs - os_log(.debug, log: logger, "🔊 Setting player volume: %.2f", volume)
+    func setPlayerVolume(_ volume: Float, fixed: Bool) {
         audioManager.setVolume(volume)
+        if fixed || listenerVolume?.source != volumeSource { listenerVolume = nil }
+        listenerVolume?.received(volume)
+        volumeQuestion?.task?.cancel()
+        volumeQuestion = nil
+        if !fixed { askForListenerVolume() }
+    }
+
+    private var volumeSource: String { "\(statusPollServer) \(settings.playerMACAddress)" }
+
+    /// The frames are also the steps of LMS's fades: once they settle, ask for the volume itself.
+    private func askForListenerVolume() {
+        let id = UUID()
+        volumeQuestion = (id, nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.volumeQuestion?.id == id, self.connectionManager.connectionState.isConnected else { return }
+            let source = self.volumeSource
+            let connection = self.lastConnectedAt
+            let command: [String: Any] = ["id": 1, "method": "slim.request",
+                                          "params": [self.settings.playerMACAddress, ["status", "-", 1, "tags:"]]]
+            self.volumeQuestion?.task = self.sendJSONRPCCommandDirect(command, timeout: 5, sameOriginOnly: true) { [weak self] response in
+                DispatchQueue.main.async {
+                    let result = response["result"] as? [String: Any]
+                    // A frame since then made the answer old.
+                    guard let self = self, self.volumeQuestion?.id == id,
+                          self.volumeSource == source, self.lastConnectedAt == connection,
+                          Self.statusPlayerConnected(result) == true, let volume = result?["mixer volume"],
+                          let number = (volume as? NSNumber)?.doubleValue ?? (volume as? String).flatMap(Double.init) else { return }
+                    self.listenerVolume = ListenerVolume(source: source, volume: number)
+                }
+            }
+        }
+    }
+
+    /// LMS faded to 0 for its pause and isn't there to fade in again.
+    private func useListenerVolume() {
+        guard let volume = listenerVolume, volume.source == volumeSource else { return }
+        audioManager.setVolume(volume.offlineGain)
+        os_log(.default, log: logger, "📴 Offline: playing at volume %.3f", volume.offlineGain)
     }
 
     // MARK: - Synchronized Playback Control
@@ -4585,8 +6187,9 @@ extension SlimProtoCoordinator {
     /// (after sync-start timer fires BASS_ChannelPlay at the target time).
     // MARK: - Reconnect HELO (ride out a network drop)
 
-    private var currentSessionServer: String {
-        "\(settings.activeServerHost):\(settings.activeServerSlimProtoPort)"
+    /// The server ("host:port", SlimProto) the client's socket was opened to; nil before the first attempt.
+    private var socketSessionServer: String? {
+        client.socketServer.map { "\($0.endpoint.host):\($0.slimProtoPort)" }
     }
 
     /// Whether a connect's HELO says "reconnect" (squeezelite sets it on every
@@ -4645,7 +6248,7 @@ extension SlimProtoCoordinator {
         let intact = stream.connected || stream.completedNaturally
         let state = audioManager.getPlayerState()
         if stream.completedNaturally && !stream.connected && state != "Playing" && state != "Paused",
-           let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+           let index = RecoveryStore.shared.index().value,
            let duration = lifeboat.track(at: index)?.duration, duration > 0,
            max(stream.decodedEndSeconds ?? 0, getCurrentTimeForSaving()) >= duration - 3 {
             // The track really ended (the plan's duration says so) and drained
@@ -4714,13 +6317,14 @@ extension SlimProtoCoordinator {
             "id": 1, "method": "slim.request",
             "params": [settings.playerMACAddress, ["status", "-", 1]]
         ]
+        let operation = beginRecoveryOperation()
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self, self.outageHoldActive else { return }
+                guard let self = self, self.outageHoldActive, self.stillOnItsConnection(operation) else { return }
                 let result = response["result"] as? [String: Any]
                 let mode = result?["mode"] as? String
                 let index = Self.playlistIndex(fromStatus: result)
-                let local = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
+                let local = RecoveryStore.shared.index().value
                 let check = Self.keptSessionCheck(serverMode: mode, serverIndex: index, localIndex: local)
                 os_log(.info, log: self.logger, "🔁 Reconnected, audio never stopped; LMS: %{public}s track %{public}s (ours %{public}s) → %{public}s",
                        mode ?? "?", index.map(String.init) ?? "?", local.map(String.init) ?? "?", String(describing: check))
@@ -4750,8 +6354,39 @@ extension SlimProtoCoordinator {
         }
     }
 
-    /// How much of the queue to read when looking for a song by its id.
-    static let queueLookupLimit = 2000
+    /// How many rows of the queue to read at a time when looking for a song by its id.
+    private static let queueLookupPage = 500
+    /// How long all the pages may take together.
+    static var queueLookupLimit: TimeInterval = 10
+
+    /// Look for the song `id` in LMS's queue: around `index` first, then page
+    /// by page from the start. On main: LMS's last status answer (nil: a page
+    /// got none, so nothing is known) and where the song is, as `queueIndex`
+    /// (nil only after every page was read).
+    private func lookUpQueue(track id: String?, near index: Int, page: Int? = nil,
+                             until deadline: Date = Date().addingTimeInterval(queueLookupLimit),
+                             completion: @escaping ([String: Any]?, Int?) -> Void) {
+        let start = page ?? max(0, index - Self.queueLookupPage / 2)
+        let command: [String: Any] = [
+            "id": 1, "method": "slim.request",
+            "params": [settings.playerMACAddress, ["status", start, Self.queueLookupPage, "tags:"]]
+        ]
+        sendJSONRPCCommandDirect(command, timeout: min(5, max(0.1, deadline.timeIntervalSinceNow))) { [weak self] response in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                var result = response["result"] as? [String: Any]
+                let tracks = Self.playlistTracks(fromStatus: result) ?? 0
+                if tracks > 0, result?["playlist_loop"] == nil {
+                    result?["playlist_loop"] = [[String: Any]]()  // the queue ends before this page
+                }
+                let place = Self.queueIndex(ofTrack: id, near: index, inStatus: result)
+                let next = page == nil && start > 0 ? 0 : start + Self.queueLookupPage
+                guard place == nil, next < tracks else { completion(result, place); return }
+                guard Date() < deadline else { completion(nil, index); return }
+                self.lookUpQueue(track: id, near: index, page: next, until: deadline, completion: completion)
+            }
+        }
+    }
 
     /// Where the song we played is in LMS's queue now. LMS loads a forgotten
     /// player's queue again, and with shuffle on the order is new.
@@ -4792,8 +6427,9 @@ extension SlimProtoCoordinator {
         let status: [String: Any] = ["id": 1, "method": "slim.request",
                                      "params": [settings.playerMACAddress, ["status", "-", 1, "tags:"]]]
         // Still the same connection, nothing else recovering, no stream from LMS.
+        let operation = beginRecoveryOperation()
         let stillOurs: () -> Bool = { [weak self] in
-            guard let self = self else { return false }
+            guard let self = self, self.stillOnItsConnection(operation) else { return false }
             return self.lastConnectedAt == connection && self.recoveryGeneration == generation
                 && !self.isRecoveryInProgress && (self.lastServerStreamStartAt ?? .distantPast) < asked
                 && self.audioManager.getPlayerState() != "Playing" && self.audioManager.getPlayerState() != "Paused"
@@ -4846,6 +6482,7 @@ extension SlimProtoCoordinator {
         return abs(serverTime - target.position) > tolerance
     }
 
+    static var forgottenRestartMuteLimit: TimeInterval = 8
     /// LMS forgot us during the outage (> 300s) and restarts where it lost us
     /// (strm q, then s, right after the HELO), far behind the copies we
     /// played. Mute before the restart's stream is created; the correction
@@ -4856,10 +6493,12 @@ extension SlimProtoCoordinator {
               let connected = lastConnectedAt, Date().timeIntervalSince(connected) < 3 else { return }
         audioManager.enableSilentRecoveryMode()
         lifeboatRestartMuted = true
-        liftLifeboatRestartMute(after: 8)  // ceiling, should the correction never run
+        liftLifeboatRestartMute(after: Self.forgottenRestartMuteLimit)  // ceiling, should the correction never run
         os_log(.info, log: logger, "🛟 LMS restarted a forgotten player over our downloaded copies - muted until we move it")
         // A pause offline ended the outage hold, so no recovery trigger will call it.
-        if lifeboatPausedLocally { correctForgottenRestart() }
+        if lifeboatPausedLocally {
+            correctForgottenRestart()
+        }
     }
 
     private func liftLifeboatRestartMute(after delay: TimeInterval = 0) {
@@ -4867,98 +6506,115 @@ extension SlimProtoCoordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, self.lifeboatRestartMuted else { return }
             self.lifeboatRestartMuted = false
+            if self.lifeboatPausedLocally {  // paused here: LMS's restart is not to be heard
+                self.audioManager.pause()
+                self.userPausePendingSince = Date()  // LMS never got that pause: its 'u' may still come
+            }
             self.audioManager.disableSilentRecoveryMode()
         }
     }
 
-    private func correctForgottenRestart() {
+    /// How long a restart from LMS runs before `correctForgottenRestart` asks where it is.
+    static var forgottenRestartWait: TimeInterval = 3
+    /// (Not private, like `reconnectTarget` and `lifeboatPausedLocally`: tests.)
+    func correctForgottenRestart() {
+        dropRecoveryTargetsOfAnotherServer()
         guard let saved = reconnectTarget else { liftLifeboatRestartMute(); return }
+        // The target is an index into the queue of the server the app was
+        // on when the HELO went out: every later step is for that server.
+        let operation = beginRecoveryOperation()
         reconnectTarget = nil
         let played = reconnectTargetTrack
         let anyTrack = reconnectTargetFromLifeboat
         let pausedOffline = lifeboatPausedLocally
+        let pauseBefore = userPauseIntent
+        if pausedOffline { lifeboatJumpConnection = lastConnectedAt }  // the one move on this connection
         // Muted: no need to let the restart run long (it only has to be playing).
         // Paused offline: nothing to wait for, the silent recovery lands paused.
-        let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : 3.0)
+        let delay = pausedOffline ? 0 : (lifeboatRestartMuted ? 1.5 : Self.forgottenRestartWait)
+        // Paused offline this goes on without an answer from the server, so an
+        // ended session (Reset All Settings) has to stop it here.
+        let epoch = currentSessionEpoch
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self else { return }
-            let statusCommand: [String: Any] = [
-                "id": 1, "method": "slim.request",
-                "params": [self.settings.playerMACAddress, ["status", 0, Self.queueLookupLimit, "tags:"]]
-            ]
-            self.sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    let result = response["result"] as? [String: Any]
-                    if result == nil && !pausedOffline { self.liftLifeboatRestartMute(); return }
-                    let time = (result?["time"] as? Double) ?? 0
-                    let mode = result?["mode"] as? String
-                    let index = Self.playlistIndex(fromStatus: result)
-                    // The queue was loaded again: our song by its id, not by its old index.
-                    guard let targetIndex = Self.queueIndex(ofTrack: played?.id, near: saved.index, inStatus: result) else {
-                        os_log(.default, log: self.logger, "🔁 LMS forgot us and the track we played is no longer in its queue - following the server")
-                        if pausedOffline {
-                            self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
-                                                           "params": [self.settings.playerMACAddress, ["pause", 1]]]) { _ in }
-                        }
-                        self.liftLifeboatRestartMute(after: pausedOffline ? 1.0 : 0)
-                        self.abandonLifeboat(stopLocal: false)
-                        return
-                    }
-                    if targetIndex != saved.index {
-                        os_log(.default, log: self.logger, "🔁 LMS forgot us and loaded its queue again: the track we played moved %d → %d",
-                               saved.index, targetIndex)
-                    }
-                    let target = RecoveryTarget(index: targetIndex, position: saved.position)
+            guard let self = self, self.currentSessionEpoch == epoch else { return }
+            guard self.stillOnItsConnection(operation) else { self.liftLifeboatRestartMute(); return }
+            self.lookUpQueue(track: played?.id, near: saved.index) { [weak self] result, place in
+                guard let self = self, self.currentSessionEpoch == epoch else { return }
+                guard self.stillOnItsConnection(operation) else { self.liftLifeboatRestartMute(); return }
+                // A pause pressed since the correction started wins.
+                let pausedOffline = pausedOffline || (self.userPauseIntent != nil && self.userPauseIntent != pauseBefore)
+                if result == nil && !pausedOffline { self.liftLifeboatRestartMute(); return }
+                let time = (result?["time"] as? Double) ?? 0
+                let mode = result?["mode"] as? String
+                let index = Self.playlistIndex(fromStatus: result)
+                // The queue was loaded again: our song by its id, not by its old index
+                // (without an answer that is all `place` is).
+                guard result != nil, let targetIndex = place else {
+                    os_log(.default, log: self.logger, "🔁 LMS forgot us and the track we played %{public}s - following the server",
+                           result == nil ? "could not be looked up" : "is no longer in its queue")
                     if pausedOffline {
-                        // Paused on the phone while offline: land paused at our place (the
-                        // silent recovery mutes, jumps and pauses; it owns the mute now).
-                        os_log(.info, log: self.logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
-                               target.index, target.position)
-                        self.lifeboatRestartMuted = false
-                        UserDefaults.standard.set(target.index, forKey: "lyrplay_recovery_index")
-                        UserDefaults.standard.set(target.position, forKey: "lyrplay_recovery_position")
-                        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
-                        // LMS's restart says "play": still land paused (review H5).
-                        self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
-                        return
-                    }
-                    guard Self.forgottenRestartNeedsJump(serverIndex: index, serverTime: time, mode: mode,
-                                                         target: target, anyTrack: anyTrack) else {
-                        self.liftLifeboatRestartMute()
-                        os_log(.info, log: self.logger, "🔁 LMS restart at %.1f (track %{public}s, %{public}s) - no correction (target track %d at %.1f)",
-                               time, index.map(String.init) ?? "?", mode ?? "?", target.index, target.position)
-                        return
-                    }
-                    // The audio stopped at the very end of a track: the next one, or
-                    // the end of the playlist (a jump to the end leaves LMS in "play"
-                    // with nothing playing, rig O21).
-                    guard let settled = Self.settledJumpTarget(
-                        index: target.index, position: target.position,
-                        duration: played?.duration ?? self.lifeboat.track(at: saved.index)?.duration,
-                        playlistTracks: Self.playlistTracks(fromStatus: result),
-                        repeatMode: Self.playlistRepeat(fromStatus: result)) else {
-                        os_log(.info, log: self.logger, "🔁 LMS forgot us and restarted at %.1f, but the playlist had ended - stopping it", time)
+                        self.audioManager.pause()
+                        self.userPausePendingSince = Date()
                         self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
-                                                       "params": [self.settings.playerMACAddress, ["stop"]]]) { [weak self] _ in
-                            DispatchQueue.main.async { self?.liftLifeboatRestartMute(after: 1.0) }
-                        }
-                        self.endOutageHold(reason: "playlist ended offline")
-                        return
+                                                       "params": [self.settings.playerMACAddress, ["pause", 1]]]) { _ in }
                     }
-                    os_log(.info, log: self.logger, "🔁 LMS forgot us and restarted at %.1f - jumping to where the audio stopped: track %d at %.1f",
-                           time, settled.index, settled.position)
-                    self.simpleTimeTracker.updateFromServer(time: settled.position, playing: true)
-                    self.suppressServerTimePollsUntil = Date().addingTimeInterval(3.0)
-                    let jump: [String: Any] = [
-                        "id": 1, "method": "slim.request",
-                        "params": [self.settings.playerMACAddress, [
-                            "playlist", "jump", settled.index, 1, 0, ["timeOffset": settled.position]
-                        ]]
-                    ]
-                    self.sendJSONRPCCommandDirect(jump) { [weak self] _ in
+                    self.liftLifeboatRestartMute(after: pausedOffline ? 1.0 : 0)
+                    self.abandonLifeboat(stopLocal: false)
+                    return
+                }
+                if targetIndex != saved.index {
+                    os_log(.default, log: self.logger, "🔁 LMS forgot us and loaded its queue again: the track we played moved %d → %d",
+                           saved.index, targetIndex)
+                }
+                let target = RecoveryTarget(index: targetIndex, position: saved.position)
+                if pausedOffline {
+                    // Paused on the phone while offline: land paused at our place (the
+                    // silent recovery mutes, jumps and pauses; it owns the mute now).
+                    os_log(.info, log: self.logger, "🔁 LMS forgot us while we were paused offline - restoring paused: track %d at %.1f",
+                           target.index, target.position)
+                    self.lifeboatRestartMuted = false
+                    self.userPausePendingSince = nil  // the silent recovery needs its own 'u'
+                    RecoveryStore.shared.save(index: target.index, position: target.position, at: Date())
+                    // LMS's restart says "play": still land paused (review H5).
+                    self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
+                    return
+                }
+                guard Self.forgottenRestartNeedsJump(serverIndex: index, serverTime: time, mode: mode,
+                                                     target: target, anyTrack: anyTrack) else {
+                    self.liftLifeboatRestartMute()
+                    os_log(.info, log: self.logger, "🔁 LMS restart at %.1f (track %{public}s, %{public}s) - no correction (target track %d at %.1f)",
+                           time, index.map(String.init) ?? "?", mode ?? "?", target.index, target.position)
+                    return
+                }
+                // The audio stopped at the very end of a track: the next one, or
+                // the end of the playlist (a jump to the end leaves LMS in "play"
+                // with nothing playing, rig O21).
+                guard let settled = Self.settledJumpTarget(
+                    index: target.index, position: target.position,
+                    duration: played?.duration ?? self.lifeboat.track(at: saved.index)?.duration,
+                    playlistTracks: Self.playlistTracks(fromStatus: result),
+                    repeatMode: Self.playlistRepeat(fromStatus: result)) else {
+                    os_log(.info, log: self.logger, "🔁 LMS forgot us and restarted at %.1f, but the playlist had ended - stopping it", time)
+                    self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
+                                                   "params": [self.settings.playerMACAddress, ["stop"]]]) { [weak self] _ in
                         DispatchQueue.main.async { self?.liftLifeboatRestartMute(after: 1.0) }
                     }
+                    self.endOutageHold(reason: "playlist ended offline")
+                    return
+                }
+                os_log(.info, log: self.logger, "🔁 LMS forgot us and restarted at %.1f - jumping to where the audio stopped: track %d at %.1f",
+                       time, settled.index, settled.position)
+                self.simpleTimeTracker.updateFromServer(time: settled.position, playing: true)
+                self.clockIsThisServers()
+                self.suppressServerTimePollsUntil = Date().addingTimeInterval(3.0)
+                let jump: [String: Any] = [
+                    "id": 1, "method": "slim.request",
+                    "params": [self.settings.playerMACAddress, [
+                        "playlist", "jump", settled.index, 1, 0, ["timeOffset": settled.position]
+                    ]]
+                ]
+                self.sendJSONRPCCommandDirect(jump) { [weak self] _ in
+                    DispatchQueue.main.async { self?.liftLifeboatRestartMute(after: 1.0) }
                 }
             }
         }
@@ -5042,7 +6698,7 @@ extension SlimProtoCoordinator {
             let stream = self.audioManager.pushStreamState()
             let trackTime = self.getCurrentInterpolatedTime().time
             let buffered = self.audioManager.bufferedPlaybackSeconds()
-            let localIndex = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
+            let localIndex = RecoveryStore.shared.index().value
             let statusCommand: [String: Any] = [
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", 2, "tags:d"]]
@@ -5131,13 +6787,20 @@ extension SlimProtoCoordinator {
     }
 
     private func recoverFromCutDownload(tryCopy: Bool = true) {
-        if tryCopy, let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int {
+        cutStreamStartedAt = lastServerStreamStartAt
+        if tryCopy, let index = RecoveryStore.shared.index().value {
             let stream = audioManager.pushStreamState()
             if continueFromCopy(index: stream.decodingAhead ? index + 1 : index, stream: stream) { return }
         }
         clearHeldTrackEnd()
         if outageHoldActive || audioManager.getPlayerState() == "Playing" {
+            beginOutageHold(reason: "download cut")  // LMS's answer counts only under a hold
             unlessPausedOnServer {
+                // Playback on a live connection saves no timestamp, and
+                // without one the recovery has nowhere to jump.
+                let position = self.getCurrentTimeForSaving()
+                if position > 0 { RecoveryStore.shared.save(position: position, at: Date()) }
+                self.lastCutJump = (Date(), self.audioManager.bufferedPlaybackSeconds())
                 self.performPlaylistRecovery(shouldPlay: true)
             }
         } else {
@@ -5262,13 +6925,13 @@ extension SlimProtoCoordinator {
             "id": 1, "method": "slim.request",
             "params": ["", ["pref", "prioritizeNative", "?"]]
         ]
-        let askedServer = currentSessionServer
+        let asked = serverConnectionToken
         prioritizeNativeFetchInFlight = true
         sendJSONRPCCommandDirect(command) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.prioritizeNativeFetchInFlight = false
-                guard self.currentSessionServer == askedServer else { return }  // switched meanwhile: not this server's answer
+                guard self.serverConnectionToken == asked else { return }  // another server or connection meanwhile: not its answer
                 let value = (response["result"] as? [String: Any])?["_p2"]
                 if let value = value {
                     self.serverPrioritizeNative = Self.prefIsOn(value)
@@ -5290,13 +6953,13 @@ extension SlimProtoCoordinator {
             "id": 1, "method": "slim.request",
             "params": [settings.playerMACAddress, ["playerpref", "replayGainMode", "?"]]
         ]
-        let askedServer = currentSessionServer
+        let asked = serverConnectionToken
         replayGainModeFetchInFlight = true
         sendJSONRPCCommandDirect(command) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.replayGainModeFetchInFlight = false
-                guard self.currentSessionServer == askedServer else { return }
+                guard self.serverConnectionToken == asked else { return }
                 // `playerpref <name> ?` answers `{"result": {"_p2": "1"}}`.
                 let p2 = (response["result"] as? [String: Any])?["_p2"]
                 let answered = (p2 as? Int) ?? (p2 as? String).flatMap { Int($0) }
@@ -5330,17 +6993,26 @@ extension SlimProtoCoordinator {
         // Not in a sync group: nothing would play the copies.
         guard lifeboatEnabled else { return }
         startLifeboatWatch()
+        // Planned and downloaded only for a server verified on this
+        // connection (bd 92bz.3). The token is taken now, not when the plan
+        // is sent: the setting turned off, another server or another
+        // connection during the delay, and nothing is asked or applied.
+        // Verification schedules a plan itself (`savedCopiesIdentityResolved`).
+        guard let token = lifeboat.token else {
+            reprobeServerIdentityIfDue()
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             // The plan runs on cellular too with "On Wi-Fi": it drops songs that
             // left the queue and keeps the index map right; only the bytes wait
             // (LifeboatCache checks mayDownload before each download).
             guard let self = self, self.connectionIsLive, !self.lifeboatActive else { return }
+            guard self.lifeboatEnabled, self.lifeboat.token == token else { return }
             if let last = self.lifeboatPlanAt, Date().timeIntervalSince(last) < 1.5 { return }
             // No FLAC has streamed from this server yet (fresh install, feature
             // turned back on, Audio Format changed): ask the server and guess
             // as LMS would before downloading anything.
-            let server = self.currentSessionServer
-            if !self.lifeboat.flacVariantLearned(for: server),
+            if !self.lifeboat.flacVariantLearned,
                self.serverPrioritizeNative == nil, self.prioritizeNativeOneShot == nil {
                 guard !self.prioritizeNativeFetchInFlight else { return }  // its completion re-plans
                 self.fetchServerPrioritizeNative { [weak self] in
@@ -5360,15 +7032,26 @@ extension SlimProtoCoordinator {
             }
             let prioritizeNative = self.serverPrioritizeNative ?? self.prioritizeNativeOneShot
             self.prioritizeNativeOneShot = nil
-            self.lifeboat.resolveFlacVariant(server: server, prioritizeNative: prioritizeNative)
+            self.lifeboat.resolveFlacVariant(prioritizeNative: prioritizeNative)
             self.lifeboatPlanAt = Date()
             let command: [String: Any] = [
                 "id": 1, "method": "slim.request",
                 "params": [self.settings.playerMACAddress, ["status", "-", LifeboatCache.maxTracks + 1, "tags:acdeltxuXYo"]]
             ]
-            self.sendJSONRPCCommandDirect(command) { [weak self] response in
+            self.lifeboatPlanIssued += 1
+            let issued = self.lifeboatPlanIssued
+            // A plan answered by another origin (a redirect) is another server's queue.
+            self.sendJSONRPCCommandDirect(command, timeout: 5.0, sameOriginOnly: true) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, let result = response["result"] as? [String: Any] else { return }
+                    // Another server or connection meanwhile, or the copies
+                    // were removed (setting Off, reset): this reply is not
+                    // for what is there now and must not bring copies, or
+                    // plan.json, back. Nor may an older reply follow a newer.
+                    guard self.lifeboat.token == token, self.lifeboatPlanGate.admit(issued) else {
+                        os_log(.default, log: self.logger, "🛟 Plan reply %d dropped - not for this server and connection, or older than the plan applied", issued)
+                        return
+                    }
                     self.queueTimestampSeen = true
                     self.lastQueueTimestamp = Self.queueTimestamp(from: result)
                     self.updateDownloadHold()  // the plan may start a download: hold first if the stream is behind
@@ -5382,11 +7065,14 @@ extension SlimProtoCoordinator {
                     // the reconnect) says nothing about what FLAC streams as now.
                     let streamIsCurrent = (self.lastServerStreamStartAt ?? .distantPast) >= (self.formatChangedAt ?? .distantPast)
                     self.lifeboat.update(upcoming: upcoming, elapsed: elapsed, streamFormat: self.currentStreamFormat,
-                                         streamSourceType: clear && streamIsCurrent && upcoming.indices.contains(streamTrack)
+                                         // Only this server's own stream says what its FLAC files stream as:
+                                         // after a failover while stopped, the last stream was the other server's.
+                                         streamSourceType: clear && streamIsCurrent && self.streamOwner == token.server
+                                             && upcoming.indices.contains(streamTrack)
                                              ? upcoming[streamTrack].sourceType : nil,
                                          replayGainApplied: self.lastStreamReplayGain > 0,
                                          replayGainMode: self.serverReplayGainMode ?? (self.lastStreamReplayGain > 0 ? 1 : 0),
-                                         server: self.currentSessionServer,
+                                         token: token,
                                          lookahead: TimeInterval(self.settings.lifeboatMinutes * 60),
                                          mayDownload: { [weak self] in self?.lifeboatMayDownload ?? false },
                                          allowExpensive: self.settings.lifeboatMode == 2)
@@ -5436,8 +7122,9 @@ extension SlimProtoCoordinator {
                   self.audioManager.getPlayerState() == "Playing" || self.audioManager.isPushStreamStalled() else { return }
             let stream = self.audioManager.pushStreamState()
             guard stream.connected, !stream.completedNaturally,
+                  self.streamIsFromCopiesServer,  // or the copy would not take over (continueFromCopy)
                   self.audioManager.bufferedPlaybackSeconds() < Self.lifeboatSwitchMargin,
-                  let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+                  let index = RecoveryStore.shared.index().value,
                   self.lifeboat.fileURL(forIndex: stream.decodingAhead ? index + 1 : index) != nil else { return }
             self.audioManager.abandonNetworkStream()
         }
@@ -5453,7 +7140,8 @@ extension SlimProtoCoordinator {
             holding: lifeboat.downloadsHeld, playerState: audioManager.getPlayerState(),
             downloadOpen: stream.connected, decodeComplete: stream.completedNaturally,
             playingCopy: playingCopy != nil || lifeboatActive,
-            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered)
+            rebuffering: rebufferPausedByServer, bufferedSeconds: buffered,
+            capacitySeconds: audioManager.outputBufferCapacitySeconds())
         guard hold != lifeboat.downloadsHeld else { return }
         if hold {
             os_log(.default, log: logger, "🛟 Holding copy downloads - %.0fs of audio queued, the stream needs the link", buffered)
@@ -5486,7 +7174,7 @@ extension SlimProtoCoordinator {
             if startLifeboatTrack(index: copy.index + 1) { return true }
             return holdDownloadEnd(askNow: false)
         }
-        guard let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int else {
+        guard let index = RecoveryStore.shared.index().value else {
             return live ? false : holdDownloadEnd(askNow: false)
         }
         let decodingIndex = stream.decodingAhead ? index + 1 : index
@@ -5519,12 +7207,17 @@ extension SlimProtoCoordinator {
                 tolerance: live ? Self.onlineCutTolerance : 3.0)
             if ended {
                 if live { return false }  // normal end of track: STMd now
-                if startLifeboatTrack(index: decodingIndex + 1) { return true }
+                if streamIsFromCopiesServer, startLifeboatTrack(index: decodingIndex + 1) { return true }
             } else {
                 if continueFromCopy(index: decodingIndex, stream: stream) { return true }
                 if live {
                     // Cut while still connected (Wi-Fi → cellular) and no copy: jump to where we are.
+                    // The stream that jump brought held only what was still buffered: there is no more of this song.
+                    if let last = lastCutJump, let started = lastServerStreamStartAt,
+                       (0..<10).contains(started.timeIntervalSince(last.at)),
+                       abs((stream.decodedEndSeconds ?? 0) - last.buffered) < 1.5 { return false }
                     os_log(.info, log: logger, "📬 Download cut while connected - recovering at our position")
+                    if meantToBePlaying { beginOutageHold(reason: "download cut") }
                     decodeEndHeld = true
                     recoverFromCutDownload(tryCopy: false)
                     return true
@@ -5547,8 +7240,11 @@ extension SlimProtoCoordinator {
 
     /// Continue the cut track at playlist `index` from its downloaded copy.
     private func continueFromCopy(index: Int, stream: AudioStreamDecoder.StreamState) -> Bool {
-        guard lifeboatEnabled, let file = lifeboat.fileURL(forIndex: index),
-              let trackID = lifeboat.track(at: index)?.id, !unusableCopies.contains(trackID) else { return false }
+        // The stream being continued must be the copies' server's own: one
+        // that arrived on a connection that was never verified is not.
+        guard lifeboatEnabled, streamIsFromCopiesServer, let file = lifeboat.fileURL(forIndex: index),
+              !lifeboat.copyIsUnusable(forIndex: index), let claim = claimCopy() else { return false }
+        let epoch = currentSessionEpoch
         let estimate = stream.decodingAhead
             ? (stream.decodedEndSeconds ?? 0)
             : getCurrentInterpolatedTime().time + audioManager.bufferedPlaybackSeconds()
@@ -5567,6 +7263,14 @@ extension SlimProtoCoordinator {
         audioManager.continueFromLocalFile(path: file.path, estimatedSeconds: estimate, searchSeconds: searchSeconds,
                                            minimumConfidence: minimumConfidence) { [weak self] outcome in
             guard let self = self else { return }
+            // Still this copy, of this server, in this session: stopping the
+            // decoder for a change of server or a reset ends the splice with
+            // a failure, and what follows here would start a copy from
+            // whatever folder is exposed now, or set the next session's time.
+            guard self.copyOwnership.holds(claim), self.currentSessionEpoch == epoch else {
+                os_log(.default, log: self.logger, "🛟 Splice into the copy of track %d ended after its server or session was left - ignored", index)
+                return
+            }
             switch outcome {
             case .success(let result):
                 if !stream.decodingAhead {
@@ -5576,9 +7280,15 @@ extension SlimProtoCoordinator {
                 }
             case .failure(let failure):
                 if case .format = failure {
-                    self.unusableCopies.insert(trackID)  // never usable; a no-match may be next time
+                    self.lifeboat.markCopyUnusable(forIndex: index)  // never usable; a no-match may be next time
                 }
                 self.lifeboatActive = false
+                if self.audioManager.pushStreamState().decodingAhead {
+                    // The song before still plays, and the clock is its.
+                    self.copyDecodeEndHeld = true
+                    self.copyToRestart = self.lifeboat.track(at: index).map { CopySource(index: index, id: $0.id) }
+                    return
+                }
                 // A fresh start flushes what is buffered, so it begins at the
                 // playhead, not at the estimate (= playhead + buffered): O26 landed 12 s ahead.
                 let playhead = self.getCurrentInterpolatedTime().time
@@ -5608,11 +7318,18 @@ extension SlimProtoCoordinator {
     }
 
     /// Queue the downloaded copy of the track at `index` behind what's playing.
+    /// With a song queued already, once that one plays: the decoder can mark
+    /// one song start ahead.
     private func startLifeboatTrack(index: Int) -> Bool {
         guard let file = lifeboat.fileURL(forIndex: index) else {
             os_log(.info, log: logger, "🛟 No downloaded copy of track %d - waiting for the server", index)
             return false
         }
+        if audioManager.pushStreamState().decodingAhead {
+            copyDecodeEndHeld = true
+            return true
+        }
+        guard claimCopy() != nil else { return false }
         let gain = lifeboatGain(index: index)
         os_log(.info, log: logger, "🛟 Offline: queuing the downloaded copy of track %d (gain %.3f)", index, gain)
         decodingCopy = lifeboat.track(at: index).map { CopySource(index: index, id: $0.id) }
@@ -5628,7 +7345,9 @@ extension SlimProtoCoordinator {
     /// `position` (a small jump). Same flags as `startLifeboatTrack`; not a user
     /// action, so a pause made elsewhere still wins at the reconnect.
     private func restartCopy(index: Int, at position: Double) -> Bool {
-        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
+              claimCopy() != nil else { return false }
+        copyDecodeEndHeld = false  // the song it was for is flushed
         decodingCopy = CopySource(index: index, id: track.id)
         playingCopy = decodingCopy
         lifeboatActive = true
@@ -5638,6 +7357,7 @@ extension SlimProtoCoordinator {
                                              replayGain: lifeboatGain(index: index), isGapless: false,
                                              startTime: position, waitForUnpause: false)
         simpleTimeTracker.updateFromServer(time: position, duration: track.duration, playing: true)
+        clockIsThisServers()   // a saved copy of this server's
         return true
     }
 
@@ -5648,11 +7368,15 @@ extension SlimProtoCoordinator {
     /// this song (review 2026-11-03, H1). Not "newer than LMS": a drain is no
     /// user action, so a pause made elsewhere still wins at the reconnect.
     private func startCopyAfterDrain(index: Int) -> Bool {
-        guard lifeboat.server == currentSessionServer, !connectionManager.isUserInitiatedDisconnect,
-              let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        // After a copy, or after a stream of the copies' own server.
+        guard lifeboat.server != nil, !connectionManager.isUserInitiatedDisconnect,
+              decodingCopy != nil || playingCopy != nil || streamIsFromCopiesServer,
+              let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
+              claimCopy() != nil else { return false }
         os_log(.default, log: logger, "🛟 Drained with the server unreachable - starting the next song's copy (track %d)", index)
         // Drained and stalled: the copy needs a fresh push stream (as sendHeldTrackEnd).
         audioManager.stopPushStreamPlayback()
+        copyDecodeEndHeld = false
         // A strm 's' arriving late starts fresh, not queued behind this copy (review M2).
         expectingGaplessTransition = false
         decodingCopy = CopySource(index: index, id: track.id)
@@ -5660,13 +7384,12 @@ extension SlimProtoCoordinator {
         lifeboatActive = true
         lifeboatUsed = true
         connectionManager.persistForPlayback = true
-        UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
-        UserDefaults.standard.set(0.0, forKey: "lyrplay_recovery_position")
-        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        RecoveryStore.shared.save(index: index, position: 0.0, at: Date())
         audioManager.startPushStreamPlayback(url: file.absoluteString, format: currentStreamFormat,
                                              replayGain: lifeboatGain(index: index), isGapless: false,
                                              startTime: 0, waitForUnpause: false)
         simpleTimeTracker.updateFromServer(time: 0, duration: track.duration, playing: true)
+        clockIsThisServers()   // a saved copy of this server's
         audioManager.updateTrackMetadata(title: track.title, artist: track.artist, album: track.album,
                                          artworkURL: lifeboat.artworkURL(forIndex: index)?.absoluteString,
                                          duration: track.duration)
@@ -5721,10 +7444,10 @@ extension SlimProtoCoordinator {
     /// playing (or paused on the phone). Polled by the settings screen.
     var offlinePlaybackStatus: OfflinePlaybackStatus? {
         // From the moment iOS reports no network, not only once a copy takes over.
-        guard lifeboatEnabled, lifeboat.server == (sessionServer ?? currentSessionServer), !linkUsable,
+        guard lifeboatEnabled, lifeboat.server != nil, !linkUsable,
               lifeboatActive || lifeboatPausedLocally
                 || ((networkUnavailable || outageHoldActive) && audioManager.getPlayerState() == "Playing"),
-              let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+              let index = RecoveryStore.shared.index().value,
               let track = lifeboat.track(at: index) else { return nil }
         var seconds = Self.offlineSecondsLeft(from: index, elapsed: getCurrentInterpolatedTime().time,
                                               duration: { self.lifeboat.track(at: $0)?.duration },
@@ -5762,7 +7485,7 @@ extension SlimProtoCoordinator {
         let playing = offlinePlaybackStatus
         let offer = playing == nil ? savedMusicOffer : nil
         guard playing != nil || offer != nil,
-              let index = playing != nil ? UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int : offer?.index,
+              let index = playing != nil ? RecoveryStore.shared.index().value : offer?.index,
               let track = lifeboat.track(at: index) else { return nil }
         func item(_ t: LifeboatCache.Track) -> OfflinePlayerState.Item {
             OfflinePlayerState.Item(index: t.index, title: t.title, artist: t.artist, duration: t.duration)
@@ -5807,7 +7530,9 @@ extension SlimProtoCoordinator {
         guard !linkUsable, lifeboat.fileURL(forIndex: index) != nil else { return }
         os_log(.info, log: logger, "📴 Offline: playing the downloaded copy of track %d (chosen in the app)", index)
         prepareToPlaySavedMusic()
-        _ = playLifeboatTrackNow(index: index)
+        if !playLifeboatTrackNow(index: index) {
+            os_log(.default, log: logger, "📴 Offline: the downloaded copy of track %d could not be started", index)
+        }
     }
 
     /// Rest of track `index`, plus each following track while its copy is downloaded.
@@ -5837,7 +7562,7 @@ extension SlimProtoCoordinator {
               (outageHoldActive || lifeboatPausedLocally || audioManager.getPlayerState() == "Playing")) else { return false }
         let state = audioManager.getPlayerState()
         let hasLocalAudio = state == "Playing" || state == "Paused" || audioManager.isPushStreamStalled() || lifeboatActive
-        guard hasLocalAudio, let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int else {
+        guard hasLocalAudio, let index = RecoveryStore.shared.index().value else {
             return false
         }
         switch command {
@@ -5848,8 +7573,7 @@ extension SlimProtoCoordinator {
             connectionManager.persistForPlayback = true
             let position = getCurrentTimeForSaving()
             simpleTimeTracker.updateFromServer(time: position, playing: false)
-            UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-            UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+            RecoveryStore.shared.save(position: position, at: Date())
             endOutageHold(reason: "paused offline")
             os_log(.info, log: logger, "📴 Offline: paused on the phone at %.1fs", position)
             return true
@@ -5881,8 +7605,15 @@ extension SlimProtoCoordinator {
     }
 
     /// Play on the phone from the paused buffer, then the copies: LMS isn't
-    /// asked (it can't be reached).
-    private func resumeOfflineFromPause() {
+    /// asked (it can't be reached). `offer`: where the caller found the saved music goes on.
+    private func resumeOfflineFromPause(_ offer: SavedMusicOffer? = nil) {
+        if audioManager.songAudioDropped, lifeboatEnabled, let index = offer?.index ?? RecoveryStore.shared.index().value,
+           playLifeboatTrackNow(index: index, from: offer?.position ?? getCurrentTimeForSaving()) {
+            os_log(.default, log: logger, "📴 Offline: the paused audio was dropped - playing the copy of track %d", index)
+            return
+        }
+        userPausePendingSince = nil
+        userPauseIntent = nil
         lifeboatPausedLocally = false
         // LMS never hears this Play: the reconnect moves it to us, over its older pause.
         lifeboatUsed = true
@@ -5891,6 +7622,7 @@ extension SlimProtoCoordinator {
         beginOutageHold(reason: "playing offline")
         // Earlier attempts may have given up while nothing played (launched offline).
         connectionManager.resumeReconnecting(reason: "playing offline")
+        useListenerVolume()
         audioManager.play()
         simpleTimeTracker.updateFromServer(time: getCurrentTimeForSaving(), playing: true)
         os_log(.info, log: logger, "📴 Offline: resumed on the phone")
@@ -6003,14 +7735,22 @@ extension SlimProtoCoordinator {
         // back to the copy, not restart LMS's stream over it.
         let pressed = audibleRecoveryTarget
         if audioManager.getPlayerState() == "Paused" && !overLiveLink {
+            let offer = savedMusicFromLastPosition()
             cancelServerRecoveryForCopies()
-            resumeOfflineFromPause()
+            resumeOfflineFromPause(offer)
             return
         }
         // Over a live SlimProto link the paused buffer belongs to a stream
         // that may be stalled, not reset: its end never comes and nothing
         // would follow it. Play the copy from the paused position instead.
         guard let offer = savedMusicFromLastPosition() else { return }
+        // A socket is up: whose it is must be known, as for a copy LMS's own
+        // strm starts. The address recorded for the copies' server may serve
+        // another LMS now, and with the web side dead nothing has said so.
+        if overLiveLink && lifeboat.token == nil {
+            os_log(.default, log: logger, "📴 Play: not playing the saved copies over a live connection - its server is not verified")
+            return
+        }
         cancelServerRecoveryForCopies()
         if overLiveLink {
             beginCopiesOverDeadCommands()
@@ -6018,7 +7758,10 @@ extension SlimProtoCoordinator {
         }
         os_log(.default, log: logger, "📴 Offline: playing saved music from track %d at %.1fs", offer.index, offer.position)
         prepareToPlaySavedMusic()
-        _ = playLifeboatTrackNow(index: offer.index, from: offer.position)
+        guard playLifeboatTrackNow(index: offer.index, from: offer.position) else {
+            os_log(.default, log: logger, "📴 Offline: the saved copy of track %d could not be started", offer.index)
+            return
+        }
         if overLiveLink, let id = lifeboat.track(at: offer.index)?.id {
             let offset = pressed.map { $0.index == offer.index ? $0.position : 0 } ?? 0
             expectHandback(CopyPlaybackDecision.ExpectedHandback(index: offer.index, id: id, offset: offset), for: Self.lateJumpWindow)
@@ -6069,12 +7812,12 @@ extension SlimProtoCoordinator {
     private func savedMusicFromLastPosition() -> SavedMusicOffer? {
         let state = audioManager.getPlayerState()
         guard lifeboatEnabled, !lifeboatActive, !lifeboatPausedLocally,
-              var index = Self.savedMusicIndex(saved: UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int,
+              var index = Self.savedMusicIndex(saved: RecoveryStore.shared.index().value,
                                                planCurrent: lifeboat.currentIndex),
-              lifeboat.server == (sessionServer ?? currentSessionServer),  // copies from this server (review H7)
+              lifeboat.server != nil,  // copies from the session's server (review H7; the cache exposes no other's)
               let saved = lifeboat.track(at: index) else { return nil }
         var position = state == "Paused" ? getCurrentTimeForSaving()
-            : max(0, UserDefaults.standard.double(forKey: "lyrplay_recovery_position"))
+            : max(0, RecoveryStore.shared.position().value)
         if position > saved.duration - 2 {
             // Saved at the very end: the next track is where playback goes on.
             index += 1
@@ -6104,12 +7847,14 @@ extension SlimProtoCoordinator {
             // Not handleOfflineCommand: on a weak link iOS reports a network and
             // no outage hold is on yet (bd kpu0).
             cancelServerRecoveryForCopies()
-            resumeOfflineFromPause()
+            resumeOfflineFromPause(offer)
             return
         }
         os_log(.info, log: logger, "📴 Offline: playing saved music from track %d at %.1fs", offer.index, offer.position)
         prepareToPlaySavedMusic()
-        _ = playLifeboatTrackNow(index: offer.index, from: offer.position)
+        if !playLifeboatTrackNow(index: offer.index, from: offer.position) {
+            os_log(.default, log: logger, "📴 Offline: the saved copy of track %d could not be started", offer.index)
+        }
     }
 
     /// Before starting a copy the user chose with no server.
@@ -6123,7 +7868,16 @@ extension SlimProtoCoordinator {
         // The copies continue the last session on this server: reconnect to it
         // (with the HELO reconnect bit) so LMS doesn't restart its own stream
         // over ours, and the reconnect moves LMS here.
-        if sessionServer == nil { sessionServer = currentSessionServer }
+        // (With no connection yet: the server Settings named before an
+        // automatic failover that reached nothing, as for the copies.)
+        if sessionServer == nil {
+            sessionServer = copiesSettingsTarget.map { "\($0.endpoint.host):\($0.slimProtoPort)" }
+        }
+        if copiesSession == nil {
+            // The copies exposed with no connection yet are this server's: the
+            // one Settings named before an automatic failover that reached nothing.
+            copiesSession = copiesSettingsTarget
+        }
         savedMusicStartedOffline = true
         if lastStreamReplayGain == 0 && lifeboat.replayGainApplied {
             lastStreamReplayGain = 1  // only "LMS applies gain" matters to lifeboatGain
@@ -6132,8 +7886,13 @@ extension SlimProtoCoordinator {
 
     /// Start the copy of track `index` now, from `position` (a skip starts at 0).
     private func playLifeboatTrackNow(index: Int, from position: Double = 0) -> Bool {
-        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index) else { return false }
+        guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
+              claimCopy() != nil else { return false }
+        userPausePendingSince = nil
+        userPauseIntent = nil
         clearHeldTrackEnd()
+        copyDecodeEndHeld = false  // the song it was for is flushed
+        streamRerequest.void()  // our own copy plays now: LMS's stream is not wanted
         decodingCopy = CopySource(index: index, id: track.id)
         playingCopy = decodingCopy
         lifeboatActive = true
@@ -6141,16 +7900,16 @@ extension SlimProtoCoordinator {
         savedMusicStartedOffline = true  // a skip or a chosen song: newer than LMS's state (review M3)
         connectionManager.persistForPlayback = true
         lifeboatPausedLocally = false
-        UserDefaults.standard.set(index, forKey: "lyrplay_recovery_index")
-        UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-        UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+        RecoveryStore.shared.save(index: index, position: position, at: Date())
         beginOutageHold(reason: "playing offline")
         // Earlier attempts may have given up while nothing played (launched offline).
         connectionManager.resumeReconnecting(reason: "playing offline")
+        useListenerVolume()
         audioManager.startPushStreamPlayback(url: file.absoluteString, format: currentStreamFormat,
                                              replayGain: lifeboatGain(index: index), isGapless: false,
                                              startTime: position, waitForUnpause: false)
         simpleTimeTracker.updateFromServer(time: position, duration: track.duration, playing: true)
+        clockIsThisServers()   // a saved copy of this server's
         audioManager.updateTrackMetadata(title: track.title, artist: track.artist, album: track.album,
                                          artworkURL: lifeboat.artworkURL(forIndex: index)?.absoluteString,
                                          duration: track.duration)
@@ -6164,8 +7923,8 @@ extension SlimProtoCoordinator {
         guard let connected = lastConnectedAt, lifeboatJumpConnection != connected else { return }
         // The copies came from one server: on another (backup failover, a server
         // switch) their ids and indexes mean nothing there.
-        guard lifeboat.server == currentSessionServer else {
-            os_log(.info, log: logger, "🛟 Connected to another server than the downloaded copies came from - following it")
+        guard lifeboat.server != nil else {
+            os_log(.default, log: logger, "🛟 Connected to another server than the downloaded copies came from - following it")
             abandonLifeboat(stopLocal: true)
             return
         }
@@ -6175,95 +7934,104 @@ extension SlimProtoCoordinator {
         reconnectTarget = nil
         let shouldPlay = !lifeboatPausedLocally && audioManager.getPlayerState() != "Paused"
         let userActedOffline = savedMusicStartedOffline
+        let pauseBefore = userPauseIntent
         let position = getCurrentTimeForSaving()
-        let index = UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int
-        let playedID = index.flatMap { lifeboat.track(at: $0)?.id }
+        let index = RecoveryStore.shared.index().value
+        let played = index.flatMap { lifeboat.track(at: $0) }
+        let playedID = played?.id
+        // The answer is for the server whose copies were played, on this
+        // connection: another server's queue has other songs under these ids.
+        let owner = lifeboat.server
+        let askedOn = streamConnectionEpoch
+        let operation = beginRecoveryOperation()
+        let claim = copyOwnership.current
         // The queue may have changed while we were away: find the track we
         // played by its id, near the index we think it has.
-        let lookup: [String: Any] = [
-            "id": 1, "method": "slim.request",
-            "params": [settings.playerMACAddress, ["status", 0, 500, "tags:"]]
-        ]
-        sendJSONRPCCommandDirect(lookup) { [weak self] response in
-            DispatchQueue.main.async {
-                guard let self = self, self.lifeboatUsed || self.lifeboatPausedLocally else { return }
-                let result = response["result"] as? [String: Any]
-                if result == nil, self.connectionIsLive, self.lifeboatActive || self.lifeboatPausedLocally {
-                    // SlimProto up, web side dead again (a flap): carrying on would
-                    // jump with no answer and burn the retries. Wait for LMS again.
-                    os_log(.default, log: self.logger, "🛟 No answer from LMS for the move to the saved copies - waiting for it again")
-                    self.lifeboatJumpConnection = nil
-                    self.beginCopiesOverDeadCommands()
+        lookUpQueue(track: playedID, near: index ?? 0) { [weak self] result, place in
+            guard let self = self, self.lifeboatUsed || self.lifeboatPausedLocally else { return }
+            // A pause pressed since the lookup started wins.
+            let shouldPlay = shouldPlay && (self.userPauseIntent == nil || self.userPauseIntent == pauseBefore)
+            guard self.streamConnectionEpoch == askedOn, self.lifeboat.server == owner, self.isCurrent(operation) else {
+                os_log(.default, log: self.logger, "🛟 The answer for the move to the saved copies is for another server or connection than now - ignored")
+                return
+            }
+            if let now = self.copyOwnership.current, now != claim {
+                // Another copy started since: the song and position asked
+                // about are not what plays. Ask again for that one.
+                os_log(.default, log: self.logger, "🛟 Another saved copy started while asking LMS where to move - asking again")
+                self.lifeboatJumpConnection = nil
+                self.jumpLMSToLifeboatPosition()
+                return
+            }
+            if result == nil, self.connectionIsLive, self.lifeboatActive || self.lifeboatPausedLocally {
+                // SlimProto up, web side dead again (a flap): carrying on would
+                // jump with no answer and burn the retries. Wait for LMS again.
+                os_log(.default, log: self.logger, "🛟 No answer from LMS for the move to the saved copies - waiting for it again")
+                self.lifeboatJumpConnection = nil
+                self.beginCopiesOverDeadCommands()
+                return
+            }
+            var target = index
+            if index != nil {
+                guard let place = place else {
+                    // Not in LMS's queue any more (replaced or edited elsewhere):
+                    // an index into the new queue would be an unrelated song.
+                    os_log(.info, log: self.logger, "🛟 The track we played is no longer in LMS's queue - following the server")
+                    self.abandonLifeboat(stopLocal: true)
                     return
                 }
-                var target = index
-                if let playedID = playedID, let index = index,
-                   let loop = result?["playlist_loop"] as? [[String: Any]] {
-                    let found = loop.compactMap { item -> Int? in
-                        guard "\(item["id"] ?? "")" == playedID else { return nil }
-                        return Self.playlistIndex(fromStatus: ["playlist_cur_index": item["playlist index"] as Any])
-                    }
-                    guard let nearest = found.min(by: { abs($0 - index) < abs($1 - index) }) else {
-                        // Not in LMS's queue any more (replaced or edited elsewhere):
-                        // an index into the new queue would be an unrelated song.
-                        os_log(.info, log: self.logger, "🛟 The track we played is no longer in LMS's queue - following the server")
-                        self.abandonLifeboat(stopLocal: true)
-                        return
-                    }
-                    target = nearest
-                }
-                if let target = target, target != index {
-                    os_log(.info, log: self.logger, "🛟 The track we played moved in the queue: %d → %d", index ?? -1, target)
-                    UserDefaults.standard.set(target, forKey: "lyrplay_recovery_index")
-                }
-                var position = position
-                var stillOnPlayedTrack = false
-                if let index = target {
-                    // The copies ran out at the end of a track: the next one, or the
-                    // end of the playlist (a jump to the end leaves LMS in "play" for good).
-                    guard let settled = Self.settledJumpTarget(
-                        index: index, position: position, duration: self.lifeboat.track(at: index)?.duration,
-                        playlistTracks: Self.playlistTracks(fromStatus: result),
-                        repeatMode: Self.playlistRepeat(fromStatus: result)) else {
-                        os_log(.info, log: self.logger, "🛟 Back online after the last copy ended at the end of the playlist - stopping LMS")
-                        self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
-                                                       "params": [self.settings.playerMACAddress, ["stop"]]]) { _ in }
-                        self.abandonLifeboat(stopLocal: false)
-                        return
-                    }
-                    if settled.index != index {
-                        os_log(.info, log: self.logger, "🛟 Track %d ended offline - moving LMS to the start of track %d", index, settled.index)
-                        UserDefaults.standard.set(settled.index, forKey: "lyrplay_recovery_index")
-                    }
-                    stillOnPlayedTrack = settled.index == index
-                    position = settled.position
-                    target = settled.index
-                }
-                os_log(.info, log: self.logger, "🛟 Back online after playing downloaded copies - moving LMS to track %{public}s at %.1fs (%{public}s)",
-                       target.map(String.init) ?? "?", position, shouldPlay ? "playing" : "paused")
-                UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-                UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
-                self.audibleRecoveryTarget = nil
-                // savedMusicStartedOffline is cleared when the jump's stream arrives
-                // (didStartDirectStream): a flap before that must not lose the offline Play.
-                if !shouldPlay {
-                    // LMS never got the offline pause (it still says "play"): land paused anyway.
-                    self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
-                } else if !userActedOffline, result?["mode"] as? String == "pause" {
-                    // Nobody touched the phone offline, and LMS is paused: someone
-                    // paused it elsewhere during the outage. That wins.
-                    os_log(.info, log: self.logger, "🛟 Paused on the server during the outage - pausing here too")
-                    self.audioManager.pause()
+                target = place
+            }
+            if let target = target, target != index {
+                os_log(.info, log: self.logger, "🛟 The track we played moved in the queue: %d → %d", index ?? -1, target)
+                RecoveryStore.shared.setIndex(target)
+            }
+            var position = position
+            var stillOnPlayedTrack = false
+            if let index = target {
+                // The copies ran out at the end of a track: the next one, or the
+                // end of the playlist (a jump to the end leaves LMS in "play" for good).
+                guard let settled = Self.settledJumpTarget(
+                    index: index, position: position, duration: played?.duration,
+                    playlistTracks: Self.playlistTracks(fromStatus: result),
+                    repeatMode: Self.playlistRepeat(fromStatus: result)) else {
+                    os_log(.info, log: self.logger, "🛟 Back online after the last copy ended at the end of the playlist - stopping LMS")
+                    self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
+                                                   "params": [self.settings.playerMACAddress, ["stop"]]]) { _ in }
                     self.abandonLifeboat(stopLocal: false)
-                } else {
-                    // A play pressed offline is newer than LMS's pause.
-                    if stillOnPlayedTrack, let index = target, let playedID = playedID,
-                       self.playingCopy?.id == playedID, self.audioManager.getPlayerState() == "Playing" {
-                        // A copy of this song plays now: the jump's strm hands back (bd 5syr).
-                        self.handbackCandidate = (index, playedID, Date())
-                    }
-                    self.performPlaylistRecovery(shouldPlay: true)
+                    return
                 }
+                if settled.index != index {
+                    os_log(.info, log: self.logger, "🛟 Track %d ended offline - moving LMS to the start of track %d", index, settled.index)
+                    RecoveryStore.shared.setIndex(settled.index)
+                }
+                stillOnPlayedTrack = settled.index == index
+                position = settled.position
+                target = settled.index
+            }
+            os_log(.info, log: self.logger, "🛟 Back online after playing downloaded copies - moving LMS to track %{public}s at %.1fs (%{public}s)",
+                   target.map(String.init) ?? "?", position, shouldPlay ? "playing" : "paused")
+            RecoveryStore.shared.save(position: position, at: Date())
+            self.audibleRecoveryTarget = nil
+            // savedMusicStartedOffline is cleared when the jump's stream arrives
+            // (didStartDirectStream): a flap before that must not lose the offline Play.
+            if !shouldPlay {
+                // LMS never got the offline pause (it still says "play"): land paused anyway.
+                self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
+            } else if !userActedOffline, result?["mode"] as? String == "pause" {
+                // Nobody touched the phone offline, and LMS is paused: someone
+                // paused it elsewhere during the outage. That wins.
+                os_log(.info, log: self.logger, "🛟 Paused on the server during the outage - pausing here too")
+                self.audioManager.pause()
+                self.abandonLifeboat(stopLocal: false)
+            } else {
+                // A play pressed offline is newer than LMS's pause.
+                if stillOnPlayedTrack, let index = target, let playedID = playedID,
+                   self.playingCopy?.id == playedID, self.audioManager.getPlayerState() == "Playing" {
+                    // A copy of this song plays now: the jump's strm hands back (bd 5syr).
+                    self.handbackCandidate = (index, playedID, Date())
+                }
+                self.performPlaylistRecovery(shouldPlay: true)
             }
         }
     }
@@ -6274,6 +8042,8 @@ extension SlimProtoCoordinator {
             audioManager.stop()
             decodingCopy = nil
             playingCopy = nil
+            copyOwnership.ended()
+            freeBufferedCopyAudio()  // given up, not paused: nothing of the copy is left to resume
         }
         clearHeldTrackEnd()
         endCopiesOverDeadCommands(reason: "following the server")
@@ -6368,19 +8138,21 @@ extension SlimProtoCoordinator {
         }
     }
 
+    static var recentStreamWindow: TimeInterval = 15
     /// A server stream start in the last 15s means a restart may still be
     /// opening; a recovery jump now would collide with it.
     private var serverStartedStreamRecently: Bool {
         guard let started = lastServerStreamStartAt else { return false }
-        return Date().timeIntervalSince(started) < 15
+        return Date().timeIntervalSince(started) < Self.recentStreamWindow
     }
 
-    /// The same, minus the stream of our own silent recovery's jump: that one
+    /// The same, minus a stream whose download was cut (a recovery replaces
+    /// it), and minus the stream of our own silent recovery's jump: that one
     /// is paused (or being paused), not opening, so an audible recovery must
     /// jump. Device log 2026-10-25: a CarPlay Resume 3s after the app-open
     /// jump was skipped as "server started a stream", and nothing played.
     private var serverRestartedStreamRecently: Bool {
-        guard serverStartedStreamRecently, let started = lastServerStreamStartAt else { return false }
+        guard serverStartedStreamRecently, let started = lastServerStreamStartAt, started != cutStreamStartedAt else { return false }
         return !Self.streamStartIsOurSilentJump(started: started, silentJumpSentAt: silentRecoveryJumpSentAt)
     }
 
@@ -6427,9 +8199,12 @@ extension SlimProtoCoordinator {
             "method": "slim.request",
             "params": [settings.playerMACAddress, ["status", "-", 1]]
         ]
+        // The answer is about the server it was asked: on another one by the
+        // time it arrives, neither its pause nor the retry it allows applies.
+        let operation = beginRecoveryOperation()
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self, self.outageHoldActive else { return }
+                guard let self = self, self.outageHoldActive, self.stillOnItsConnection(operation) else { return }
                 let result = response["result"] as? [String: Any]
                 let mode = result?["mode"] as? String
                 if mode == "pause" {
@@ -6453,7 +8228,9 @@ extension SlimProtoCoordinator {
     /// otherwise jump-and-play into it); a quick Siri request doesn't.
     func outageHoldInterruptionBegan(isSiri: Bool) {
         DispatchQueue.main.async { [weak self] in
+            self?.playOverUnconfirmedPause = nil
             guard let self = self, !isSiri else { return }
+            self.resumeInPlaceCheck = nil
             self.endOutageHold(reason: "audio interruption")
         }
     }
@@ -6506,8 +8283,10 @@ extension SlimProtoCoordinator {
         }
         os_log(.info, log: logger, "🔁 Audible recovery %{public}s - retry %d/%d in 5s",
                reason, audibleRecoveryRetries, Self.maxAudibleRecoveryRetries)
+        dropRecoveryTargetsOfAnotherServer()
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
             guard let self = self, self.outageHoldActive, !self.copiesOverDeadCommands else { return }
+            self.dropRecoveryTargetsOfAnotherServer()
             // A timed-out jump may still have reached the server and started a
             // stream; don't jump on top of it (the watchdog re-checks later).
             guard !self.serverRestartedStreamRecently else {
@@ -6652,10 +8431,9 @@ extension SlimProtoCoordinator {
                     // Seed the tracker too, so NowPlayingManager's periodic
                     // save doesn't write the poisoned time back.
                     self.simpleTimeTracker.updateFromServer(time: position, playing: false)
-                    UserDefaults.standard.set(position, forKey: "lyrplay_recovery_position")
-                    UserDefaults.standard.set(Date(), forKey: "lyrplay_recovery_timestamp")
+                    RecoveryStore.shared.save(position: position, at: Date())
                     os_log(.info, log: self.logger, "💾 Saved recovery state on media services reset: track %{public}s at %.2f seconds",
-                           (UserDefaults.standard.object(forKey: "lyrplay_recovery_index") as? Int).map(String.init) ?? "unknown", position)
+                           (RecoveryStore.shared.index().value).map(String.init) ?? "unknown", position)
                 }
                 self.performPlaylistRecovery(shouldPlay: true)
             })
@@ -6680,6 +8458,8 @@ extension SlimProtoCoordinator {
             pendingUnpauseSTMs = false
             DispatchQueue.main.async { [weak self] in self?.releaseHeldCopyDecodeEnd() }  // a handback's
         }
+        // Paused while the song was opening: LMS dropped that, and takes it from the STMs on.
+        if holdUnpauseForPendingUserPause() { audioManager.pause() }
     }
 
     // MARK: - Sync Drift Corrections
@@ -6741,9 +8521,6 @@ extension SlimProtoCoordinator {
             self?.syncController.reset(reason: reason)
         }
     }
-
-    /// Debug snapshot for Phase 2 verification harness.
-    var debugSyncController: SyncController { syncController }
 
 }
 
@@ -6813,6 +8590,7 @@ extension SlimProtoCoordinator {
         rebufferPausedByServer = false
         let state = audioManager.getPlayerState()
         guard UserPausePolicy.pausesLocally(playerState: state) else {
+            audioManager.cancelPendingResumeAll()   // a drift correction would start it again
             os_log(.default, log: logger, "⏸️ User pause: engine already %{public}s - telling LMS", state)
             return
         }
@@ -6822,7 +8600,38 @@ extension SlimProtoCoordinator {
         os_log(.default, log: logger, "⏸️ User pause: paused on the phone at %.1fs (was %{public}s) - telling LMS", time, state)
     }
 
-    /// strm 'u' while the user's pause awaits LMS: keep the engine paused and
+    /// LMS took the pause request. It answers with a 'p' only if it was playing;
+    /// already paused, it stays silent, and a pause left pending would undo the
+    /// next Play from Material. "play" means it dropped the pause (buffering):
+    /// still pending.
+    private func settlePauseLMSNeedNotAnswer(intent: UUID?) {
+        guard intent != nil, userPausePendingSince != nil, userPauseIntent == intent else { return }
+        // At once: LMS says "pause" before the fade that its 'p' waits for, and a
+        // Play during that fade must count.
+        let statusCommand: [String: Any] = [
+            "id": 1,
+            "method": "slim.request",
+            "params": [settings.playerMACAddress, ["status", "-", 1, "tags:"]]
+        ]
+        sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
+            DispatchQueue.main.async {
+                guard let mode = (response["result"] as? [String: Any])?["mode"] as? String,
+                      mode == "pause" || mode == "stop" else { return }
+                self?.userPauseConfirmed(byMode: mode, intent: intent)
+            }
+        }
+    }
+
+    /// LMS's status, asked under the pause `intent`, says it is not playing.
+    private func userPauseConfirmed(byMode mode: String, intent: UUID?) {
+        // A recovery's jump may still start playback under this pause.
+        guard !isRecoveryInProgress, userPausePendingSince != nil, userPauseIntent == intent else { return }
+        os_log(.default, log: logger, "⏸️ LMS confirmed the user's pause (mode %{public}s)", mode)
+        userPausePendingSince = nil
+        outputUnderrunReportedAt = nil
+    }
+
+    /// strm 'u', or a song that starts by itself, while the user's pause awaits LMS: keep the engine paused and
     /// send the pause again (LMS is PLAYING now, so this one lands). Returns
     /// true when the unpause was held.
     func holdUnpauseForPendingUserPause() -> Bool {
@@ -6838,7 +8647,7 @@ extension SlimProtoCoordinator {
         userPauseHolds += 1
         os_log(.default, log: logger, "⏸️ User pause: LMS resumed before confirming it (a pause while buffering is dropped) - staying paused, sending it again (%d/%d)",
                userPauseHolds, Self.maxUserPauseResends)
-        sendNormalJSONRPCCommand("pause")
+        sendJSONRPCCommand("pause")
         return true
     }
 

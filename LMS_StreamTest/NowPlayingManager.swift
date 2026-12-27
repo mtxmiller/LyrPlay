@@ -13,7 +13,7 @@ class NowPlayingManager: ObservableObject {
 
     // MARK: - Track Metadata
     @Published private(set) var currentTrackTitle: String = "LyrPlay"
-    @Published private(set) var currentArtist: String = "Unknown Artist"
+    @Published private(set) var currentArtist: String = String(localized: "Unknown Artist")
     @Published private(set) var currentAlbum: String = "Lyrion Music Server"
     @Published private(set) var currentArtwork: UIImage?
     @Published private(set) var metadataDuration: TimeInterval = 0.0
@@ -24,9 +24,6 @@ class NowPlayingManager: ObservableObject {
     private var lastKnownServerTime: Double = 0.0
     private var lastKnownAudioTime: Double = 0.0
     private var isUsingServerTime: Bool = false
-
-    // MARK: - Deduplication State (prevent flooding MPNowPlayingInfoCenter)
-    private var lastUpdatedTime: Double = -1.0
 
     // MARK: - Track Generation Guard (last-write-wins across the two async hops)
     //
@@ -110,14 +107,12 @@ class NowPlayingManager: ObservableObject {
         #if os(tvOS)
         registerIdleTimerObservers()
         #endif
-        //os_log(.info, log: logger, "Enhanced NowPlayingManager initialized with server time support")
     }
     
     // MARK: - Server Time Integration
     
     func setAudioManager(_ audioManager: AudioManager) {
         self.audioManager = audioManager
-        //os_log(.info, log: logger, "✅ Audio manager connected for fallback timing")
     }
     
     // MARK: - Update Timer Management
@@ -127,8 +122,6 @@ class NowPlayingManager: ObservableObject {
         updateTimer = Timer.scheduledTimer(withTimeInterval: updateInterval, repeats: true) { [weak self] _ in
             self?.updateNowPlayingTime()
         }
-        
-        //os_log(.debug, log: logger, "🔄 Now playing update timer started")
     }
     
     private func stopUpdateTimer() {
@@ -142,9 +135,6 @@ class NowPlayingManager: ObservableObject {
         // Update now playing info with current time (no throttling)
         updateNowPlayingInfo(isPlaying: isPlaying, currentTime: currentTime)
 
-        // Save last updated value (for other logic)
-        lastUpdatedTime = currentTime
-
         // Throttle logging to every 10 seconds to reduce spam
         let shouldLog: Bool
         if let lastLog = lastLockScreenLogTime {
@@ -156,8 +146,8 @@ class NowPlayingManager: ObservableObject {
         // UNIFIED RECOVERY (LMS_StreamTest-6lb): Save position for offline recovery
         // This timer runs continuously (never stopped), so position is saved even when
         // disconnected from server. Uses the same interpolated time shown on lock screen.
-        if isPlaying && currentTime > 0 {
-            UserDefaults.standard.set(currentTime, forKey: "lyrplay_recovery_position")
+        if isPlaying && currentTime > 0 && !(slimClient?.playbackClockIsUnknown ?? false) {
+            RecoveryStore.shared.setPosition(currentTime)
             // Debug: Log position saves (throttled)
             if shouldLog {
                 os_log(.info, log: logger, "💾 RECOVERY SAVE: %.2f seconds (source: %{public}s)", currentTime, "\(timeSource)")
@@ -173,8 +163,8 @@ class NowPlayingManager: ObservableObject {
             lastLockScreenLogTime = Date()
         }
 
-        // REMOVED: Server-time based track end detection - now using BASS_SYNC_END exclusively
-        // The duplicate detection was causing spurious STMd signals during track transitions
+        // No server-time based track end detection here: BASS_SYNC_END does it.
+        // A second detection caused spurious STMd signals during track transitions
 
         // Log time source changes
         let newUsingServerTime = (timeSource == .serverTime)
@@ -234,7 +224,6 @@ class NowPlayingManager: ObservableObject {
         }
         
         // Only fall back to audio player if we have NO SlimProto time at all
-        // FIXED: Use dedicated fallback method since AudioManager.getCurrentTime() is deprecated
         if let audioManager = audioManager {
             let audioTime = audioManager.getAudioPlayerTimeForFallback()  // Fallback only
             let isPlaying = audioManager.getPlayerState() == "Playing"
@@ -315,9 +304,6 @@ class NowPlayingManager: ObservableObject {
         currentArtist = artist
         currentAlbum = album
         hasTrackLoaded = true
-
-        // Reset deduplication state so next update goes through immediately
-        lastUpdatedTime = -1.0
 
         // Radio-poll dedupe: the incoming cover URL is the one already painted —
         // leave the image alone (no re-download, no new UIImage instance, no
@@ -415,13 +401,8 @@ class NowPlayingManager: ObservableObject {
         // drops it — cancellation never clears the current cover.
         artworkTask?.cancel()
 
-        // Add HTTP Basic Authentication if configured (for password-protected LMS servers)
-        var request = URLRequest(url: url)
-        if let authHeader = SettingsManager.shared.generateAuthHeader() {
-            request.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
-
-        let task = URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
+        // The LMS login goes to the active server only, as a header (bd 92bz.1).
+        let task = ArtworkRequest(url: url).dataTask { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self = self else { return }
 
@@ -495,6 +476,8 @@ class NowPlayingManager: ObservableObject {
 
         #if os(tvOS)
         reportPlaybackStateForIdleTimer(isPlaying)
+        #else
+        PlaybackSessionController.shared.applyIdleTimerSetting()
         #endif
     }
 
@@ -523,8 +506,6 @@ class NowPlayingManager: ObservableObject {
     
     // MARK: - Simplified SlimProto Integration
     func updateFromSlimProto(currentTime: Double, duration: Double = 0.0, isPlaying: Bool) {
-        // This replaces the complex ServerTimeSynchronizer integration
-
         // CRITICAL FIX: Reset lastKnownServerTime to 0 when playback stops (matches squeezelite behavior)
         // Too spammy - uncomment only for debugging SlimProto updates
         // os_log(.info, log: logger, "🔍 updateFromSlimProto called: time=%.2f, duration=%.2f, playing=%{public}s, lastKnown=%.2f",
@@ -555,10 +536,6 @@ class NowPlayingManager: ObservableObject {
         return currentTrackTitle
     }
     
-    func getCurrentArtist() -> String {
-        return currentArtist
-    }
-
     // MARK: - Lock Screen Integration
     func setSlimClient(_ slimClient: SlimProtoCoordinator) {
         self.slimClient = slimClient
@@ -577,7 +554,7 @@ class NowPlayingManager: ObservableObject {
 
         // Reset to defaults
         currentTrackTitle = "LyrPlay"
-        currentArtist = "Unknown Artist"
+        currentArtist = String(localized: "Unknown Artist")
         currentAlbum = "Lyrion Music Server"
         currentArtwork = nil
         currentArtworkItem = nil
@@ -600,66 +577,6 @@ class NowPlayingManager: ObservableObject {
         commandCenter.previousTrackCommand.isEnabled = enable
 
         os_log(.info, log: logger, "🎛️ Remote commands %{public}s", enable ? "enabled" : "disabled")
-    }
-
-    // MARK: - Playlist Position State (for CarPlay button states)
-    func updatePlaylistPosition(currentIndex: Int, totalTracks: Int) {
-        let commandCenter = MPRemoteCommandCenter.shared()
-
-        // Disable previous button if at first track
-        commandCenter.previousTrackCommand.isEnabled = (currentIndex > 0)
-
-        // Disable next button if at last track
-        commandCenter.nextTrackCommand.isEnabled = (currentIndex < totalTracks - 1)
-
-        os_log(.info, log: logger, "🎛️ Playlist position: %d/%d - Previous: %{public}s, Next: %{public}s",
-               currentIndex + 1, totalTracks,
-               commandCenter.previousTrackCommand.isEnabled ? "enabled" : "disabled",
-               commandCenter.nextTrackCommand.isEnabled ? "enabled" : "disabled")
-    }
-
-    // MARK: - Shuffle State Sync (for CarPlay shuffle button)
-
-    /// Updates MPRemoteCommandCenter with current shuffle state from LMS
-    /// Called after status queries to keep CarPlay shuffle button in sync
-    func updateShuffleState(shuffleMode: Int) {
-        // Map LMS shuffle mode to MPShuffleType
-        // LMS: 0 = off, 1 = shuffle songs, 2 = shuffle albums
-        let shuffleType: MPShuffleType
-        switch shuffleMode {
-        case 1:
-            shuffleType = .items  // Shuffle songs
-        case 2:
-            shuffleType = .collections  // Shuffle albums
-        default:
-            shuffleType = .off
-        }
-
-        DispatchQueue.main.async {
-            // Update CarPlay button visual state via MPRemoteCommandCenter
-            MPRemoteCommandCenter.shared().changeShuffleModeCommand.currentShuffleType = shuffleType
-
-            os_log(.info, log: self.logger, "🔀 Shuffle state synced: LMS mode %d → CarPlay button %{public}s",
-                   shuffleMode, shuffleType == .off ? "off" : (shuffleType == .items ? "songs" : "albums"))
-        }
-    }
-
-    
-    // MARK: - Track End Detection
-    // REMOVED: Server-time based track end detection (was causing duplicate STMd signals)
-    // Now using BASS_SYNC_END exclusively for reliable track end detection
-    
-    // MARK: - Debug Information
-    func getTimeSourceInfo() -> String {
-        let (currentTime, isPlaying, source) = getCurrentPlaybackInfo()
-        let serverStatus = "SimpleTimeTracker (SlimProto)"
-        
-        // Simplified debug info - only show key information
-        return """
-        Time: \(String(format: "%.1f", currentTime))s (\(source.description))
-        Playing: \(isPlaying ? "Yes" : "No")
-        Server: \(serverStatus)
-        """
     }
     
     // MARK: - Cleanup

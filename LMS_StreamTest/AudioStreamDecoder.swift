@@ -27,8 +27,10 @@ private func bassTrackBoundaryCallback(handle: HSYNC, channel: DWORD, data: DWOR
     guard let user = user else { return }
     let decoder = Unmanaged<AudioStreamDecoder>.fromOpaque(user).takeUnretainedValue()
 
+    // The stream and the sync this fired for go along: by the time main
+    // runs, the push stream may have been freed or replaced.
     DispatchQueue.main.async {
-        decoder.handleTrackBoundary()
+        decoder.handleTrackBoundary(channel: channel, sync: handle)
     }
 }
 
@@ -42,7 +44,7 @@ private func bassBufferEndCallback(handle: HSYNC, channel: DWORD, data: DWORD, u
     if data == 0 {
         os_log(.error, "⚠️ BUFFER STALLED - playback interrupted!")
         DispatchQueue.main.async {
-            decoder.handleBufferEnd()
+            decoder.handleBufferEnd(channel: channel, sync: handle)
         }
     } else {
         os_log(.info, "✅ Buffer resumed after stall")
@@ -132,6 +134,15 @@ class AudioStreamDecoder {
     /// been superseded and must exit without touching current-generation
     /// state. Guarded by stateLock.
     private var decodeGeneration: Int = 0
+
+    /// The network open blocking decodeQueue right now: its generation and the
+    /// token BASS_StreamCancel knows it by (BASS_StreamCreateURL's `user`,
+    /// which names the request even with no download callback). Guarded by
+    /// stateLock. bd 92bz.30
+    private var openInFlight: (generation: Int, token: UnsafeMutableRawPointer)?
+    /// Source of open tokens: never null, never reused, never dereferenced.
+    /// Guarded by stateLock.
+    private var lastOpenToken: UInt = 0
 
     /// Track total bytes decoded and pushed (for debugging)
     private var totalBytesPushed: UInt64 = 0
@@ -226,9 +237,6 @@ class AudioStreamDecoder {
     /// old track's position is reported until the boundary is crossed.
     private var previousTrackStartTimeOffset: Double = 0.0
 
-    /// Metadata for next track (applied at boundary)
-    private var nextTrackMetadata: TrackMetadata?
-
     /// Last time we logged "buffer empty" message (for rate limiting)
     private var lastBufferEmptyLogTime: Date = .distantPast
 
@@ -246,6 +254,12 @@ class AudioStreamDecoder {
     /// Pending track info for deferred start (when format mismatch during gapless transition)
     /// When next track has different sample rate/channels, we defer starting it until current track finishes
     private var pendingTrack: PendingTrackInfo? = nil
+    /// For tests: a track is waiting for the buffer to empty.
+    var hasDeferredTrack: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingTrack != nil
+    }
 
     /// Information about a track that's waiting to start (due to format mismatch)
     /// Stores decoder handle to keep HTTP connection alive and preserve position 0:00
@@ -426,14 +440,15 @@ class AudioStreamDecoder {
     /// Decoder loop checks this and discards data instead of pushing to BASS.
     /// Note: effect is delayed by the BASS push-queue depth (currently ~30s headroom
     /// for cellular resilience). Server-side skipAhead corrections will be slow to
-    /// take effect — this is the trade-off documented in the sync drift plan.
+    /// take effect.
     private var skipAheadBytesRemaining: Int = 0
 
-    // MARK: - PauseForInterval for sync correction (Fix 2 in sync drift plan)
+    // MARK: - PauseForInterval for sync correction
 
     /// Pending BASS_ChannelStart work item for sync-correction pauseForInterval.
     /// Cancelled when superseded by stop/flush/another pause/unpause/skipAhead/free.
     private var pendingResumeWorkItem: DispatchWorkItem?
+    var hasPendingResume: Bool { pendingResumeWorkItem != nil }
 
     /// Generation counter for pendingResumeWorkItem. Defends against BASS handle
     /// reuse: after BASS_StreamFree, the same DWORD value may be allocated to a
@@ -467,7 +482,7 @@ class AudioStreamDecoder {
     /// This delays BASS_ChannelPlay() until the target time while continuing to buffer audio
     /// data via BASS_StreamPutData(). This allows multiple players to start in sync.
     func startAtJiffies(_ targetJiffies: TimeInterval) {
-        os_log(.info, log: logger, "🎯 Scheduling synchronized start at jiffies: %.3f", targetJiffies)
+        os_log(.info, log: logger, "🎯 Scheduling synchronized start in %.0f ms", (targetJiffies - ProcessInfo.processInfo.systemUptime) * 1000)
 
         // Store target jiffies and set waiting flag
         syncStartJiffies = targetJiffies
@@ -505,7 +520,7 @@ class AudioStreamDecoder {
 
             // Check if we've reached the target time
             if currentJiffies >= targetJiffies {
-                os_log(.info, log: self.logger, "🎯 Target jiffies reached! Current: %.3f >= Target: %.3f", currentJiffies, targetJiffies)
+                os_log(.info, log: self.logger, "🎯 Target jiffies reached! (%.0f ms past the start time)", (currentJiffies - targetJiffies) * 1000)
                 os_log(.info, log: self.logger, "▶️ Starting synchronized playback NOW")
 
                 // Clear waiting flag and start playback
@@ -545,7 +560,7 @@ class AudioStreamDecoder {
         syncStartMonitorTimer = nil
     }
 
-    // MARK: - PauseForInterval for Multi-Room Audio (Fix 2 in sync drift plan)
+    // MARK: - PauseForInterval for Multi-Room Audio
 
     /// Pause the push stream for `duration` seconds, then resume.
     /// Server uses this (strm 'p' with non-zero interval) to slow down a player that's
@@ -604,6 +619,7 @@ class AudioStreamDecoder {
                 os_log(.info, log: self.logger, "⏸️→▶️ Resume skipped — generation mismatch (cancelled)")
                 return
             }
+            self.pendingResumeWorkItem = nil
             // Stream identity guard: BASS_StreamFree may have freed our handle and
             // BASS may have reused the DWORD for a new stream. Don't start the wrong stream.
             guard self.pushStream != 0, self.pushStream == myStream else {
@@ -874,7 +890,7 @@ class AudioStreamDecoder {
         // Decoder loop will continue buffering data via BASS_StreamPutData
         // Timer will call BASS_ChannelPlay when target jiffies is reached
         if isWaitingForUnpause {
-            os_log(.debug, log: logger, "🎯 Buffering for synchronized start (target: %.3f) - NOT starting playback yet", syncStartJiffies ?? 0)
+            os_log(.debug, log: logger, "🎯 Buffering for synchronized start (in %.0f ms) - NOT starting playback yet", ((syncStartJiffies ?? ProcessInfo.processInfo.systemUptime) - ProcessInfo.processInfo.systemUptime) * 1000)
             os_log(.debug, log: logger, "📊 Decoder will continue pushing data, playback will start at target time")
             return true  // Return success - we're ready, just waiting for sync time
         }
@@ -1034,17 +1050,6 @@ class AudioStreamDecoder {
         #endif
     }
 
-    /// Get current volume level
-    func getVolume() -> Float {
-        // While instant-muted the attribute reads 0; report the stored server
-        // volume so UI sync doesn't echo a transient 0 back to the server.
-        guard pushStream != 0, !outputMuted else { return currentVolume }
-
-        var volume: Float = 1.0
-        BASS_ChannelGetAttribute(pushStream, DWORD(BASS_ATTRIB_VOL), &volume)
-        return volume
-    }
-
     // MARK: - ReplayGain Support
 
     /// Apply replay gain from server STRM command
@@ -1071,22 +1076,6 @@ class AudioStreamDecoder {
         os_log(.info, log: logger, "🎚️ ReplayGain applied: %.4f", clampedGain)
     }
 
-    /// Apply stored volume and replay gain to current stream
-    /// Called after stream creation or when restoring from muted state
-    private func applyStoredGainSettings() {
-        guard pushStream != 0 else { return }
-
-        // Apply volume
-        BASS_ChannelSetAttribute(pushStream, DWORD(BASS_ATTRIB_VOL), currentVolume)
-
-        // Apply replay gain (only if not in silent recovery mode)
-        if !muteNextStream && currentReplayGain != 1.0 {
-            BASS_ChannelSetAttribute(pushStream, DWORD(BASS_ATTRIB_VOLDSP), currentReplayGain)
-        }
-
-        os_log(.info, log: logger, "🔊 Applied stored settings: volume=%.2f, replayGain=%.4f", currentVolume, currentReplayGain)
-    }
-
     // MARK: - Decoder Stream Management
 
     /// Start decoding from HTTP URL (like squeezelite's decoder thread)
@@ -1105,6 +1094,7 @@ class AudioStreamDecoder {
         decodeGeneration += 1
         let generation = decodeGeneration
         stateLock.unlock()
+        cancelSupersededOpen()
 
         // Store the track start time offset SYNCHRONOUSLY (pre-433.2.2 timing).
         // Position reporting (getCurrentPosition → STAT elapsed → server time →
@@ -1204,30 +1194,66 @@ class AudioStreamDecoder {
                    Int(BASS_GetConfig(0x10800)), Int(BASS_GetConfig(0x10801)))
         }
         let createError: Int32
+        var lostStreamToSupersededOpen = false
         decoderIsLocalFile = Self.localFilePath(url) != nil
         if let localPath = Self.localFilePath(url) {
             // A downloaded copy (offline playback): decode the file directly.
             decoderStream = BASS_StreamCreateFile(DWORD(BASS_FILE_NAME), localPath, 0, 0,
                                                   DWORD(BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT))
             createError = BASS_ErrorGetCode()
+            stateLock.lock()
+            supersededOpenEndedAt = nil  // only the network open right after it can have lost its stream
+            stateLock.unlock()
             if decoderStream != 0 && startTime > 0 {
                 BASS_ChannelSetPosition(decoderStream, BASS_ChannelSeconds2Bytes(decoderStream, startTime), DWORD(BASS_POS_BYTE))
             }
         } else {
+            let openBegan = ProcessInfo.processInfo.systemUptime
+            // Name the request, so a stop or a newer start can cancel it while
+            // it blocks here. Superseded before it got this far: don't send it.
+            stateLock.lock()
+            lastOpenToken += 1
+            let openToken = UnsafeMutableRawPointer(bitPattern: lastOpenToken)
+            let supersededBeforeOpen = (generation != decodeGeneration) || openToken == nil
+            if let openToken = openToken, !supersededBeforeOpen {
+                openInFlight = (generation, openToken)
+            }
+            let markEpoch = supersededMarkEpoch  // the connection this open's request goes out on
+            stateLock.unlock()
+            guard !supersededBeforeOpen else {
+                os_log(.info, log: logger, "⏭️ Superseded before the open - not requesting %{public}s", url.maskingURLCredentials)
+                return
+            }
             BASS_SetConfig(DWORD(BASS_CONFIG_NET_TIMEOUT) | DWORD(BASS_CONFIG_THREAD), 15000)
             decoderStream = BASS_StreamCreateURL(
                 urlCString,
                 0,
                 DWORD(BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT),
                 nil,
-                nil
+                openToken
             )
             createError = BASS_ErrorGetCode()  // read before the next BASS call overwrites it
             BASS_SetConfig(DWORD(BASS_CONFIG_NET_TIMEOUT) | DWORD(BASS_CONFIG_THREAD), 0)  // back to global
+            // This request was on the wire. Superseded meanwhile: the next
+            // open may get what this one left. Still current: it answers for
+            // any superseded one before it, once (bd 92bz.30).
+            stateLock.lock()
+            openInFlight = nil
+            if generation == decodeGeneration {
+                lostStreamToSupersededOpen = decoderStream == 0 && markEpoch == supersededMarkEpoch
+                    && Self.openLostStreamToSupersededOpen(
+                        error: createError, wasGaplessStart: isNewTrack,
+                        openBegan: openBegan, supersededOpenEnded: supersededOpenEndedAt)
+                supersededOpenEndedAt = nil
+            } else if markEpoch == supersededMarkEpoch {
+                supersededOpenEndedAt = ProcessInfo.processInfo.systemUptime
+            }  // else: it began on a connection that has dropped since
+            stateLock.unlock()
         }
 
         guard decoderStream != 0 else {
             let error = createError
+            let lostStream = lostStreamToSupersededOpen
             os_log(.error, log: logger, "❌ Decoder stream creation failed: %d", error)
             // BASS not initialized (a media services re-init failed, bd 27ye):
             // the track is fine, our output isn't. STMn would make LMS fail
@@ -1262,7 +1288,8 @@ class AudioStreamDecoder {
                     let stillCurrentOnMain = (generation == self.decodeGeneration)
                     self.stateLock.unlock()
                     guard stillCurrentOnMain else { return }
-                    self.delegate?.audioStreamDecoderDidFailToOpenStream(self, error: Int(error), wasGaplessStart: isNewTrack)
+                    self.delegate?.audioStreamDecoderDidFailToOpenStream(self, error: Int(error), wasGaplessStart: isNewTrack,
+                                                                         lostStreamToSupersededOpen: lostStream)
                 }
             }
             return
@@ -1311,13 +1338,29 @@ class AudioStreamDecoder {
 
                 // Store pending track info WITH live decoder
                 // CRITICAL: Don't close decoder! Keep HTTP connection open so we get track from 0:00
-                pendingTrack = PendingTrackInfo(
-                    url: url,
-                    format: format,
-                    decoderStream: decoderStream,  // Keep alive!
-                    sampleRate: actualSampleRate,
-                    channels: actualChannels
-                )
+                // Only while this start is still current: a stop that landed
+                // during the open has already cleared the pending track, and
+                // this one would play when the buffer next empties (bd 92bz.6).
+                stateLock.lock()
+                let stillCurrent = (generation == decodeGeneration)
+                if stillCurrent {
+                    pendingTrack = PendingTrackInfo(
+                        url: url,
+                        format: format,
+                        decoderStream: decoderStream,  // Keep alive!
+                        sampleRate: actualSampleRate,
+                        channels: actualChannels
+                    )
+                }
+                stateLock.unlock()
+                guard stillCurrent else {
+                    os_log(.info, log: logger, "⏭️ Deferred start superseded during stream creation — freeing")
+                    if BASS_StreamFree(decoderStream) == 0 {
+                        os_log(.error, log: logger, "❌ Freeing the superseded decoder stream failed: %d", BASS_ErrorGetCode())
+                    }
+                    decoderStream = 0
+                    return
+                }
 
                 // DON'T close decoder - we need to keep the HTTP connection alive
                 // If we close it, we lose the beginning of the track
@@ -1431,7 +1474,11 @@ class AudioStreamDecoder {
         statStreamConnected = false
         lastDecodeEndSeconds = nil
         abandonNetworkRequested = false
+        // supersededOpenEndedAt stays: a skip is strm q then strm s, the start
+        // for the s stops again first, and the open the q cancelled is back
+        // (and noted) before that second stop. Its 5 s window ends it.
         stateLock.unlock()
+        cancelSupersededOpen()
 
         // Clean up sync start monitoring
         if isWaitingForUnpause {
@@ -1564,6 +1611,83 @@ class AudioStreamDecoder {
         return isDecoding && generation == decodeGeneration
     }
 
+    /// Whether `generation` is still the current decode. A loop's end or
+    /// error is checked again with this on main, where a stop or a new start
+    /// queued ahead of the delivery has already run: reporting then would
+    /// send the old track's STMd or STMn for the new one (bd 92bz.6).
+    /// When the last network open that was superseded while in flight came
+    /// back (system uptime), until an open that is still current comes back.
+    /// LMS serves a player's stream to whichever /stream connection asks, in
+    /// the order the requests reach it (Slim/Web/HTTP.pm addStreamingResponse:
+    /// the request names the player, not the song): a superseded request that
+    /// reaches LMS after the next strm takes the start of the new song, and
+    /// the open for that strm gets what is left. cancelSupersededOpen() closes
+    /// the superseded connection at once, but a request already on the wire
+    /// can still be answered first. Guarded by stateLock. bd 92bz.30
+    private var supersededOpenEndedAt: TimeInterval?
+    /// Bumped when the connection to LMS drops (forgetSupersededOpen): the
+    /// mark belongs to one connection. Guarded by stateLock.
+    private var supersededMarkEpoch = 0
+
+    /// The connection to LMS dropped: an open after the reconnect is another
+    /// session's, not the one a superseded open could have taken a stream from.
+    /// Decoding goes on across a disconnect, so an open that began before it
+    /// may come back after it: it neither leaves the mark nor reads it
+    /// (supersededMarkEpoch).
+    func forgetSupersededOpen() {
+        stateLock.lock()
+        supersededOpenEndedAt = nil
+        supersededMarkEpoch += 1
+        stateLock.unlock()
+    }
+
+    /// Cancel the network open a generation bump just superseded, so its
+    /// socket closes now (squeezelite closes the stream socket on strm 'q',
+    /// slimproto.c:287-294 → stream.c stream_disconnect) and the start queued
+    /// behind it does not wait out the 15 s open timeout. Call right after
+    /// bumping decodeGeneration, outside stateLock. The cancelled open comes
+    /// back with BASS_ERROR_CANCEL and is dropped by its generation check
+    /// like any superseded open. BASS_StreamCancel only signals; it does not
+    /// wait. bd 92bz.30
+    private func cancelSupersededOpen() {
+        stateLock.lock()
+        var token: UnsafeMutableRawPointer?
+        if let open = openInFlight, open.generation != decodeGeneration { token = open.token }
+        stateLock.unlock()
+        guard let token = token else { return }
+        if BASS_StreamCancel(token) != 0 {
+            os_log(.default, log: logger, "✂️ Cancelled the superseded stream open")
+        } else {
+            // BASS_ERROR_HANDLE: no pending request has this token - the open
+            // came back in the meantime, or BASS had not registered it yet.
+            let error = BASS_ErrorGetCode()
+            os_log(.default, log: logger, "✂️ Superseded stream open was not pending (BASS error %d)", error)
+        }
+    }
+
+    /// An open for the current strm starting this long after a superseded one
+    /// came back may have lost the song's start to it.
+    static let supersededOpenWindow: TimeInterval = 5
+
+    /// Whether a failed open of the current strm is the mark of a superseded
+    /// request having taken the stream (bd 92bz.30), and not the song's fault:
+    /// the answer had no decodable start (BASS_ERROR_FILEFORM: an empty body,
+    /// or the song from somewhere in the middle), the open was not a gapless
+    /// next song (a skip or seek flushes; LMS streams the next song only
+    /// after our STMd), and it began right after a superseded open came back.
+    static func openLostStreamToSupersededOpen(error: Int32, wasGaplessStart: Bool,
+                                               openBegan: TimeInterval, supersededOpenEnded: TimeInterval?) -> Bool {
+        guard error == BASS_ERROR_FILEFORM, !wasGaplessStart, let ended = supersededOpenEnded else { return false }
+        let gap = openBegan - ended
+        return gap >= 0 && gap <= supersededOpenWindow
+    }
+
+    private func isCurrentGeneration(_ generation: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return generation == decodeGeneration
+    }
+
     /// Arm the drain→STMu latch (called from the loop's natural-completion exits).
     private func markDecodeCompletedNaturally() {
         stateLock.lock()
@@ -1679,6 +1803,7 @@ class AudioStreamDecoder {
                                 os_log(.info, log: self.logger, "🎵 Track decode COMPLETE (natural end) - notifying delegate")
                                 self.markDecodeCompletedNaturally()
                                 DispatchQueue.main.async {
+                                    guard self.isCurrentGeneration(generation) else { return }
                                     self.delegate?.audioStreamDecoderDidCompleteTrack(self)
                                 }
                             } else {
@@ -1700,6 +1825,7 @@ class AudioStreamDecoder {
                             os_log(.error, log: self.logger, "❌ Decoder timeout: 10s with no audio decoded - stream may be undecodable")
                             if !self.wasManuallyStopped() {
                                 DispatchQueue.main.async {
+                                    guard self.isCurrentGeneration(generation) else { return }
                                     self.delegate?.audioStreamDecoderDidEncounterError(self, error: -1)
                                 }
                             }
@@ -1716,6 +1842,7 @@ class AudioStreamDecoder {
                     // On error, notify delegate
                     if !self.wasManuallyStopped() {
                         DispatchQueue.main.async {
+                            guard self.isCurrentGeneration(generation) else { return }
                             self.delegate?.audioStreamDecoderDidEncounterError(self, error: Int(error))
                         }
                     }
@@ -1738,6 +1865,7 @@ class AudioStreamDecoder {
                             os_log(.info, log: self.logger, "🎵 Track decode COMPLETE (natural end) - notifying delegate")
                             self.markDecodeCompletedNaturally()
                             DispatchQueue.main.async {
+                                guard self.isCurrentGeneration(generation) else { return }
                                 self.delegate?.audioStreamDecoderDidCompleteTrack(self)
                             }
                         } else {
@@ -1751,6 +1879,7 @@ class AudioStreamDecoder {
                         os_log(.error, log: self.logger, "❌ Decoder timeout: 10s with no audio decoded - stream may be undecodable")
                         if !self.wasManuallyStopped() {
                             DispatchQueue.main.async {
+                                guard self.isCurrentGeneration(generation) else { return }
                                 self.delegate?.audioStreamDecoderDidEncounterError(self, error: -1)
                             }
                         }
@@ -2206,13 +2335,23 @@ class AudioStreamDecoder {
 
         // Free stream (automatically removes all syncs/DSP/FX per BASS documentation)
         if pushStream != 0 {
-            BASS_StreamFree(pushStream)
+            if BASS_StreamFree(pushStream) == 0 {
+                // The handle is dropped either way: nothing is left to resume.
+                os_log(.error, log: logger, "❌ BASS_StreamFree failed for the push stream: %d", BASS_ErrorGetCode())
+            }
             pushStream = 0
         }
 
         // Clear our local sync arrays (syncs already removed by BASS_StreamFree)
         trackBoundarySyncs.removeAll()
         stallSync = 0  // Reset STALL sync handle (already freed by BASS_StreamFree)
+        // No boundary is pending in a stream that is gone: left set, the
+        // next stream counts as "decoding ahead" until a boundary that
+        // never comes, and its decode end is held.
+        stateLock.lock()
+        trackBoundaryPosition = nil
+        pendingTrackBoundary = false
+        stateLock.unlock()
 
         os_log(.info, log: logger, "✅ Cleanup complete")
     }
@@ -2242,6 +2381,13 @@ class AudioStreamDecoder {
         decodeQueue.async {
             DispatchQueue.main.async(execute: work)
         }
+    }
+
+    /// For tests: returns once everything already queued on decodeQueue has
+    /// finished, without letting main run (what a decode sent to main then
+    /// stays queued there).
+    func waitForQueuedDecodeWork() {
+        decodeQueue.sync {}
     }
 
     /// Mark current buffer position as track boundary for gapless transition
@@ -2293,32 +2439,26 @@ class AudioStreamDecoder {
         }
     }
 
-    // MARK: - Buffer Monitoring
-
-    /// Monitor buffer level and request more data if needed
-    @discardableResult
-    func monitorBufferLevel() -> Int {
-        guard pushStream != 0 else { return 0 }
-
-        let buffered = Int(BASS_ChannelGetData(pushStream, nil, DWORD(BASS_DATA_AVAILABLE)))
-
-        // Calculate threshold (2 seconds of audio)
-        let threshold = sampleRate * channels * 4 * 2  // 4 bytes per float, 2 seconds
-
-        if buffered < threshold {
-            os_log(.debug, log: logger, "⚠️ Buffer low: %d bytes (threshold: %d)", buffered, threshold)
-            delegate?.audioStreamDecoderNeedsMoreData(self)
-        }
-
-        return buffered
-    }
-
     // MARK: - Track Boundary Handling
 
     /// Handle track boundary reached event (called from global callback)
-    func handleTrackBoundary() {
+    /// `channel` and `sync`: the stream and the boundary sync the callback
+    /// fired for. Queued on main, it can run after that stream was freed
+    /// (pushStream 0) or replaced: then it is not this stream's boundary,
+    /// and acting on it would read a dead handle, remove the new stream's
+    /// syncs and report a track start that did not happen.
+    func handleTrackBoundary(channel: DWORD, sync: HSYNC) {
+        guard pushStream != 0, channel == pushStream, trackBoundarySyncs.contains(sync) else {
+            os_log(.info, log: logger, "[BOUNDARY] Boundary callback for a push stream that was freed or replaced - ignored")
+            return
+        }
         // Get current playback position to verify timing
-        let playbackPos = BASS_ChannelGetPosition(pushStream, DWORD(BASS_POS_BYTE))
+        var playbackPos = BASS_ChannelGetPosition(pushStream, DWORD(BASS_POS_BYTE))
+        if playbackPos == QWORD.max {
+            // -1: no position (only used for the log lines below).
+            os_log(.error, log: logger, "[BOUNDARY] ❌ BASS_ChannelGetPosition failed: %d", BASS_ErrorGetCode())
+            playbackPos = 0
+        }
         let playbackSeconds = Double(playbackPos) / Double(sampleRate * channels * 4)
 
         os_log(.error, log: logger, "[BOUNDARY-DRIFT] 🎯🎯🎯 TRACK BOUNDARY REACHED - playback entered new track audio")
@@ -2347,7 +2487,6 @@ class AudioStreamDecoder {
                playbackBuffered / 1024, queuedAmount / 1024, totalBuffered / 1024)
 
         // CRITICAL: Remove all OLD boundary syncs that have now fired
-        // Only keep syncs for future boundaries (prevents stale callbacks)
         // Note: BASS_ChannelRemoveSync is safe to call even if sync already auto-removed
         let syncCount = trackBoundarySyncs.count
         for sync in trackBoundarySyncs {
@@ -2356,7 +2495,7 @@ class AudioStreamDecoder {
         trackBoundarySyncs.removeAll()
         os_log(.info, log: logger, "[BOUNDARY-DRIFT] 🧹 Cleared %d old boundary sync(s)", syncCount)
 
-        // trackStartPosition is already set to boundary position in startDecodingFromURL()
+        // trackStartPosition is already set to boundary position by the decode loop
         // Don't update it here - it's already correct!
         // The boundary position IS the track start position
 
@@ -2387,7 +2526,13 @@ class AudioStreamDecoder {
 
     /// Handle buffer end event (all audio has been played)
     /// This is where we start deferred tracks when format mismatch occurred
-    func handleBufferEnd() {
+    /// `channel` and `sync`: the stream and the stall sync the callback fired
+    /// for; a stall of a stream that was freed or replaced since is not this one's.
+    func handleBufferEnd(channel: DWORD, sync: HSYNC) {
+        guard pushStream != 0, channel == pushStream, sync == stallSync else {
+            os_log(.info, log: logger, "📊 Stall callback for a push stream that was freed or replaced - ignored")
+            return
+        }
         os_log(.info, log: logger, "🎵 Buffer end reached - checking for pending track")
 
         guard let pending = pendingTrack else {
@@ -2423,7 +2568,7 @@ class AudioStreamDecoder {
 
         os_log(.info, log: logger, "🎵 Starting deferred track due to format mismatch")
         os_log(.info, log: logger, "📊 Deferred track: %{public}s (format: %{public}s)",
-               pending.url, pending.format)
+               pending.url.maskingURLCredentials, pending.format)
 
         // Clear pending track first
         pendingTrack = nil
@@ -2497,6 +2642,7 @@ class AudioStreamDecoder {
         skippedSecondsThisTrack = 0
         stmlBaselineBytes = 0  // totalBytesPushed was just reset above
         stateLock.unlock()
+        cancelSupersededOpen()
 
         // Use the EXISTING decoder (already connected, at position 0:00!)
         // This preserves the HTTP connection so we get the track from the
@@ -2623,6 +2769,9 @@ class AudioStreamDecoder {
         }
     }
 
+    /// A push stream exists, in whatever state.
+    var hasStream: Bool { pushStream != 0 }
+
     /// Check if we have a valid push stream (playing OR paused)
     func hasValidStream() -> Bool {
         guard pushStream != 0 else { return false }
@@ -2653,9 +2802,6 @@ class AudioStreamDecoder {
 
 /// Delegate for AudioStreamDecoder events
 protocol AudioStreamDecoderDelegate: AnyObject {
-    /// Called when buffer level is low and more data is needed
-    func audioStreamDecoderNeedsMoreData(_ decoder: AudioStreamDecoder)
-
     /// Called when playback reaches a track boundary
     func audioStreamDecoderDidReachTrackBoundary(_ decoder: AudioStreamDecoder)
 
@@ -2682,13 +2828,16 @@ protocol AudioStreamDecoderDelegate: AnyObject {
     /// Called when BASS_StreamCreateURL fails, before any of the track reached
     /// the push stream. wasGaplessStart: the previous track's tail is still in
     /// the buffer and must keep playing (GH #102, bd LMS_StreamTest-eiwd).
-    func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool)
+    /// lostStreamToSupersededOpen: the song is not at fault, a superseded
+    /// request took its stream (openLostStreamToSupersededOpen, bd 92bz.30).
+    func audioStreamDecoderDidFailToOpenStream(_ decoder: AudioStreamDecoder, error: Int, wasGaplessStart: Bool,
+                                               lostStreamToSupersededOpen: Bool)
 
     /// Called when a deferred track (from format mismatch) starts playing
     /// This allows coordinator to send STMs notification to server
     func audioStreamDecoderDidStartDeferredTrack(_ decoder: AudioStreamDecoder)
 
-    /// Called when buffer reaches ready threshold (PHASE 7.7)
+    /// Called when buffer reaches ready threshold
     /// This allows coordinator to send STMl notification to server for sync readiness
     func audioStreamDecoderBufferReady(_ decoder: AudioStreamDecoder)
 
@@ -2703,12 +2852,4 @@ protocol AudioStreamDecoderDelegate: AnyObject {
     /// STMs at the right moment (and only if BASS actually plays — guards
     /// against the false-STMs case if BASS_ChannelPlay fails).
     func audioStreamDecoderDidStartPlayback(_ decoder: AudioStreamDecoder)
-}
-
-/// Track metadata for boundary updates
-struct TrackMetadata {
-    let title: String
-    let artist: String
-    let album: String
-    let duration: TimeInterval
 }

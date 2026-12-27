@@ -37,6 +37,7 @@ final class ResetClearsLoginTests: XCTestCase {
                 _ = KeychainManager.shared.delete(for: key)
             }
         }
+        settings.loadAtLaunch()   // the reset emptied the settings in memory: read the app's own back
         super.tearDown()
     }
 

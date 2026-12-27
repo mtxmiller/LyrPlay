@@ -21,6 +21,10 @@ final class ControlledPlayer: ObservableObject {
     @Published private(set) var isLoadingPlayers = false
     /// Last status of the selected other player.
     @Published private(set) var status: PlayerStatus?
+    /// The selected other player's queue as each successful status poll saw it
+    /// (Up Next follows it). Every poll, also an unchanged one: a listener that
+    /// was busy when the queue changed hears of it again with the next.
+    let queuePolled = PassthroughSubject<QueueStamp, Never>()
     @Published private(set) var artwork: UIImage?
     /// True when the last status poll failed (player gone or server down).
     @Published private(set) var statusFailed = false
@@ -29,6 +33,9 @@ final class ControlledPlayer: ObservableObject {
     private var pollTimer: Timer?
     private var pollInFlight = false
     private var artworkKey: String?
+    private var artworkTask: Task<Void, Never>?
+    /// Wait before a failed cover is asked for again. Internal for tests.
+    var artworkRetryDelay: UInt64 = 10_000_000_000
     private var commandGeneration = 0
 
     private let settings = SettingsManager.shared
@@ -43,6 +50,13 @@ final class ControlledPlayer: ObservableObject {
             selectedName = UserDefaults.standard.string(forKey: Self.selectedNameKey) ?? saved
             startPolling()
         }
+    }
+
+    /// For tests: controls `selectedID` without reading saved settings or
+    /// starting the poll timer.
+    init(testingSelectedID selectedID: String) {
+        self.selectedID = selectedID
+        self.selectedName = selectedID
     }
 
     var isRemote: Bool { selectedID != nil }
@@ -72,6 +86,7 @@ final class ControlledPlayer: ObservableObject {
         selectedID = choice.id
         selectedName = choice.name
         status = nil
+        artworkTask?.cancel()
         artwork = nil
         artworkKey = nil
         statusFailed = false
@@ -87,6 +102,7 @@ final class ControlledPlayer: ObservableObject {
         selectedID = nil
         selectedName = ""
         status = nil
+        artworkTask?.cancel()
         artwork = nil
         artworkKey = nil
         statusFailed = false
@@ -158,22 +174,32 @@ final class ControlledPlayer: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.pollInFlight = false
-                guard self.selectedID == selectedID else { return }
-                guard let result, !result.isEmpty else {
-                    self.statusFailed = true
-                    return
-                }
-                // A status that left before a command was sent can show the
-                // old state; skip it, the next poll has the new one.
-                guard generation == self.commandGeneration else { return }
-                self.statusFailed = false
-                self.apply(PlayerStatus.parse(result))
+                self.handlePollResult(result, for: selectedID, generation: generation)
             }
         }
     }
 
-    private func apply(_ new: PlayerStatus) {
-        status = new
+    /// Applies one poll reply. Internal for tests.
+    func handlePollResult(_ result: [String: Any]?, for selectedID: String, generation: Int) {
+        guard self.selectedID == selectedID else { return }
+        // Assign only on change: an equal value still publishes.
+        guard let result, !result.isEmpty else {
+            if !self.statusFailed { self.statusFailed = true }
+            return
+        }
+        // A status that left before a command was sent can show the
+        // old state; skip it, the next poll has the new one.
+        guard generation == self.commandGeneration else { return }
+        if self.statusFailed { self.statusFailed = false }
+        queuePolled.send(QueueStamp(playerID: selectedID, result: result))
+        self.apply(PlayerStatus.parse(result))
+    }
+
+    /// Internal for tests.
+    func apply(_ new: PlayerStatus) {
+        // Assigning an equal value still publishes and redraws every
+        // observing view once a second (bd 92bz.10).
+        if new != status { status = new }
         statusAt = Date()
         loadArtworkIfNeeded(for: new)
         // Keep Screen Awake follows the controlled player.
@@ -195,18 +221,20 @@ final class ControlledPlayer: ObservableObject {
         let key = url?.absoluteString
         guard key != artworkKey else { return }
         artworkKey = key
+        artworkTask?.cancel()
         guard let url else {
             artwork = nil
             return
         }
-        Task { [weak self] in
-            let request = CachedAsyncImage<EmptyView>.request(for: url)
-            let session = CachedAsyncImage<EmptyView>.session(for: url)
-            guard let (data, _) = try? await session.data(for: request),
-                  let image = UIImage(data: data) else { return }
-            await MainActor.run {
-                guard let self, self.artworkKey == key else { return }
-                self.artwork = image
+        artworkTask = Task { [weak self] in
+            for attempt in 1...3 {
+                let request = ArtworkRequest(url: url, timeout: 15)
+                let data = try? await request.session.data(for: request.request, delegate: request.redirectGuard).0
+                guard let self, !Task.isCancelled, self.artworkKey == key else { return }
+                // nil after a failure: the previous song's cover must not stay.
+                self.artwork = data.flatMap(UIImage.init(data:))
+                guard self.artwork == nil, attempt < 3 else { return }
+                guard (try? await Task.sleep(nanoseconds: self.artworkRetryDelay)) != nil else { return }
             }
         }
     }

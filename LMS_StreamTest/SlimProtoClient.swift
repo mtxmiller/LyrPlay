@@ -1,5 +1,4 @@
 // File: SlimProtoClient.swift
-// Fixed to properly identify as LyrPlay app instead of AppleCoreMedia
 import Foundation
 import AVFoundation
 import CocoaAsyncSocket
@@ -88,23 +87,6 @@ struct SlimProtoOfflineEvents {
 struct SlimProtoCommand {
     let type: String
     let payload: Data
-    
-    // Stream command details
-    var streamCommand: UInt8? {
-        guard type == "strm", payload.count >= 1 else { return nil }
-        return payload[0]
-    }
-    
-    var streamFormat: UInt8? {
-        guard type == "strm", payload.count >= 3 else { return nil }
-        return payload[2]
-    }
-    
-    var httpRequest: String? {
-        guard type == "strm", payload.count > 24 else { return nil }
-        let httpData = payload.subdata(in: 24..<payload.count)
-        return String(data: httpData, encoding: .utf8)
-    }
 }
 
 // MARK: - Framing
@@ -140,7 +122,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     private let logger = OSLog(subsystem: "com.lmsstream", category: "SlimProtoCore")
     
     // MARK: - Socket Management
-    private var socket: GCDAsyncSocket!
+    private(set) var socket: GCDAsyncSocket!   // read by tests; main thread only
     private var isConnected = false
     /// Track events held while disconnected. Main thread only.
     private var offlineEvents = SlimProtoOfflineEvents()
@@ -150,6 +132,28 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     /// Forget the track events held while offline. Main thread only.
     func discardHeldEvents() {
         _ = offlineEvents.take(afterReconnect: false)
+    }
+
+    /// Reset All Settings (bd 92bz.11): close the connection now, connected
+    /// or still connecting, with no SHUT and no position save. Nothing more
+    /// arrives from it: no command, no connect, no disconnect report (so
+    /// nothing arms a reconnect or a recovery). The next connect() starts on
+    /// a new socket. Main thread only.
+    func abandonConnection() {
+        let old: GCDAsyncSocket = socket
+        // No new callback after this line. One already running on the socket
+        // queue, and what it queues to main, sees that `old` is no longer
+        // the current socket and is dropped.
+        old.synchronouslySetDelegate(nil)
+        old.disconnect()
+        setupSocket()
+        isConnected = false
+        hasRequestedInitialStatus = false
+        socketConnectedAt = nil
+        socketStale = false
+        socketHost = ""   // no server until the next attempt (socketServer is nil)
+        discardHeldEvents()
+        os_log(.info, log: logger, "🔌 Connection abandoned - late commands from it are ignored")
     }
     
     // MARK: - Connection State
@@ -161,6 +165,15 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     // second connect() for the same server can leave a fresh socket alone.
     private var socketHost: String = ""
     private var socketPort: UInt16 = 0
+    /// The web side of that server, as Settings had it when the attempt started (bd 92bz.3).
+    private var socketWebPort = 0
+    private var socketWebUseHTTPS = false
+    /// The server the socket was opened to; nil before the first attempt.
+    var socketServer: ServerIdentityProbe.Target? {
+        guard !socketHost.isEmpty else { return nil }
+        return ServerIdentityProbe.Target(host: socketHost, webPort: socketWebPort,
+                                          slimProtoPort: Int(socketPort), webUseHTTPS: socketWebUseHTTPS)
+    }
     private var socketConnectedAt: Date?
     /// The network changed after this socket was opened; never keep it.
     private var socketStale = false
@@ -205,9 +218,6 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     // MARK: - Socket Setup
     private func setupSocket() {
         socket = GCDAsyncSocket(delegate: self, delegateQueue: DispatchQueue(label: "com.lmsstream.socket"))
-        #if DEBUG
-        os_log(.info, log: logger, "Socket initialized")
-        #endif
     }
     
     // MARK: - Connection Management
@@ -226,7 +236,10 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             return .noHost
         }
 
+        // The whole address: an edit of the web port or of http/https alone
+        // is another server address too (its identity is asked there).
         let sameServer = socketHost == host && socketPort == port
+            && socketWebPort == settings.activeServerWebPort && socketWebUseHTTPS == settings.activeServerWebUseHTTPS
         // Connected but not yet reported on main counts as connecting: didConnect is on its way.
         let connecting = !socket.isDisconnected && (!socket.isConnected || socketConnectedAt == nil)
         let connectedFor = socket.isConnected ? socketConnectedAt.map { Date().timeIntervalSince($0) } : nil
@@ -247,9 +260,28 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
                 self.attemptConnection()
             }
         } else {
+            if !socket.isDisconnected {
+                // Still connecting, to another address than the one asked for
+                // now: left alone it would connect later (a new attempt
+                // cannot start on a socket that is connecting).
+                abandonAttempt()
+            }
             attemptConnection()
         }
         return .started
+    }
+
+    /// Drops a connection attempt that is under way, with no report (it
+    /// never connected). Main thread only.
+    private func abandonAttempt() {
+        let old: GCDAsyncSocket = socket
+        old.synchronouslySetDelegate(nil)
+        old.disconnect()
+        setupSocket()
+        socketConnectedAt = nil
+        socketStale = false
+        socketHost = ""
+        os_log(.info, log: logger, "🔌 Connection attempt abandoned")
     }
     
     /// The network path changed: the next connect() replaces the socket even if it
@@ -286,6 +318,8 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             // connecting), the in-flight socket keeps its own server's label.
             socketHost = host
             socketPort = port
+            socketWebPort = settings.activeServerWebPort
+            socketWebUseHTTPS = settings.activeServerWebUseHTTPS
             socketConnectedAt = nil
             socketStale = false
         } catch {
@@ -296,6 +330,8 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
     func disconnect() {
         if socket.isConnected {
             socket.disconnect()
+        } else if !socket.isDisconnected {
+            abandonAttempt()   // it would connect while the caller waits
         }
         isConnected = false
         hasRequestedInitialStatus = false
@@ -340,8 +376,9 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         os_log(.info, log: logger, "✅ Connected to LMS at %{public}s:%d", host, port)
 
         // Arm the first header read now; the server answers the HELO right away.
-        socket.readData(toLength: 2, withTimeout: 30, tag: 0)
-        os_log(.info, log: logger, "Read data initiated after connect - expecting 2-byte length header")
+        // (All I/O in these callbacks is on `sock`, the socket they are for:
+        // `self.socket` belongs to main and may already be a newer one.)
+        sock.readData(toLength: 2, withTimeout: 30, tag: 0)
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -392,8 +429,9 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            // A stale socket's late disconnect must not touch the new one's events.
-            if sock === self.socket { self.offlineEvents.connectionLost() }
+            // An abandoned socket ended on purpose: nothing to report.
+            guard sock === self.socket else { return }
+            self.offlineEvents.connectionLost()
             self.isConnected = false
             self.hasRequestedInitialStatus = false
             self.delegate?.slimProtoDidDisconnect(error: err)
@@ -405,7 +443,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             // Read 2-byte length header
             guard data.count >= 2 else {
                 os_log(.error, log: logger, "Length header too short: %d bytes", data.count)
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
                 return
             }
             
@@ -414,23 +452,23 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
 
             switch SlimProtoFraming.action(forHeader: data) {
             case .readMessage(let length):
-                socket.readData(toLength: UInt(length), withTimeout: 30, tag: 1)
+                sock.readData(toLength: UInt(length), withTimeout: 30, tag: 1)
             case .discardPayload(let length):
                 // The oversized frame's payload is still in the TCP stream —
                 // it must be consumed before the next header read, or every
                 // subsequent "header" is actually message body (permanent desync).
                 os_log(.error, log: logger, "Invalid message length: %d — discarding payload to stay frame-aligned", length)
-                socket.readData(toLength: UInt(length), withTimeout: 30, tag: 2)
+                sock.readData(toLength: UInt(length), withTimeout: 30, tag: 2)
             case .readNextHeader:
                 os_log(.error, log: logger, "Zero message length")
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
             }
 
         } else if tag == 1 {
             // Read complete message
             guard data.count >= 4 else {
                 os_log(.error, log: logger, "Message too short: %d bytes", data.count)
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
                 return
             }
             
@@ -439,7 +477,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             
             guard let commandString = String(data: commandData, encoding: .ascii) else {
                 os_log(.error, log: logger, "Failed to decode command")
-                socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+                sock.readData(toLength: 2, withTimeout: 30, tag: 0)
                 return
             }
             
@@ -452,26 +490,29 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
             // Command processing runs on main (single-threaded control plane).
             // Main-queue FIFO preserves server command order.
             DispatchQueue.main.async { [weak self] in
-                if sock === self?.socket { self?.offlineEvents.serverFrameArrived() }
-                self?.delegate?.slimProtoDidReceiveCommand(command)
+                // Received before the session was ended (Reset All Settings):
+                // a late strm or serv must not act on the new state.
+                guard let self = self, sock === self.socket else { return }
+                self.offlineEvents.serverFrameArrived()
+                self.delegate?.slimProtoDidReceiveCommand(command)
             }
 
             // Continue reading
-            socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+            sock.readData(toLength: 2, withTimeout: 30, tag: 0)
 
         } else if tag == 2 {
             // Discarded payload of an invalid-length frame — stream is
             // frame-aligned again, resume header reads.
-            socket.readData(toLength: 2, withTimeout: 30, tag: 0)
+            sock.readData(toLength: 2, withTimeout: 30, tag: 0)
         }
     }
     
-    // MARK: - FIXED: Protocol Messages with proper device identification
+    // MARK: - Protocol Messages with proper device identification
     private func sendHelo(reconnect: SlimProtoHeloReconnect) {
         os_log(.info, log: logger, "Sending HELO message as LyrPlay for iOS (reconnect: %{public}s, bytes: %llu)",
                reconnect.isReconnect ? "YES" : "NO", reconnect.bytesReceived)
 
-        // Device ID 12 = squeezelite — well-recognized by LMS. Prevents the
+        // Device ID 12 = squeezeplay — well-recognized by LMS. Prevents the
         // "AppleCoreMedia" identification issue.
         let deviceID: UInt8 = 12
         let revision: UInt8 = 0   // Standard revision
@@ -484,7 +525,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
 
         var helloData = Data()
 
-        // Device ID (1 byte) - 12 = squeezelite
+        // Device ID (1 byte) - 12 = squeezeplay
         helloData.append(deviceID)
 
         // Revision (1 byte)
@@ -548,6 +589,55 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         return UInt32(truncatingIfNeeded: Int64(uptimeSeconds * 1000))
     }
 
+    /// Milliseconds from `now` until `target`, both wrapping 32-bit jiffies.
+    /// Negative when the target has passed. Correct across the 2^32 wrap.
+    static func jiffiesUntil(_ target: UInt32, now: UInt32) -> Int32 {
+        return Int32(bitPattern: target &- now)
+    }
+
+    /// Converts a strm 'u' start-at time (wrapping 32-bit jiffies) into a
+    /// deadline on the unwrapped `systemUptime` clock, in seconds. LMS sends the
+    /// target in the same wrapped clock as our STAT jiffies, so comparing it
+    /// with raw uptime made every target look overdue past ~49.7 days of
+    /// uptime (bd LMS_StreamTest-92bz.7). A passed target gives a deadline in
+    /// the past. No upper limit here: LMS start delays are server and player
+    /// prefs and can legitimately exceed 10 s (StreamingController _syncStart).
+    static func syncStartDeadline(targetJiffies: UInt32, uptimeSeconds: TimeInterval) -> TimeInterval {
+        let nowMs = Int64(uptimeSeconds * 1000)
+        let waitMs = jiffiesUntil(targetJiffies, now: UInt32(truncatingIfNeeded: nowMs))
+        return TimeInterval(nowMs + Int64(waitMs)) / 1000.0
+    }
+
+    /// Uptime the app's jiffies clock counts from: 1 s before the app first
+    /// reads it, captured once per process (the helpers below take the base
+    /// before they read "now", so the first value is never under 1000). Jiffies sent to LMS are time since
+    /// this in-app event, never raw system uptime: Apple's boot-time API rule
+    /// (35F9.1) forbids sending uptime off the device (bd LMS_StreamTest-92bz.12).
+    /// LMS only needs a steady millisecond counter and re-estimates its epoch
+    /// on every HELO (Slimproto.pm, Player.pm trackJiffiesEpoch). The 1 s head
+    /// start keeps the first values away from 0, which in a strm 'u' means
+    /// "unpause now".
+    static let jiffiesBaseUptime: TimeInterval = ProcessInfo.processInfo.systemUptime - 1.0
+
+    /// The jiffies sent in STAT: milliseconds since `jiffiesBaseUptime`,
+    /// wrapping at 32 bits. Same `systemUptime` clock as before, so it still
+    /// stops while the device sleeps.
+    static func appJiffies(uptimeSeconds: TimeInterval? = nil,
+                           baseUptime: TimeInterval = jiffiesBaseUptime) -> UInt32 {
+        // "now" is read here, after the caller evaluated the base.
+        let now = uptimeSeconds ?? ProcessInfo.processInfo.systemUptime
+        return jiffies(uptimeSeconds: now - baseUptime)
+    }
+
+    /// Converts a strm 'u' start-at time, given in the `appJiffies` clock, into
+    /// a deadline on the `systemUptime` clock (seconds) for the start timers.
+    static func appSyncStartDeadline(targetJiffies: UInt32,
+                                     uptimeSeconds: TimeInterval? = nil,
+                                     baseUptime: TimeInterval = jiffiesBaseUptime) -> TimeInterval {
+        let now = uptimeSeconds ?? ProcessInfo.processInfo.systemUptime
+        return baseUptime + syncStartDeadline(targetJiffies: targetJiffies, uptimeSeconds: now - baseUptime)
+    }
+
     func sendStatus(_ code: String, serverTimestamp: UInt32 = 0) {
         guard isConnected else {
             if offlineEvents.hold(code) {
@@ -561,6 +651,29 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // Too spammy - uncomment only for debugging STAT sends
         // os_log(.debug, log: logger, "Sending STAT: %{public}s", code)
 
+        let statusData = statusPayload(code, serverTimestamp: serverTimestamp)
+
+        // Create and send the message
+        let command = "STAT".data(using: .ascii)!
+        let length = UInt32(statusData.count).bigEndian
+        let lengthData = withUnsafeBytes(of: length) { Data($0) }
+
+        var fullMessage = Data()
+        fullMessage.append(command)
+        fullMessage.append(lengthData)
+        fullMessage.append(statusData)
+
+        // Too spammy - uncomment only for debugging STAT packets
+        // os_log(.debug, log: logger, "STAT packet: %{public}s", fullMessage.map { String(format: "%02X", $0) }.joined(separator: " "))
+
+        socket.write(fullMessage, withTimeout: 30, tag: 2)
+        offlineEvents.sent(code)
+    }
+
+    /// The STAT body `sendStatus` sends. The clock parameters are for tests.
+    func statusPayload(_ code: String, serverTimestamp: UInt32 = 0,
+                       uptimeSeconds: TimeInterval? = nil,
+                       baseUptime: TimeInterval = SlimProtoClient.jiffiesBaseUptime) -> Data {
         var statusData = Data()
         
         // Event code (4 bytes, space-padded)
@@ -621,11 +734,11 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // Signal strength (2 bytes)
         statusData.append(Data([0xFF, 0xFF])) // Like C reference: 0xffff
         
-        // Jiffies (4 bytes) - CRITICAL: Must use system uptime, NOT Unix epoch time
+        // Jiffies (4 bytes) - CRITICAL: a steady millisecond counter, NOT Unix epoch time
         // Server calculates player's jiffies epoch based on this value
         // Using wrong time source causes synchronized start to target far future
-        // squeezelite: gettime_ms() = system uptime in milliseconds
-        let jiffies = SlimProtoClient.jiffies(uptimeSeconds: ProcessInfo.processInfo.systemUptime)
+        // Time since an in-app event, not raw uptime (see jiffiesBaseUptime)
+        let jiffies = SlimProtoClient.appJiffies(uptimeSeconds: uptimeSeconds, baseUptime: baseUptime)
         statusData.append(Data([
             UInt8((jiffies >> 24) & 0xff),
             UInt8((jiffies >> 16) & 0xff),
@@ -662,7 +775,7 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         // sample_rate). Without this, BASS_ChannelGetPosition reports samples consumed
         // by the BASS mixer — the iOS HAL ring buffer that sits between BASS and the
         // speaker is invisible, so STAT elapsed_ms is consistently ahead of where
-        // audio has actually been heard. Fixes Bug 4 in the sync drift plan.
+        // audio has actually been heard.
         let position: Double
         if let commandHandler = commandHandler {
             position = commandHandler.getCurrentAudioTime()
@@ -708,29 +821,10 @@ class SlimProtoClient: NSObject, GCDAsyncSocketDelegate {
         
         // Error code (2 bytes)
         statusData.append(Data([0x00, 0x00]))
-        
-        // Create and send the message
-        let command = "STAT".data(using: .ascii)!
-        let length = UInt32(statusData.count).bigEndian
-        let lengthData = withUnsafeBytes(of: length) { Data($0) }
-        
-        var fullMessage = Data()
-        fullMessage.append(command)
-        fullMessage.append(lengthData)
-        fullMessage.append(statusData)
 
-        // Too spammy - uncomment only for debugging STAT packets
-        // os_log(.debug, log: logger, "STAT packet: %{public}s", fullMessage.map { String(format: "%02X", $0) }.joined(separator: " "))
-
-        socket.write(fullMessage, withTimeout: 30, tag: 2)
-        offlineEvents.sent(code)
+        return statusData
     }
 
-    // MARK: - Public Interface
-    var connectionState: String {
-        return isConnected ? "Connected" : "Disconnected"
-    }
-    
     // MARK: - Raw Message Sending (for SETD responses)
     func sendRawMessage(_ message: Data) {
         guard isConnected else {

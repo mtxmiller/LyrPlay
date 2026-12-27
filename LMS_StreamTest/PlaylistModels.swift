@@ -1,7 +1,6 @@
 // File: PlaylistModels.swift
 // Data models for CarPlay + tvOS playlist, library, and Up Next functionality.
 import Foundation
-import Combine
 import UIKit
 import os.log
 
@@ -34,6 +33,7 @@ struct Playlist: Identifiable, Codable {
         var tempOriginalNumericId: Int?
         if let idString = try? container.decode(String.self, forKey: .id) {
             id = idString
+            tempOriginalNumericId = Int(idString)
         } else if let idInt = try? container.decode(Int.self, forKey: .id) {
             id = String(idInt)
             tempOriginalNumericId = idInt  // Preserve original numeric ID
@@ -41,7 +41,7 @@ struct Playlist: Identifiable, Codable {
             id = UUID().uuidString
         }
 
-        name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Unknown Playlist"
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? String(localized: "Unknown Playlist")
         trackCount = try container.decodeIfPresent(Int.self, forKey: .trackCount)
         duration = try container.decodeIfPresent(Double.self, forKey: .duration)
         url = try container.decodeIfPresent(String.self, forKey: .url)
@@ -70,7 +70,7 @@ struct Playlist: Identifiable, Codable {
     }
 }
 
-struct PlaylistTrack: Identifiable, Codable {
+struct PlaylistTrack: Identifiable, Codable, Equatable {
     let id: String
     let title: String
     let artist: String?
@@ -115,7 +115,7 @@ struct PlaylistTrack: Identifiable, Codable {
             id = UUID().uuidString
         }
 
-        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "Unknown Track"
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? String(localized: "Unknown Track")
         artist = try container.decodeIfPresent(String.self, forKey: .artist)
         album = try container.decodeIfPresent(String.self, forKey: .album)
 
@@ -232,40 +232,6 @@ extension Playlist {
             }
         }
     }
-}
-
-// MARK: - Up Next Queue Model
-
-@MainActor
-class UpNextQueue: ObservableObject {
-    @Published var currentTrack: PlaylistTrack?
-    @Published var upcomingTracks: [PlaylistTrack] = []
-    @Published var previousTracks: [PlaylistTrack] = []
-    @Published var currentIndex: Int = 0
-    @Published var totalCount: Int = 0
-    @Published var playlistName: String?
-    @Published var isPlaying: Bool = false
-    @Published var currentDuration: Double = 0.0
-    @Published var currentTime: Double = 0.0
-    
-    var hasUpcoming: Bool { currentIndex < totalCount - 1 }
-    var hasPrevious: Bool { currentIndex > 0 }
-    var isEmpty: Bool { totalCount == 0 }
-    
-    // Computed properties for UI display
-    var currentTrackDisplay: String {
-        guard let track = currentTrack else { return "No Track Playing" }
-        if let artist = track.artist {
-            return "\(track.title) - \(artist)"
-        }
-        return track.title
-    }
-    
-    var upcomingTracksDisplay: String {
-        let count = upcomingTracks.count
-        return count > 0 ? "\(count) upcoming" : "No upcoming tracks"
-    }
-    
 }
 
 // MARK: - Artist Data Model
@@ -385,7 +351,7 @@ extension Album {
 /// `parseLoop` RETAINS folder items and flags them via `isFolder`; each consumer
 /// decides what to do with them. CarPlay and the tvOS Library favorites shelf
 /// drill into folders (`FavoritesFolderView`, `5bs`); surfaces that can't drill
-/// (the Radios shelf, the unreferenced flat FavoritesView) `.filter { !$0.isFolder }`.
+/// (the Radios shelf) `.filter { !$0.isFolder }`.
 struct FavoriteItem: Identifiable {
     let id: String
     let name: String
@@ -440,7 +406,7 @@ extension FavoriteItem {
             // LMS uses `name` for favorites items but `title` is a documented fallback.
             let name = (itemData["name"] as? String)
                 ?? (itemData["title"] as? String)
-                ?? "Unknown"
+                ?? String(localized: "Unknown", comment: "A favorite without a name")
 
             // Artwork can arrive under any of these keys depending on item source.
             // Material's lmsList similarly probes image / cover / icon.
@@ -905,11 +871,8 @@ struct JiveItem: Identifiable {
     /// Used by `hasLeafHint` as a corroborating play signal.
     let style: String?
     /// Item-root `presetParams` — the server's "this item can be assigned to a
-    /// numeric preset" bag. Its presence (specifically `favorites_url` +
-    /// `favorites_type:audio`) is a strong leaf-playable signal: only items
-    /// the server considers streamable favorites carry it. Verified live on
-    /// Bandcamp Weekly tracks (goAction:"playControl") and Bandcamp Daily
-    /// tracks (goAction:"play"). Used by `hasLeafHint`.
+    /// numeric preset" bag. Songs, stations and playable containers carry it.
+    /// Used by `hasLeafHint` together with `goAction`.
     let presetParams: [String: Any]?
 
     /// The action name fired on Select/OK — `goAction`, default "go".
@@ -938,9 +901,10 @@ struct JiveItem: Identifiable {
         if let t = type, t == "audio" || t == "track" { return true }
         // Bandcamp Weekly pattern: leaf tracks have goAction:"playControl"
         // (which resolves to a browse cmd, no other leaf hints) but DO carry
-        // presetParams with a streamable favorites_url. That's the server's
-        // "this is a playable favorite" tell.
-        if let preset = presetParams, preset["favorites_url"] != nil { return true }
+        // presetParams with a streamable favorites_url. Playable albums and
+        // playlists carry one too; LMS sets a goAction only on what plays when
+        // touched (XMLBrowser.pm touchToPlay).
+        if goAction != nil, presetParams?["favorites_url"] != nil { return true }
         return false
     }
 
@@ -1103,7 +1067,7 @@ enum LibraryShelf: String, CaseIterable, Identifiable {
 
     /// Localized title shown in the Settings toggle AND as the shelf header on
     /// Library. `titleEN` is the String Catalog key; on a build with no
-    /// matching catalog (the iOS target ships none) `String(localized:)`
+    /// matching catalog (iOS has no use for these) `String(localized:)`
     /// returns the key unchanged — so this stays safe for shared callers.
     var title: String { String(localized: String.LocalizationValue(titleEN)) }
 
@@ -1210,3 +1174,32 @@ extension Genre {
     }
 }
 
+// MARK: - Playing a saved playlist from one of its songs
+
+extension SlimProtoCoordinator {
+    /// Replaces `player`'s queue with a saved playlist and starts at `index`
+    /// of the whole playlist. (`playlistcontrol` leaves out what the player's
+    /// virtual library hides, which moves every later song.)
+    ///
+    /// With shuffle on, `loadtracks` starts at that place of the shuffled
+    /// queue: some other song. LMS's own menus load the list with a command
+    /// that starts the chosen song and shuffles the rest. It takes LMS several
+    /// times as long, and the queue has no playlist name, so only then.
+    ///
+    /// The completion gets the load's answer, empty if it failed.
+    func playSavedPlaylist(id: String, at index: Int, player: String, completion: @escaping ([String: Any]) -> Void = { _ in }) {
+        let server = SettingsManager.shared.serverToken
+        func command(_ words: [Any]) -> [String: Any] {
+            ["id": 1, "method": "slim.request", "params": [player, words]]
+        }
+        sendJSONRPCCommandDirect(command(["playlist", "shuffle", "?"])) { [weak self] response in
+            // The id means another playlist on another server.
+            guard let self = self, server == SettingsManager.shared.serverToken else { return completion([:]) }
+            let shuffle = (response["result"] as? [String: Any])?["_shuffle"].map { "\($0)" } ?? "0"
+            let load: [Any] = shuffle == "0"
+                ? ["playlist", "loadtracks", "playlist.id=\(id)", "", "", index]
+                : ["browselibrary", "playlist", "playall", "mode:playlistTracks", "playlist_id:\(id)", "library_id:-1", "playIndex:\(index)"]
+            _ = self.sendJSONRPCCommandDirect(command(load), timeout: 30, completion: completion)
+        }
+    }
+}

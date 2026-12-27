@@ -1,15 +1,12 @@
-// File: SettingsViews.swift
 import SwiftUI
 import os.log
 import OSLog
 import WebKit
-import UniformTypeIdentifiers
-import StoreKit
 
 
 // MARK: - Main Settings View
 struct SettingsView: View {
-    @State private var offlineStorageText = "None"
+    @State private var offlineStorageText = String(localized: "None", comment: "Storage used: nothing saved")
     @StateObject private var settings = SettingsManager.shared
     @ObservedObject private var audioPlayer = AudioManager.shared.audioPlayer
     @EnvironmentObject private var coordinator: SlimProtoCoordinator
@@ -25,7 +22,7 @@ struct SettingsView: View {
     @State private var downloadStatus: OfflineDownloadStatus?
     @State private var savedMusicOffer: SlimProtoCoordinator.SavedMusicOffer?
     @State private var connectionStateText = ""
-    @State private var playbackSource: String?   // "streaming" / "playing saved copy" while audio plays
+    @State private var playbackSource: String?   // "streaming" / "playing saved copy" while audio plays, translated
     private let connectionPoll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     // Server-side Fixed Output + ReplayGain prefs (bd x19i)
@@ -35,13 +32,17 @@ struct SettingsView: View {
     )
 
     // Diagnostic log export (bd 34l field debugging)
-    @State private var diagnosticLogStatus: String? = nil
+    @State private var diagnosticLogStatus: LocalizedStringKey? = nil
 
     // App Icon state
     @ObservedObject private var purchaseManager = PurchaseManager.shared
     @ObservedObject private var appIconManager = AppIconManager.shared
     @State private var showingPurchaseError = false
     @State private var purchaseErrorMessage = ""
+    @State private var isRestoringPurchases = false
+    @State private var showRestoreAlert = false
+    @State private var restoreAlertTitle = ""
+    @State private var restoreAlertMessage = ""
     private var appVersionDisplay: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
@@ -87,10 +88,11 @@ struct SettingsView: View {
                 crumbs += "\n--- This launch: state changes ---\n" + current
             }
             guard !lines.isEmpty else {
-                return "No LyrPlay log entries found in the last 30 minutes of this app session." + crumbs
+                return ("No LyrPlay log entries found in the last 30 minutes of this app session." + crumbs).scrubbingCredentials
             }
             let header = "LyrPlay diagnostic log — \(appDiagnosticVersion()) — exported \(Date())\n"
-            return header + lines.joined(separator: "\n") + crumbs
+            // bd 92bz.2: this text gets posted on GitHub; take logins out whatever the log lines did.
+            return (header + lines.joined(separator: "\n") + crumbs).scrubbingCredentials
         } catch {
             return "Log collection failed: \(error.localizedDescription)"
         }
@@ -144,7 +146,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Playback")
                 } footer: {
-                    Text("Resume restores your place after 45+ seconds in the background. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
+                    Text("Resume on App Open returns the player to your place when you open the app after it lost its connection to the server. Volume Buttons (experimental) sends the phone's buttons to the selected player when it isn't this device; fixed-volume players are skipped.")
                 }
 
                 offlineSection
@@ -182,14 +184,11 @@ struct SettingsView: View {
                     }
                     .disabled(diagnosticLogStatus == "Collecting…")
 
-                    Button("Restore Purchases") {
-                        Task {
-                            await purchaseManager.restorePurchases()
-                        }
-                    }
+                    Button(isRestoringPurchases ? "Restoring…" : "Restore Purchases", action: restorePurchases)
+                        .disabled(isRestoringPurchases)
 
                     NavigationLink(destination: AdvancedConfigView()) {
-                        valueRow("Advanced", "Ports, Timeouts")
+                        valueRow("Advanced", String(localized: "Ports, Timeouts"))
                     }
                 } header: {
                     Text("About")
@@ -235,10 +234,18 @@ struct SettingsView: View {
         .alert("Reset All Settings?", isPresented: $showingResetAlert) {
             Button("Cancel", role: .cancel) { }
             Button("Reset", role: .destructive) {
+                // End the session before the settings go: playback stops,
+                // the connection closes without saving a position, the saved
+                // copies are removed, and late replies from the old server
+                // write nothing (bd 92bz.11). Then this screen closes.
+                coordinator.endSessionForReset()
                 settings.resetConfiguration()
+                coordinator.savedMusicSettingChanged()
+                PlaybackSessionController.shared.applyIdleTimerSetting()
+                presentationMode.wrappedValue.dismiss()
             }
         } message: {
-            Text("This will reset all settings to defaults and mark the app as unconfigured. You'll need to go through setup again.")
+            Text("This will reset all settings to defaults, remove music saved for offline, and mark the app as unconfigured. You'll need to go through setup again.")
         }
         .alert("Clear Material Cache?", isPresented: $showingCacheClearAlert) {
             Button("Cancel", role: .cancel) { }
@@ -253,13 +260,39 @@ struct SettingsView: View {
         } message: {
             Text(purchaseErrorMessage)
         }
+        .alert(restoreAlertTitle, isPresented: $showRestoreAlert) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(restoreAlertMessage)
+        }
+    }
+
+    private func restorePurchases() {
+        isRestoringPurchases = true
+        Task {
+            defer { isRestoringPurchases = false }
+            switch await purchaseManager.restorePurchases() {
+            case .restored:
+                restoreAlertTitle = String(localized: "Restore Complete")
+                restoreAlertMessage = String(localized: "Your previous purchases have been restored.")
+            case .nothingToRestore:
+                restoreAlertTitle = String(localized: "Nothing to Restore")
+                restoreAlertMessage = String(localized: "No purchases were found for this Apple Account.")
+            case .failed(let error):
+                restoreAlertTitle = String(localized: "Restore Failed")
+                restoreAlertMessage = error.localizedDescription
+            case .cancelled:
+                return
+            }
+            showRestoreAlert = true
+        }
     }
 
     // MARK: - Status Card
 
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(settings.playerName.isEmpty ? "Player name not set" : settings.playerName)
+            Text(settings.playerName.isEmpty ? String(localized: "Player name not set") : settings.playerName)
             HStack(spacing: 6) {
                 Circle()
                     .fill(statusColor)
@@ -267,7 +300,7 @@ struct SettingsView: View {
                 Text(statusText)
                     .foregroundColor(statusColor)
                 if offlineStatus == nil {
-                    Text("· \(settings.activeServerHost.isEmpty ? "No server set" : settings.activeServerHost)")
+                    Text(verbatim: "· \(settings.activeServerHost.isEmpty ? String(localized: "No server set") : settings.activeServerHost)")
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
@@ -286,16 +319,21 @@ struct SettingsView: View {
     private var statusText: String {
         if let offline = offlineStatus {
             // The server can't be reached, but the downloaded copies keep the music going.
-            let left = offline.minutesLeft < 1 ? "under 1 min left" : "\(offline.minutesLeft) min left"
-            return "Offline · \(offline.isPaused ? "paused" : "playing saved music") · \(left)"
+            let left = offline.minutesLeft < 1 ? String(localized: "under 1 min left") : String(localized: "\(offline.minutesLeft) min left")
+            let state = offline.isPaused ? String(localized: "Offline · paused") : String(localized: "Offline · playing saved music")
+            return "\(state) · \(left)"
         }
         if isConnectedNow {
-            let server = settings.currentActiveServer == .backup ? "Connected to backup" : "Connected"
+            let server = settings.currentActiveServer == .backup ? String(localized: "Connected to backup") : String(localized: "Connected")
             // Online, a song can come from its saved copy instead of the stream (bd 5syr).
             return playbackSource.map { "\(server) · \($0)" } ?? server
         }
         switch connectionStateText {
-        case "Connecting", "Reconnecting": return "\(connectionStateText)…"
+        case "Connecting": return String(localized: "Connecting…")
+        case "Reconnecting": return String(localized: "Reconnecting…")
+        case "Disconnected": return String(localized: "Disconnected")
+        case "Failed": return String(localized: "Failed", comment: "Connection or check failed")
+        case "No Network": return String(localized: "No Network")
         default: return connectionStateText
         }
     }
@@ -323,7 +361,7 @@ struct SettingsView: View {
         connectionStateText = coordinator.connectionState
         switch audioPlayer.getPlayerState() {
         case "Playing", "Buffering":
-            playbackSource = audioPlayer.currentStreamInfo?.isSavedCopy == true ? "playing saved copy" : "streaming"
+            playbackSource = audioPlayer.currentStreamInfo?.isSavedCopy == true ? String(localized: "playing saved copy") : String(localized: "streaming", comment: "After \"Connected ·\": the song comes from the server")
         default:
             playbackSource = nil
         }
@@ -396,7 +434,7 @@ struct SettingsView: View {
     }
 
     static func formatStorage(_ bytes: Int64) -> String {
-        bytes <= 0 ? "None" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        bytes <= 0 ? String(localized: "None", comment: "Storage used: nothing saved") : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private var audioSection: some View {
@@ -489,8 +527,8 @@ struct SettingsView: View {
         case .native: alterations = []
         case .nativeRate(let a), .resampled(let a): alterations = a
         }
-        let source = stream.isSavedCopy ? "Saved copy · " : ""
-        let path = "\(source)\(stream.signalPathSource) → \(output.deviceName) \(AudioPlayer.formatSampleRateKHz(output.outputSampleRate)) kHz"
+        let source = stream.isSavedCopy ? "\(String(localized: "Saved copy")) · " : ""
+        let path = "\(source)\(stream.signalPathSource) → \(output.deviceName) \(AudioPlayer.localizedSampleRateKHz(output.outputSampleRate)) kHz"
         return VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text("Signal Path")
@@ -544,7 +582,7 @@ struct SettingsView: View {
         }
     }
 
-    private func valueRow(_ title: String, _ value: String) -> some View {
+    private func valueRow(_ title: LocalizedStringKey, _ value: String) -> some View {
         HStack {
             Text(title)
                 .foregroundColor(.primary)
@@ -555,10 +593,7 @@ struct SettingsView: View {
         }
     }
     
-    // REMOVED: formatsSummary - no longer used since capabilities are hardcoded
-    
     private func clearMaterialCache() {
-        print("🗑️ Starting cache clear...")
         isClearingCache = true
         
         let websiteDataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -566,12 +601,10 @@ struct SettingsView: View {
         
         WKWebsiteDataStore.default().removeData(ofTypes: websiteDataTypes, modifiedSince: date) {
             DispatchQueue.main.async {
-                print("🗑️ Cache cleared, setting reload trigger...")
                 self.isClearingCache = false
                 
                 // Trigger WebView reload
                 self.settings.shouldReloadWebView = true
-                print("🗑️ shouldReloadWebView set to true")
                 
                 // Dismiss settings - WebView will reload when we return
                 self.presentationMode.wrappedValue.dismiss()
@@ -622,6 +655,7 @@ private struct OfflineDownloadRing: View {
 }
 
 struct ServerSettingsView: View {
+    @EnvironmentObject private var coordinator: SlimProtoCoordinator
     @StateObject private var settings = SettingsManager.shared
     @State private var showingConnectionTest = false
     @State private var showingMACInfo = false
@@ -630,7 +664,7 @@ struct ServerSettingsView: View {
         Form {
             Section {
                 NavigationLink(destination: ServerConfigView()) {
-                    valueRow("Server Address", settings.serverHost.isEmpty ? "Not Set" : settings.serverHost,
+                    valueRow("Server Address", settings.serverHost.isEmpty ? String(localized: "Not Set") : settings.serverHost,
                              valueColor: settings.serverHost.isEmpty ? .red : .secondary)
                 }
 
@@ -653,7 +687,7 @@ struct ServerSettingsView: View {
 
                 if settings.isBackupServerEnabled {
                     NavigationLink(destination: BackupServerConfigView()) {
-                        valueRow("Backup Address", settings.backupServerHost.isEmpty ? "Not Set" : settings.backupServerHost,
+                        valueRow("Backup Address", settings.backupServerHost.isEmpty ? String(localized: "Not Set") : settings.backupServerHost,
                                  valueColor: settings.backupServerHost.isEmpty ? .red : .secondary)
                     }
 
@@ -666,12 +700,13 @@ struct ServerSettingsView: View {
                     HStack {
                         Text("Active Server")
                         Spacer()
-                        Text(settings.currentActiveServer.displayName)
+                        Text(settings.currentActiveServer == .primary ? "Primary" : "Backup")
                             .foregroundColor(.secondary)
                         Button("Switch") {
-                            settings.switchToOtherServer()
+                            coordinator.switchToOtherServer()
                         }
                         .buttonStyle(.bordered)
+                        .fixedSize()
                         .disabled(settings.backupServerHost.isEmpty)
                     }
                 }
@@ -685,7 +720,7 @@ struct ServerSettingsView: View {
 
             Section {
                 NavigationLink(destination: PlayerConfigView()) {
-                    valueRow("Player Name", settings.playerName.isEmpty ? "Not Set" : settings.playerName,
+                    valueRow("Player Name", settings.playerName.isEmpty ? String(localized: "Not Set") : settings.playerName,
                              valueColor: settings.playerName.isEmpty ? .red : .secondary)
                 }
 
@@ -727,6 +762,7 @@ struct ServerSettingsView: View {
                     return (settings.backupServerHost, settings.backupServerWebPort, settings.backupServerSlimProtoPort, r)
                 } : nil,
                 primaryIsActive: settings.currentActiveServer == .primary,
+                automaticFailover: settings.automaticFailoverEnabled,
                 backupLabel: settings.shouldTestBackup ? settings.backupServerHost
                            : settings.isBackupConfiguredButEmpty ? "Not configured" : nil
             )
@@ -736,7 +772,7 @@ struct ServerSettingsView: View {
         }
     }
 
-    private func valueRow(_ title: String, _ value: String, valueColor: Color = .secondary) -> some View {
+    private func valueRow(_ title: LocalizedStringKey, _ value: String, valueColor: Color = .secondary) -> some View {
         HStack {
             Text(title)
                 .foregroundColor(.primary)
@@ -748,16 +784,193 @@ struct ServerSettingsView: View {
     }
 }
 
+// MARK: - Login fields of a server editor
+
+/// The username and password fields of a server editor (Server Config,
+/// Backup Server, onboarding). A login belongs to one host + web port
+/// (bd 92bz.13): when the form's address becomes a different server than the
+/// saved one, the fields are emptied, so Save and Test Connection only ever
+/// send what the user typed for the address shown.
+struct ServerLoginFields: Equatable {
+    var username = ""
+    var password = ""
+
+    var isEmpty: Bool { username.isEmpty && password.isEmpty }
+
+    /// What an editor shows when it opens: the slot's saved login, or
+    /// nothing when the slot has no saved server (a login without a server
+    /// belongs to nothing the form shows).
+    static func prefill(savedHost: String, username: String, password: String) -> ServerLoginFields {
+        savedHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? ServerLoginFields() : ServerLoginFields(username: username, password: password)
+    }
+
+    /// Call when the form's host or web port changes. `stash` is nil while
+    /// the form shows the saved server, and holds the fields set aside while
+    /// it shows a different one. Going back to the saved server brings them
+    /// back, unless the user typed a login meanwhile. With no saved server
+    /// there is no old login to protect, and nothing is touched.
+    static func endpointChanged(fields: ServerLoginFields, stash: ServerLoginFields?,
+                                savedHost: String, savedWebPort: Int,
+                                host: String, webPort: Int) -> (fields: ServerLoginFields, stash: ServerLoginFields?) {
+        guard !savedHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (fields, stash) }
+        let different = SettingsManager.loginCarry(savedHost: savedHost, savedWebPort: savedWebPort,
+                                                   newHost: host, newWebPort: webPort) == .forget
+        if different, stash == nil {
+            return (ServerLoginFields(), fields)
+        }
+        if !different, let stash {
+            return (fields.isEmpty ? stash : fields, nil)
+        }
+        return (fields, stash)
+    }
+}
+
+/// The login and HTTPS part of a server editor, with the saved server it
+/// was filled from. The three editors (Server Config, Backup Server,
+/// onboarding) keep one of these, so the rules are in one place:
+/// - the login and the HTTPS settings belong to the saved server and leave
+///   and come back together when the form's address moves away from it and
+///   back, whatever moved it (typing or a discovery tap). Typing another
+///   address leaves the HTTPS toggles as they are; picking a discovered
+///   server turns them off (discovery reports the plain HTTP port);
+/// - Test Connection and Save ask `login(forHost:webPort:)`, which gives no
+///   login when the destination is not the server the fields were filled
+///   for (the saved server changed elsewhere while the editor was open);
+/// - `savedChanged` brings an open editor up to date with such a change.
+struct ServerEditorLogin: Equatable {
+    struct Transport: Equatable {
+        var useHTTPS = false
+        var allowSelfSignedCert = false
+    }
+
+    /// A slot's saved server as the editor saw it.
+    struct Saved: Equatable {
+        var host = ""
+        var webPort = 9000
+        var login = ServerLoginFields()
+        var transport = Transport()
+
+        var hasServer: Bool { !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private struct Kept: Equatable {
+        var login: ServerLoginFields
+        var transport: Transport
+        /// The toggles as the form showed them right after leaving, to
+        /// tell a later change by the user.
+        var shown: Transport
+    }
+
+    var fields = ServerLoginFields()
+    var transport = Transport()
+    /// What the editor was filled from.
+    private(set) var saved = Saved()
+    /// Set while the form shows a different server than the saved one:
+    /// what was in the form when it left.
+    private var kept: Kept?
+
+    init() {}
+
+    init(saved: Saved) {
+        var saved = saved
+        saved.login = ServerLoginFields.prefill(savedHost: saved.host, username: saved.login.username,
+                                                password: saved.login.password)
+        self.saved = saved
+        fields = saved.login
+        transport = saved.transport
+    }
+
+    /// True while the saved server's login is set aside for a different address.
+    var savedLoginIsSetAside: Bool { !(kept?.login.username.isEmpty ?? true) }
+
+    private func isSaved(host: String, webPort: Int) -> Bool {
+        SettingsManager.isSameServer(host: host, webPort: webPort, asHost: saved.host, webPort: saved.webPort)
+    }
+
+    /// Call when the form's host or web port changes.
+    /// Away from the saved server: the login and the HTTPS settings are set
+    /// aside and the login fields are emptied; the toggles stay as they are
+    /// (the server may only have a new name, and HTTPS left on fails
+    /// safe). Back to it: a set-aside login returns with the HTTPS settings
+    /// it left with, so it never goes out over a weaker transport than it
+    /// was saved with; a login typed meanwhile stays, also with those
+    /// settings unless the user changed the toggles meanwhile.
+    mutating func endpointChanged(host: String, webPort: Int) {
+        guard saved.hasServer else { return }
+        let different = !isSaved(host: host, webPort: webPort)
+        if different, kept == nil {
+            kept = Kept(login: fields, transport: transport, shown: transport)
+            fields = ServerLoginFields()
+        } else if !different, let kept {
+            if fields.isEmpty {
+                fields = kept.login
+                transport = kept.transport
+            } else if transport == kept.shown {
+                transport = kept.transport
+            }
+            self.kept = nil
+        }
+    }
+
+    /// Call when a server found by discovery is picked, before its address
+    /// goes into the form. Discovery reports the plain HTTP port, so a
+    /// server that is not the saved one starts with HTTPS off.
+    mutating func discoveredServerPicked(host: String, webPort: Int) {
+        endpointChanged(host: host, webPort: webPort)
+        guard saved.hasServer ? !isSaved(host: host, webPort: webPort) : true else { return }
+        transport = Transport()
+        kept?.shown = transport
+    }
+
+    /// The login Test Connection and Save use for `host` + `webPort`, the
+    /// destination the request or the save will really use. Fields still
+    /// holding the saved server's login are not used for another
+    /// destination.
+    func login(forHost host: String, webPort: Int) -> ServerLoginFields {
+        guard saved.hasServer, kept == nil, fields == saved.login, !isSaved(host: host, webPort: webPort) else { return fields }
+        return ServerLoginFields()
+    }
+
+    /// The slot's saved server or login changed while the editor is open
+    /// (another window, Advanced, discovery, the read after unlock). Login
+    /// fields and toggles the user has not changed follow the new saved
+    /// state for the address the form shows; what the user typed stays.
+    mutating func savedChanged(to newSaved: Saved, formHost: String, formWebPort: Int?) {
+        var fresh = ServerEditorLogin(saved: newSaved)
+        guard fresh.saved != saved else { return }
+        let loginUntouched = kept == nil ? fields == saved.login : fields.isEmpty
+        let transportUntouched = transport == (kept?.shown ?? saved.transport)
+        if let formWebPort { fresh.endpointChanged(host: formHost, webPort: formWebPort) }
+        if !loginUntouched { fresh.fields = fields }
+        if !transportUntouched { fresh.transport = transport }
+        self = fresh
+    }
+}
+
+extension ServerEditorLogin.Saved {
+    static func primary(_ settings: SettingsManager) -> Self {
+        Self(host: settings.serverHost, webPort: settings.serverWebPort,
+             login: ServerLoginFields(username: settings.serverUsername, password: settings.serverPassword),
+             transport: .init(useHTTPS: settings.serverWebUseHTTPS, allowSelfSignedCert: settings.serverAllowSelfSignedCert))
+    }
+
+    static func backup(_ settings: SettingsManager) -> Self {
+        Self(host: settings.backupServerHost, webPort: settings.backupServerWebPort,
+             login: ServerLoginFields(username: settings.backupServerUsername, password: settings.backupServerPassword),
+             transport: .init(useHTTPS: settings.backupServerWebUseHTTPS,
+                              allowSelfSignedCert: settings.backupServerAllowSelfSignedCert))
+    }
+}
+
 // MARK: - Server Configuration View
 struct ServerConfigView: View {
     @StateObject private var settings = SettingsManager.shared
     @Environment(\.presentationMode) var presentationMode
     
     @State private var serverHost: String = ""
-    @State private var serverUsername: String = ""
-    @State private var serverPassword: String = ""
-    @State private var webUseHTTPS: Bool = false
-    @State private var allowSelfSignedCert: Bool = false
+    /// Login fields and HTTPS toggles, with the saved server they are for.
+    @State private var login = ServerEditorLogin()
     @State private var validationErrors: [String] = []
     @State private var showingConnectionTest = false
     @State private var hasChanges = false
@@ -769,34 +982,42 @@ struct ServerConfigView: View {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
-                    .onChange(of: serverHost) { _ in hasChanges = true }
+                    .onChange(of: serverHost) { _ in
+                        hasChanges = true
+                        updateLoginForAddress()
+                    }
 
-                Text("Enter the IP address or hostname of your LMS server. You can find this in your LMS web interface under Settings → Network.")
+                Text("Enter the IP address or hostname of your LMS server. You can find this in your LMS web interface under Settings → Information.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
 
             Section(header: Text("Authentication (Optional)")) {
-                TextField("Username", text: $serverUsername)
+                TextField("Username", text: $login.fields.username)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
                     .textContentType(.username)
-                    .onChange(of: serverUsername) { _ in hasChanges = true }
+                    .onChange(of: login.fields.username) { _ in hasChanges = true }
 
-                SecureField("Password", text: $serverPassword)
+                SecureField("Password", text: $login.fields.password)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .textContentType(.password)
-                    .onChange(of: serverPassword) { _ in hasChanges = true }
+                    .onChange(of: login.fields.password) { _ in hasChanges = true }
 
                 Text("Leave blank if your server doesn't require authentication. Most LMS servers don't use passwords.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                if !serverUsername.isEmpty {
+                if login.savedLoginIsSetAside {
+                    Text("Different server: enter its login. The login saved for \(login.saved.host) is not used for it.")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+
+                if !login.fields.username.isEmpty {
                     Button("Clear Credentials") {
-                        serverUsername = ""
-                        serverPassword = ""
+                        login.fields = ServerLoginFields()
                         hasChanges = true
                     }
                     .foregroundColor(.red)
@@ -804,12 +1025,12 @@ struct ServerConfigView: View {
             }
 
             Section(header: Text("Web Security")) {
-                Toggle("Use HTTPS for web interface", isOn: $webUseHTTPS)
-                    .onChange(of: webUseHTTPS) { _ in hasChanges = true }
+                Toggle("Use HTTPS for web interface", isOn: $login.transport.useHTTPS)
+                    .onChange(of: login.transport.useHTTPS) { _ in hasChanges = true }
 
-                Toggle("Allow self-signed certificate", isOn: $allowSelfSignedCert)
-                    .disabled(!webUseHTTPS)
-                    .onChange(of: allowSelfSignedCert) { _ in hasChanges = true }
+                Toggle("Allow self-signed certificate", isOn: $login.transport.allowSelfSignedCert)
+                    .disabled(!login.transport.useHTTPS)
+                    .onChange(of: login.transport.allowSelfSignedCert) { _ in hasChanges = true }
 
                 Text("Warning: SlimProto stream/control port remains unencrypted even when HTTPS is enabled.")
                     .font(.caption)
@@ -840,38 +1061,41 @@ struct ServerConfigView: View {
                 Button("Save") {
                     saveSettings()
                 }
-                .disabled(!hasChanges || !validationErrors.isEmpty)
+                .disabled(!hasChanges)
             }
         }
         .onAppear {
             serverHost = settings.serverHost
-            serverUsername = settings.serverUsername
-            serverPassword = settings.serverPassword
-            webUseHTTPS = settings.serverWebUseHTTPS
-            allowSelfSignedCert = settings.serverAllowSelfSignedCert
-        }
-        .onReceive(settings.$serverPassword) { password in
-            // Credentials read after a locked launch (GH #146): an untouched
-            // form must not save its stale empty fields over them.
-            guard !hasChanges, serverUsername.isEmpty, !settings.serverUsername.isEmpty else { return }
-            serverUsername = settings.serverUsername
-            serverPassword = password
+            login = ServerEditorLogin(saved: .primary(settings))
+            // Loading the form is not an edit: Save stays off until the
+            // user changes something.
             DispatchQueue.main.async { hasChanges = false }
+        }
+        .onReceive(settings.objectWillChange) { _ in
+            // After the change is in: the saved server or its login may have
+            // changed under this editor (another window, Advanced, the read
+            // after a locked launch, GH #146).
+            DispatchQueue.main.async { syncWithSavedServer() }
         }
         .sheet(isPresented: $showingConnectionTest) {
             ConnectionTestSheet(
                 testPrimary: {
                     let typed = serverHost.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let auth = SettingsManager.generateAuthHeader(username: serverUsername, password: serverPassword)
+                    // The port the request goes to, read once: the login is
+                    // only sent to the server it was filled in for.
+                    let webPort = settings.serverWebPort
+                    let slimPort = settings.serverSlimProtoPort
+                    let fields = login.login(forHost: typed, webPort: webPort)
+                    let auth = SettingsManager.generateAuthHeader(username: fields.username, password: fields.password)
                     let r = await settings.testConnection(
                         host: typed,
-                        webPort: settings.serverWebPort,
-                        slimProtoPort: settings.serverSlimProtoPort,
-                        webUseHTTPS: webUseHTTPS,
-                        allowSelfSignedCert: webUseHTTPS ? allowSelfSignedCert : false,
+                        webPort: webPort,
+                        slimProtoPort: slimPort,
+                        webUseHTTPS: login.transport.useHTTPS,
+                        allowSelfSignedCert: login.transport.useHTTPS ? login.transport.allowSelfSignedCert : false,
                         authHeader: auth
                     )
-                    return (typed, settings.serverWebPort, settings.serverSlimProtoPort, r)
+                    return (typed, webPort, slimPort, r)
                 },
                 testBackup: nil,
                 primaryIsActive: true,
@@ -883,7 +1107,24 @@ struct ServerConfigView: View {
     private func testConnection() {
         showingConnectionTest = true
     }
-    
+
+    /// Empties the login fields when the typed address is a different
+    /// server than the saved one (bd 92bz.13). This screen edits the host
+    /// only; the web port is the saved one.
+    private func updateLoginForAddress() {
+        login.endpointChanged(host: serverHost, webPort: settings.serverWebPort)
+    }
+
+    private func syncWithSavedServer() {
+        var next = login
+        next.savedChanged(to: .primary(settings), formHost: serverHost, formWebPort: settings.serverWebPort)
+        guard next != login else { return }
+        let hadChanges = hasChanges
+        login = next
+        // Not an edit by the user: Save stays as it was.
+        if !hadChanges { DispatchQueue.main.async { hasChanges = false } }
+    }
+
     private func saveSettings() {
         validateAndSave()
     }
@@ -894,17 +1135,25 @@ struct ServerConfigView: View {
         let trimmedHost = serverHost.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmedHost.isEmpty {
-            validationErrors.append("Server address is required")
+            validationErrors.append(String(localized: "Server address is required"))
+            return
+        }
+        guard let newHost = LMSConnections.host(fromTyped: trimmedHost) else {
+            validationErrors.append(LMSConnections.invalidHostMessage)
             return
         }
 
         // ServerConfigView always edits the primary server. Backup is edited
         // via BackupServerConfigView — keeps the mapping one row → one field.
-        settings.serverHost = trimmedHost
-        settings.serverUsername = serverUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.serverPassword = serverPassword
-        settings.serverWebUseHTTPS = webUseHTTPS
-        settings.serverAllowSelfSignedCert = webUseHTTPS ? allowSelfSignedCert : false
+        // For a different server the fields hold only what the user typed
+        // for it (updateLoginForAddress); the old login is forgotten.
+        let fields = login.login(forHost: trimmedHost, webPort: settings.serverWebPort)
+        settings.applyLoginCarry(for: .primary, newHost: newHost, newWebPort: settings.serverWebPort)
+        settings.serverHost = newHost
+        settings.serverUsername = fields.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.serverPassword = fields.password
+        settings.serverWebUseHTTPS = login.transport.useHTTPS
+        settings.serverAllowSelfSignedCert = login.transport.useHTTPS ? login.transport.allowSelfSignedCert : false
 
         settings.saveSettings()
         hasChanges = false
@@ -976,12 +1225,9 @@ struct PlayerConfigView: View {
     }
 }
 
-// REMOVED: Legacy AudioConfigView - capabilities are now hardcoded in SlimProtoClient
-
 // MARK: - Advanced Configuration View
 struct AdvancedConfigView: View {
     @StateObject private var settings = SettingsManager.shared
-    @EnvironmentObject private var coordinator: SlimProtoCoordinator
     @Environment(\.presentationMode) var presentationMode
 
     @State private var webPort: String = "9000"
@@ -1013,7 +1259,7 @@ struct AdvancedConfigView: View {
                         .onChange(of: slimProtoPort) { _ in hasChanges = true }
                 }
                 
-                Text("Only change these if your LMS server uses non-standard ports.")
+                Text("Only change these if your LMS server uses non-standard ports. These are the primary server's ports. A different web port is a different server: changing it forgets the saved username and password.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -1068,8 +1314,9 @@ struct AdvancedConfigView: View {
     }
     
     private func loadCurrentSettings() {
-        webPort = String(settings.activeServerWebPort)
-        slimProtoPort = String(settings.activeServerSlimProtoPort)
+        let ports = settings.advancedPorts
+        webPort = String(ports.webPort)
+        slimProtoPort = String(ports.slimProtoPort)
         connectionTimeout = settings.connectionTimeout
     }
     
@@ -1077,24 +1324,21 @@ struct AdvancedConfigView: View {
         validationErrors.removeAll()
         
         guard let webPortInt = Int(webPort), webPortInt > 0, webPortInt < 65536 else {
-            validationErrors.append("Web port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Web port must be between 1 and 65535"))
             return
         }
         
         guard let slimPortInt = Int(slimProtoPort), slimPortInt > 0, slimPortInt < 65536 else {
-            validationErrors.append("Stream port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Stream port must be between 1 and 65535"))
             return
         }
         
         if webPortInt == slimPortInt {
-            validationErrors.append("Web port and stream port cannot be the same")
+            validationErrors.append(String(localized: "Web port and stream port cannot be the same"))
             return
         }
         
-        settings.serverWebPort = webPortInt
-        settings.serverSlimProtoPort = slimPortInt
-        settings.connectionTimeout = connectionTimeout
-        settings.saveSettings()
+        settings.saveAdvancedSettings(webPort: webPortInt, slimProtoPort: slimPortInt, connectionTimeout: connectionTimeout)
         hasChanges = false
         
         presentationMode.wrappedValue.dismiss()
@@ -1108,8 +1352,9 @@ struct ConnectionTestSheet: View {
     let testPrimary: () async -> TestOutcome
     let testBackup: (() async -> TestOutcome)?
     let primaryIsActive: Bool
+    var automaticFailover = false
     let backupLabel: String?  // nil = no backup card; "Not configured" = empty-placeholder
-    var primaryTitle: String = "Primary"  // Card label for the primary slot (e.g. "Backup" when invoked from BackupServerConfigView)
+    var primaryIsBackup = false  // The primary slot holds the backup server (BackupServerConfigView)
 
     @Environment(\.presentationMode) var presentationMode
 
@@ -1132,7 +1377,7 @@ struct ConnectionTestSheet: View {
                     headerView
 
                     serverCard(
-                        title: primaryTitle,
+                        isBackup: primaryIsBackup,
                         outcome: primary,
                         isActive: primaryIsActive && hasBackup
                     )
@@ -1141,7 +1386,7 @@ struct ConnectionTestSheet: View {
                         backupPlaceholderCard
                     } else if hasBackup {
                         serverCard(
-                            title: "Backup",
+                            isBackup: true,
                             outcome: backup,
                             isActive: !primaryIsActive && hasBackup
                         )
@@ -1217,14 +1462,14 @@ struct ConnectionTestSheet: View {
 
     private var headerTitle: String {
         switch overallStatus {
-        case .idle: return "Ready to Test"
-        case .testing: return "Testing Connection"
+        case .idle: return String(localized: "Ready to Test")
+        case .testing: return String(localized: "Testing Connection")
         case .allGreen:
-            return hasBackup ? "Both servers reachable" : "Connection Successful"
+            return hasBackup ? String(localized: "Both servers reachable") : String(localized: "Connection Successful")
         case .mixed:
-            return isPrimaryFail ? "Failover ready" : "Backup unreachable"
+            return isPrimaryFail ? String(localized: "Primary failed") : String(localized: "Backup failed")
         case .allRed:
-            return hasBackup ? "Neither reachable" : "Connection Failed"
+            return hasBackup ? String(localized: "Both servers failed") : String(localized: "Connection Failed")
         }
     }
 
@@ -1258,25 +1503,25 @@ struct ConnectionTestSheet: View {
     // MARK: - Server Card
 
     @ViewBuilder
-    private func serverCard(title: String, outcome: TestOutcome?, isActive: Bool) -> some View {
+    private func serverCard(isBackup: Bool, outcome: TestOutcome?, isActive: Bool) -> some View {
         let webPort = outcome?.webPort
         let slimPort = outcome?.slimPort
         let host = outcome?.host
 
         let webDetail = rowDetail(
-            label: "Web Interface\(webPort.map { " (Port \($0))" } ?? "")",
+            label: webPort.map { String(localized: "Web Interface (Port \(String($0)))") } ?? String(localized: "Web Interface"),
             kind: .web,
             result: outcome?.result
         )
         let slimDetail = rowDetail(
-            label: "Stream Protocol\(slimPort.map { " (Port \($0))" } ?? "")",
+            label: slimPort.map { String(localized: "Stream Protocol (Port \(String($0)))") } ?? String(localized: "Stream Protocol"),
             kind: .slim,
             result: outcome?.result
         )
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(title)
+                Text(isBackup ? "Backup" : "Primary")
                     .font(.headline)
                 if isActive {
                     Text("ACTIVE")
@@ -1307,7 +1552,7 @@ struct ConnectionTestSheet: View {
         .background(Color(.systemGray6))
         .cornerRadius(12)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(cardA11yLabel(title: title, host: host, isActive: isActive, web: webDetail, slim: slimDetail))
+        .accessibilityLabel(cardA11yLabel(isBackup: isBackup, host: host, isActive: isActive, web: webDetail, slim: slimDetail))
     }
 
     private var backupPlaceholderCard: some View {
@@ -1320,7 +1565,7 @@ struct ConnectionTestSheet: View {
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
-            Text("Tap Backup Server Address in Settings to configure.")
+            Text("Tap Backup Address in the Server settings to configure.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -1338,26 +1583,26 @@ struct ConnectionTestSheet: View {
 
     private func rowDetail(label: String, kind: RowKind, result: SettingsManager.ConnectionTestResult?) -> ConnectionTestView.TestDetail {
         if testState == .testing {
-            return .init(name: label, status: .testing, message: "Testing...")
+            return .init(name: label, status: .testing, message: String(localized: "Testing..."))
         }
         guard let result = result else {
-            return .init(name: label, status: .testing, message: "Waiting...")
+            return .init(name: label, status: .testing, message: String(localized: "Waiting..."))
         }
         switch (kind, result) {
         case (_, .success):
-            return .init(name: label, status: .success, message: "Connected")
-        case (.web, .webPortFailure(let e)):
+            return .init(name: label, status: .success, message: String(localized: "Connected"))
+        case (.web, .webPortFailure):
+            return .init(name: label, status: .failure, message: String(localized: "Failed"))
+        case (.web, .unreachable(let e)):
             return .init(name: label, status: .failure, message: e)
-        case (.slim, .webPortFailure):
-            return .init(name: label, status: .testing, message: "Skipped")
+        case (.slim, .webPortFailure), (.slim, .unreachable):
+            return .init(name: label, status: .skipped, message: String(localized: "Skipped"))
         case (.web, .slimProtoPortFailure):
-            return .init(name: label, status: .success, message: "Connected")
+            return .init(name: label, status: .success, message: String(localized: "Connected"))
         case (.slim, .slimProtoPortFailure(let e)):
             return .init(name: label, status: .failure, message: e)
         case (_, .invalidHost(let e)):
             return .init(name: label, status: .failure, message: e)
-        case (_, .timeout):
-            return .init(name: label, status: .failure, message: "Timed out")
         case (_, .networkError(let e)):
             return .init(name: label, status: .failure, message: e)
         }
@@ -1365,17 +1610,21 @@ struct ConnectionTestSheet: View {
 
     // MARK: - Accessibility
 
-    private func cardA11yLabel(title: String, host: String?, isActive: Bool, web: ConnectionTestView.TestDetail, slim: ConnectionTestView.TestDetail) -> String {
-        let hostStr = host ?? "address unknown"
-        let activeStr = isActive ? " Active server." : ""
-        return "\(title) server \(hostStr).\(activeStr) \(web.name): \(statusWord(web.status)). \(slim.name): \(statusWord(slim.status))."
+    private func cardA11yLabel(isBackup: Bool, host: String?, isActive: Bool, web: ConnectionTestView.TestDetail, slim: ConnectionTestView.TestDetail) -> String {
+        let hostStr = host ?? String(localized: "address unknown")
+        let activeStr = isActive ? " " + String(localized: "Active server.") : ""
+        let server = isBackup
+            ? String(localized: "Backup server \(hostStr)", comment: "VoiceOver. The address of the server")
+            : String(localized: "Primary server \(hostStr)", comment: "VoiceOver. The address of the server")
+        return "\(server).\(activeStr) \(web.name): \(statusWord(web.status)). \(slim.name): \(statusWord(slim.status))."
     }
 
     private func statusWord(_ s: ConnectionTestView.TestDetail.Status) -> String {
         switch s {
-        case .testing: return "testing"
-        case .success: return "connected"
-        case .failure: return "failed"
+        case .testing: return String(localized: "testing", comment: "VoiceOver: state of a connection check")
+        case .skipped: return String(localized: "skipped", comment: "VoiceOver: state of a connection check")
+        case .success: return String(localized: "connected", comment: "VoiceOver: state of a connection check")
+        case .failure: return String(localized: "failed", comment: "VoiceOver: state of a connection check")
         }
     }
 
@@ -1386,21 +1635,42 @@ struct ConnectionTestSheet: View {
         case .idle, .testing:
             return ""
         case .allGreen where !hasBackup:
-            return "Connection successful. Your LMS server is reachable and ready for streaming."
+            return String(localized: "Connection successful. Your LMS server is reachable and ready for streaming.")
         case .allGreen:
-            return "Both servers reachable. Failover is ready if your primary becomes unavailable."
+            return Self.bothReachable(automaticFailover: automaticFailover)
         case .mixed where isPrimaryFail:
-            return "Failover active — audio is playing from your backup server. Primary will resume automatically when reachable."
+            return "\(String(localized: "Primary: \(fallbackErrorMessage(primary?.result))"))\n\n\(Self.backupStatus(primaryIsActive: primaryIsActive, automaticFailover: automaticFailover))"
         case .mixed:
-            return "Your primary is working, but backup is unreachable. Check the backup address or network to restore failover coverage."
+            return String(localized: "Your primary is working. Backup: \(fallbackErrorMessage(backup?.result))")
         case .allRed where !hasBackup:
             return fallbackErrorMessage(primary?.result)
         case .allRed:
-            if case .networkError = primary?.result {
-                return "iPhone is offline. Reconnect to Wi-Fi or cellular to test."
+            if case .networkError(let message) = primary?.result {
+                return message
             }
-            return "Neither server is reachable. Check your network, VPN, or server addresses. If using a 10.x network, verify Local Network permission in iOS Settings."
+            if case .unreachable = primary?.result, case .unreachable = backup?.result {
+                return String(localized: "Neither server is reachable. Check your network, VPN, or server addresses. If using a 10.x network, verify Local Network permission in iOS Settings.")
+            }
+            return "\(String(localized: "Primary: \(fallbackErrorMessage(primary?.result))"))\n\n\(String(localized: "Backup: \(fallbackErrorMessage(backup?.result))"))"
         }
+    }
+
+    static func bothReachable(automaticFailover: Bool) -> String {
+        automaticFailover
+            ? String(localized: "Both servers reachable. LyrPlay switches to the other one if yours becomes unavailable.")
+            : String(localized: "Both servers reachable. Automatic Failover is off: use Switch to change servers.")
+    }
+
+    /// What the app does now that the primary failed the test and the backup
+    /// passed it. The test itself switches nothing.
+    static func backupStatus(primaryIsActive: Bool, automaticFailover: Bool) -> String {
+        if !primaryIsActive {
+            return String(localized: "The backup works, and LyrPlay is set to it. Tap Switch to go back to the primary.")
+        }
+        if automaticFailover {
+            return String(localized: "The backup works. LyrPlay still uses the primary, and switches to the backup if it cannot connect.")
+        }
+        return String(localized: "The backup works, but LyrPlay still uses the primary and Automatic Failover is off. Tap Switch to use the backup.")
     }
 
     private func fallbackErrorMessage(_ result: SettingsManager.ConnectionTestResult?) -> String {
@@ -1408,14 +1678,14 @@ struct ConnectionTestSheet: View {
         switch result {
         case .success:
             return ""
-        case .webPortFailure:
-            return "Cannot connect to LMS web interface. Check if LMS is running and the address is correct."
+        case .webPortFailure(let failure):
+            return failure.message
         case .slimProtoPortFailure:
-            return "Web interface is accessible but streaming protocol failed. Check if SlimProto is enabled in LMS."
+            return String(localized: "Web interface is accessible but streaming protocol failed. Check if SlimProto is enabled in LMS.")
         case .invalidHost:
-            return "Invalid server address. Please check the hostname or IP address."
-        case .timeout:
-            return "Connection timed out. Check your network connection and server address."
+            return String(localized: "Check the address and ports.")
+        case .unreachable:
+            return String(localized: "The server could not be reached. Check that it is running and that the address and web port are right.")
         case .networkError(let msg):
             return msg
         }
@@ -1444,13 +1714,6 @@ struct ConnectionTestSheet: View {
     }
 }
 
-// MARK: - Preview
-struct SettingsView_Previews: PreviewProvider {
-    static var previews: some View {
-        SettingsView()
-    }
-}
-
 // MARK: - Backup Server Configuration View
 struct BackupServerConfigView: View {
     @StateObject private var settings = SettingsManager.shared
@@ -1459,10 +1722,8 @@ struct BackupServerConfigView: View {
     @State private var backupHost: String = ""
     @State private var backupWebPort: String = "9000"
     @State private var backupSlimPort: String = "3483"
-    @State private var backupUsername: String = ""
-    @State private var backupPassword: String = ""
-    @State private var backupWebUseHTTPS: Bool = false
-    @State private var backupAllowSelfSignedCert: Bool = false
+    /// Login fields and HTTPS toggles, with the saved server they are for.
+    @State private var login = ServerEditorLogin()
     @State private var hasChanges = false
     @State private var validationErrors: [String] = []
     @State private var showingConnectionTest = false
@@ -1481,7 +1742,10 @@ struct BackupServerConfigView: View {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
-                    .onChange(of: backupHost) { _ in hasChanges = true }
+                    .onChange(of: backupHost) { _ in
+                        hasChanges = true
+                        updateLoginForAddress()
+                    }
                 
                 Text("Enter the IP address or hostname of your backup LMS server.")
                     .font(.caption)
@@ -1496,7 +1760,10 @@ struct BackupServerConfigView: View {
                         .textFieldStyle(RoundedBorderTextFieldStyle())
                         .keyboardType(.numberPad)
                         .frame(width: 80)
-                        .onChange(of: backupWebPort) { _ in hasChanges = true }
+                        .onChange(of: backupWebPort) { _ in
+                            hasChanges = true
+                            updateLoginForAddress()
+                        }
                 }
 
                 HStack {
@@ -1511,26 +1778,31 @@ struct BackupServerConfigView: View {
             }
 
             Section(header: Text("Authentication (Optional)")) {
-                TextField("Username", text: $backupUsername)
+                TextField("Username", text: $login.fields.username)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
                     .textContentType(.username)
-                    .onChange(of: backupUsername) { _ in hasChanges = true }
+                    .onChange(of: login.fields.username) { _ in hasChanges = true }
 
-                SecureField("Password", text: $backupPassword)
+                SecureField("Password", text: $login.fields.password)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .textContentType(.password)
-                    .onChange(of: backupPassword) { _ in hasChanges = true }
+                    .onChange(of: login.fields.password) { _ in hasChanges = true }
 
                 Text("Leave blank if your backup server doesn't require authentication.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                if !backupUsername.isEmpty {
+                if login.savedLoginIsSetAside {
+                    Text("Different server: enter its login. The login saved for \(login.saved.host) is not used for it.")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+
+                if !login.fields.username.isEmpty {
                     Button("Clear Credentials") {
-                        backupUsername = ""
-                        backupPassword = ""
+                        login.fields = ServerLoginFields()
                         hasChanges = true
                     }
                     .foregroundColor(.red)
@@ -1538,12 +1810,12 @@ struct BackupServerConfigView: View {
             }
 
             Section(header: Text("Web Security")) {
-                Toggle("Use HTTPS for web interface", isOn: $backupWebUseHTTPS)
-                    .onChange(of: backupWebUseHTTPS) { _ in hasChanges = true }
+                Toggle("Use HTTPS for web interface", isOn: $login.transport.useHTTPS)
+                    .onChange(of: login.transport.useHTTPS) { _ in hasChanges = true }
 
-                Toggle("Allow self-signed certificate", isOn: $backupAllowSelfSignedCert)
-                    .disabled(!backupWebUseHTTPS)
-                    .onChange(of: backupAllowSelfSignedCert) { _ in hasChanges = true }
+                Toggle("Allow self-signed certificate", isOn: $login.transport.allowSelfSignedCert)
+                    .disabled(!login.transport.useHTTPS)
+                    .onChange(of: login.transport.allowSelfSignedCert) { _ in hasChanges = true }
 
                 Text("Warning: SlimProto stream/control port remains unencrypted even when HTTPS is enabled.")
                     .font(.caption)
@@ -1580,12 +1852,9 @@ struct BackupServerConfigView: View {
         .onAppear {
             loadCurrentSettings()
         }
-        .onReceive(settings.$backupServerPassword) { password in
-            // As in ServerConfigView: credentials read after a locked launch (GH #146).
-            guard !hasChanges, backupUsername.isEmpty, !settings.backupServerUsername.isEmpty else { return }
-            backupUsername = settings.backupServerUsername
-            backupPassword = password
-            DispatchQueue.main.async { hasChanges = false }
+        .onReceive(settings.objectWillChange) { _ in
+            // As in ServerConfigView.
+            DispatchQueue.main.async { syncWithSavedServer() }
         }
         // Unlike ServerConfigView (typed host + saved ports), this tests typed host
         // AND typed ports — backup ports are editable on this screen.
@@ -1595,13 +1864,14 @@ struct BackupServerConfigView: View {
                     let host = trimmedHost
                     let web = webPortInt ?? settings.backupServerWebPort
                     let slim = slimPortInt ?? settings.backupServerSlimProtoPort
-                    let auth = SettingsManager.generateAuthHeader(username: backupUsername, password: backupPassword)
+                    let fields = login.login(forHost: host, webPort: web)
+                    let auth = SettingsManager.generateAuthHeader(username: fields.username, password: fields.password)
                     let r = await settings.testConnection(
                         host: host,
                         webPort: web,
                         slimProtoPort: slim,
-                        webUseHTTPS: backupWebUseHTTPS,
-                        allowSelfSignedCert: backupAllowSelfSignedCert,
+                        webUseHTTPS: login.transport.useHTTPS,
+                        allowSelfSignedCert: login.transport.allowSelfSignedCert,
                         authHeader: auth
                     )
                     return (host, web, slim, r)
@@ -1609,7 +1879,7 @@ struct BackupServerConfigView: View {
                 testBackup: nil,
                 primaryIsActive: true,
                 backupLabel: nil,
-                primaryTitle: "Backup"
+                primaryIsBackup: true
             )
         }
     }
@@ -1618,39 +1888,61 @@ struct BackupServerConfigView: View {
         backupHost = settings.backupServerHost
         backupWebPort = String(settings.backupServerWebPort)
         backupSlimPort = String(settings.backupServerSlimProtoPort)
-        backupUsername = settings.backupServerUsername
-        backupPassword = settings.backupServerPassword
-        backupWebUseHTTPS = settings.backupServerWebUseHTTPS
-        backupAllowSelfSignedCert = settings.backupServerAllowSelfSignedCert
+        login = ServerEditorLogin(saved: .backup(settings))
+        // As in ServerConfigView: loading the form is not an edit.
+        DispatchQueue.main.async { hasChanges = false }
     }
-    
+
+    /// As ServerConfigView.updateLoginForAddress, for host and web port. A
+    /// web port that is not a number yet leaves the fields as they are.
+    private func updateLoginForAddress() {
+        guard let webPortInt else { return }
+        login.endpointChanged(host: backupHost, webPort: webPortInt)
+    }
+
+    private func syncWithSavedServer() {
+        var next = login
+        next.savedChanged(to: .backup(settings), formHost: backupHost, formWebPort: webPortInt)
+        guard next != login else { return }
+        let hadChanges = hasChanges
+        login = next
+        if !hadChanges { DispatchQueue.main.async { hasChanges = false } }
+    }
+
     private func saveSettings() {
         validationErrors.removeAll()
         
         let trimmedHost = backupHost.trimmingCharacters(in: .whitespacesAndNewlines)
         
         if trimmedHost.isEmpty {
-            validationErrors.append("Backup server address is required")
+            validationErrors.append(String(localized: "Backup server address is required"))
+            return
+        }
+        guard let newHost = LMSConnections.host(fromTyped: trimmedHost) else {
+            validationErrors.append(LMSConnections.invalidHostMessage)
             return
         }
         
         guard let webPortInt = Int(backupWebPort), webPortInt > 0, webPortInt < 65536 else {
-            validationErrors.append("Web port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Web port must be between 1 and 65535"))
             return
         }
         
         guard let slimPortInt = Int(backupSlimPort), slimPortInt > 0, slimPortInt < 65536 else {
-            validationErrors.append("Stream port must be between 1 and 65535")
+            validationErrors.append(String(localized: "Stream port must be between 1 and 65535"))
             return
         }
         
-        settings.backupServerHost = trimmedHost
+        // See ServerConfigView.validateAndSave (bd 92bz.13).
+        let fields = login.login(forHost: trimmedHost, webPort: webPortInt)
+        settings.applyLoginCarry(for: .backup, newHost: newHost, newWebPort: webPortInt)
+        settings.backupServerHost = newHost
         settings.backupServerWebPort = webPortInt
         settings.backupServerSlimProtoPort = slimPortInt
-        settings.backupServerUsername = backupUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.backupServerPassword = backupPassword
-        settings.backupServerWebUseHTTPS = backupWebUseHTTPS
-        settings.backupServerAllowSelfSignedCert = backupAllowSelfSignedCert
+        settings.backupServerUsername = fields.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.backupServerPassword = fields.password
+        settings.backupServerWebUseHTTPS = login.transport.useHTTPS
+        settings.backupServerAllowSelfSignedCert = login.transport.allowSelfSignedCert
         settings.saveSettings()
         hasChanges = false
         
@@ -1667,6 +1959,8 @@ struct ServerDiscoverySettingsView: View {
     @Environment(\.presentationMode) var presentationMode
     @State private var showingAlert = false
     @State private var alertMessage = ""
+    @State private var signInAfterAlert = false
+    @State private var showingSignIn = false
     
     var body: some View {
         NavigationView {
@@ -1678,6 +1972,7 @@ struct ServerDiscoverySettingsView: View {
                         .fontWeight(.semibold)
                     
                     Text("Search for Lyrion Music Servers on your local network using UDP broadcast discovery.")
+                        .fixedSize(horizontal: false, vertical: true)
                         .font(.body)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -1717,6 +2012,9 @@ struct ServerDiscoverySettingsView: View {
                             ServerDiscoveryRow(server: server) {
                                 selectServer(server)
                             }
+                            // One selection at a time: a slow reply for an
+                            // earlier tap must not overwrite a newer one.
+                            .disabled(discoveryManager.validatingServerID != nil)
                         }
                     }
                     .padding(.top)
@@ -1732,13 +2030,23 @@ struct ServerDiscoverySettingsView: View {
                 
                 Spacer()
             }
+            .background(
+                // Opened after picking a password-protected server.
+                NavigationLink(destination: ServerConfigView(), isActive: $showingSignIn) { EmptyView() }
+                    .hidden()
+            )
             .navigationTitle("Server Discovery")
             .navigationBarItems(trailing: Button("Done") {
                 presentationMode.wrappedValue.dismiss()
             })
         }
         .alert("Server Selected", isPresented: $showingAlert) {
-            Button("OK") { }
+            Button("OK") {
+                if signInAfterAlert {
+                    signInAfterAlert = false
+                    showingSignIn = true
+                }
+            }
         } message: {
             Text(alertMessage)
         }
@@ -1756,24 +2064,31 @@ struct ServerDiscoverySettingsView: View {
     
     private func selectServer(_ server: DiscoveredServer) {
         // Validate server first
-        discoveryManager.validateServer(server) { isValid in
-            if isValid {
-                // Save to settings
-                settings.serverHost = server.host
-                settings.serverWebPort = server.port
-                settings.serverSlimProtoPort = 3483
-                settings.saveSettings()
-                
-                alertMessage = "Server '\(server.name)' at \(server.host) has been selected and saved to your settings."
+        discoveryManager.validateServer(server) { validation in
+            guard validation != .notLMS else {
+                alertMessage = String(localized: "Unable to connect to server '\(server.name)' at \(server.host). Please try another server.")
                 showingAlert = true
-                
+                return
+            }
+
+            // Save to settings. The stored login and HTTPS settings stay only
+            // when this is the server they were saved for (bd 92bz.13).
+            settings.selectDiscoveredServer(host: server.host, webPort: server.port)
+
+            if validation == .needsSignIn && settings.serverUsername.isEmpty {
+                // Password-protected server and no login for it: lead the
+                // user to the login fields instead of closing.
+                signInAfterAlert = true
+                alertMessage = String(localized: "Server '\(server.name)' at \(server.host) has been selected. It has password protection on: enter its username and password on the next screen.")
+                showingAlert = true
+            } else {
+                alertMessage = String(localized: "Server '\(server.name)' at \(server.host) has been selected and saved to your settings.")
+                showingAlert = true
+
                 // Auto-dismiss after selection
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                     presentationMode.wrappedValue.dismiss()
                 }
-            } else {
-                alertMessage = "Unable to connect to server '\(server.name)' at \(server.host). Please try another server."
-                showingAlert = true
             }
         }
     }
@@ -1814,7 +2129,6 @@ struct ServerDiscoveryRow: View {
 struct AudioFormatConfigView: View {
     @StateObject private var settings = SettingsManager.shared
     @EnvironmentObject private var coordinator: SlimProtoCoordinator
-    @Environment(\.presentationMode) var presentationMode
     @State private var isReconnecting = false
     @State private var editedFormatCodes: String = ""
 
@@ -2042,9 +2356,9 @@ struct IconPreviewView: View {
     var onPurchaseError: ((Error) -> Void)?
 
     let columns = [
-        GridItem(.flexible()),
-        GridItem(.flexible()),
-        GridItem(.flexible())
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top)
     ]
 
     var body: some View {
@@ -2113,6 +2427,10 @@ struct IconPreviewView: View {
             .padding(.bottom)
             .background(Color(UIColor.systemGroupedBackground))
         }
+        .task {
+            // The first load failed (offline): the price is only a guess until this one.
+            if purchaseManager.iconPackProduct == nil { await purchaseManager.loadProducts() }
+        }
         .navigationTitle("Premium Icons")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -2158,7 +2476,7 @@ struct IconPreviewButton: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
             }
-            .frame(height: 36)
+            .frame(minHeight: 48, alignment: .top)
         }
     }
 
@@ -2181,12 +2499,11 @@ struct IconPickerView: View {
     @ObservedObject private var appIconManager = AppIconManager.shared
     @State private var showingError = false
     @State private var errorMessage = ""
-    @Environment(\.presentationMode) var presentationMode
 
     let columns = [
-        GridItem(.flexible()),
-        GridItem(.flexible()),
-        GridItem(.flexible())
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top),
+        GridItem(.flexible(), alignment: .top)
     ]
 
     var body: some View {
@@ -2275,7 +2592,7 @@ struct IconButton: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
                 }
-                .frame(height: 36)
+                .frame(minHeight: 48, alignment: .top)
             }
         }
         .buttonStyle(.plain)

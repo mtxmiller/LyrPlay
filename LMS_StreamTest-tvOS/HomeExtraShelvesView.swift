@@ -72,8 +72,11 @@ struct HomeExtraShelvesView: View {
                     coordinator: coordinator,
                     settings: settings
                 )
+                // On the root screen, not the stack: on the stack it also takes
+                // Back from an album's tracks and closes the whole cover.
+                .onExitCommand { selectedArtist = nil }
             }
-            .onExitCommand { selectedArtist = nil }
+            .playPauseTogglesChosenPlayer(coordinator)
         }
         .fullScreenCover(item: $browseRoot) { destination in
             NavigationStack(path: $jivePath) {
@@ -94,6 +97,7 @@ struct HomeExtraShelvesView: View {
                     jivePath.removeLast()
                 }
             }
+            .playPauseTogglesChosenPlayer(coordinator)
         }
     }
 

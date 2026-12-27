@@ -9,23 +9,11 @@ import os.log
 
 // MARK: - Protocol Abstractions
 protocol AudioSessionManaging {
-    var category: AVAudioSession.Category { get }
-    var mode: AVAudioSession.Mode { get }
     var currentOutputs: [AVAudioSession.Port] { get }
     var otherAudioIsPlaying: Bool { get }
-    func configureCategory(_ category: AVAudioSession.Category,
-                           mode: AVAudioSession.Mode,
-                           options: AVAudioSession.CategoryOptions) throws
-    func setActive(_ active: Bool, options: AVAudioSession.SetActiveOptions) throws
 }
 
 extension AVAudioSession: AudioSessionManaging {
-    func configureCategory(_ category: AVAudioSession.Category,
-                           mode: AVAudioSession.Mode,
-                           options: AVAudioSession.CategoryOptions) throws {
-        try setCategory(category, mode: mode, options: options)
-    }
-
     var currentOutputs: [AVAudioSession.Port] {
         currentRoute.outputs.map { $0.portType }
     }
@@ -34,11 +22,7 @@ extension AVAudioSession: AudioSessionManaging {
 }
 
 protocol SlimProtoControlling: AnyObject {
-    var isConnected: Bool { get }
-    func connect()
     func sendLockScreenCommand(_ command: String)
-    func saveCurrentPositionForRecovery()
-    func sendJSONRPCCommandDirect(_ command: [String: Any], completion: @escaping ([String: Any]) -> Void)
     func toggleShuffleMode(completion: ((Int) -> Void)?)
     func sendPauseWithConfirmation(maxRetries: Int, completion: ((Bool) -> Void)?)
     func outageHoldInterruptionBegan(isSiri: Bool)
@@ -49,19 +33,11 @@ protocol SlimProtoControlling: AnyObject {
 extension SlimProtoCoordinator: SlimProtoControlling {}
 
 protocol AudioPlaybackControlling: AnyObject {
-    func play()
-    func pause()
     var isPlaying: Bool { get }
-    func handleAudioRouteChange()  // NEW: Route change handling
-    func cleanupPushStreams()      // NEW: Cleanup for route changes when backgrounded
 }
 
 extension AudioManager: AudioPlaybackControlling {
     var isPlaying: Bool { getPlayerState() == "Playing" }
-
-    func cleanupPushStreams() {
-        stopPushStreamPlayback()
-    }
 }
 
 // MARK: - PlaybackSessionController
@@ -117,7 +93,6 @@ final class PlaybackSessionController {
     private var interruptionContext: InterruptionContext?
     private var wasPlayingBeforeCarPlayDetach = false
     private var lastCarPlayEvent: Date?
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var interruptionHasEnded = false  // Track if iOS formally ended the interruption
 
     init(audioSession: AudioSessionManaging = AVAudioSession.sharedInstance(),
@@ -137,10 +112,6 @@ final class PlaybackSessionController {
         refreshRemoteCommandCenter()
         registerForSystemNotificationsIfNeeded()
     }
-
-    // REMOVED: Manual AVAudioSession management - BASS handles automatically
-    // ensureActive() and deactivateIfNeeded() no longer needed
-    // BASS auto-manages iOS audio session activation/deactivation
 
     func refreshRemoteCommandCenter() {
         workQueue.async { [weak self] in
@@ -257,9 +228,7 @@ final class PlaybackSessionController {
         if name == "forgetposition" {
             // The phone has no saved position (device log 2026-11-17: "No recovery data").
             os_log(.default, log: logger, "🧪 Debug: forgetting the saved recovery position")
-            for key in ["lyrplay_recovery_index", "lyrplay_recovery_position", "lyrplay_recovery_timestamp"] {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
+            RecoveryStore.shared.remove(.index, .position, .timestamp)
             return
         }
         let commands: [String: RemoteCommand] = ["play": .play, "pause": .pause, "next": .next, "previous": .previous]
@@ -270,7 +239,6 @@ final class PlaybackSessionController {
     #endif
 
     private func handleRemoteCommand(_ command: RemoteCommand) -> MPRemoteCommandHandlerStatus {
-        beginBackgroundTask(named: "LockScreenCommand")
         // BASS auto-manages audio session - no manual activation needed
 
         if command == .play {
@@ -282,6 +250,7 @@ final class PlaybackSessionController {
             return .commandFailed
         }
 
+        let endBackgroundTask = beginBackgroundTask(named: "LockScreenCommand")
         DispatchQueue.main.async {
             coordinator.sendLockScreenCommand(command.slimCommand)
         }
@@ -291,8 +260,8 @@ final class PlaybackSessionController {
             self?.updateIdleTimerState()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
-            self?.endBackgroundTask()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
+            endBackgroundTask()
         }
 
         os_log(.default, log: logger, "🔒 Remote command handled: %{public}s", command.slimCommand)
@@ -361,12 +330,15 @@ final class PlaybackSessionController {
     private func updateIdleTimerState() {
         let shouldDisable = SettingsManager.shared.keepScreenAwake && (playbackController?.isPlaying ?? false)
         DispatchQueue.main.async {
+            let shouldDisable = shouldDisable && UIApplication.shared.applicationState != .background
+            guard UIApplication.shared.isIdleTimerDisabled != shouldDisable else { return }
             UIApplication.shared.isIdleTimerDisabled = shouldDisable
             os_log(.debug, log: self.logger, "💡 Idle timer disabled: %{public}s", shouldDisable ? "YES" : "NO")
         }
     }
 
-    /// Called from SettingsView when the user toggles the Keep Screen Awake setting.
+    /// Called from SettingsView when the user toggles the Keep Screen Awake setting,
+    /// and with every now-playing update: playback also starts and stops in Material.
     func applyIdleTimerSetting() {
         updateIdleTimerState()
     }
@@ -564,7 +536,6 @@ final class PlaybackSessionController {
     // MARK: - CarPlay Handling
     private func handleCarPlayConnected() {
         guard !shouldThrottleCarPlayEvent() else { return }
-        endBackgroundTask()
         os_log(.default, log: logger, "🚗 CarPlay connected - BASS auto-switching to CarPlay audio route")
 
         // BASS automatically handles CarPlay route switching - no manual session management needed
@@ -574,15 +545,17 @@ final class PlaybackSessionController {
     }
 
     private func handleCarPlayDisconnected() {
+        // The end of a call must not start the music on the phone.
+        interruptionContext = nil
         guard !shouldThrottleCarPlayEvent() else { return }
         os_log(.default, log: logger, "🚗 CarPlay disconnected - BASS auto-switching from CarPlay route")
         wasPlayingBeforeCarPlayDetach = playbackController?.isPlaying ?? false
-        beginBackgroundTask(named: "CarPlayDisconnect")
+        let endBackgroundTask = beginBackgroundTask(named: "CarPlayDisconnect")
 
         // PAUSE FIX: Use pause with confirmation to ensure server receives pause command
         // Network may be transitioning (car WiFi → cellular) so fire-and-forget is unreliable
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self else { endBackgroundTask(); return }
 
             if let coordinator = self.slimProtoProvider?() {
                 coordinator.sendPauseWithConfirmation(maxRetries: 3) { [weak self] success in
@@ -592,13 +565,10 @@ final class PlaybackSessionController {
                         os_log(.error, log: self?.logger ?? OSLog.default, "❌ CarPlay disconnect: Failed to confirm server pause after retries")
                     }
                     // End background task after confirmation (success or failure)
-                    self?.endBackgroundTask()
+                    endBackgroundTask()
                 }
             } else {
-                // No coordinator - still end background task after delay
-                DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
-                    self.endBackgroundTask()
-                }
+                endBackgroundTask()
             }
         }
     }
@@ -665,21 +635,20 @@ final class PlaybackSessionController {
         return false
     }
 
-    private func beginBackgroundTask(named name: String) {
-        DispatchQueue.main.async {
-            self.endBackgroundTask()
-            self.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-                self?.endBackgroundTask()
-            }
+    /// Returns the call that ends this task. Each piece of work holds its own,
+    /// so one that finishes does not end another's. Ending twice (the work
+    /// finishes after iOS expired the task) does nothing.
+    private func beginBackgroundTask(named name: String) -> () -> Void {
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
         }
-    }
-
-    private func endBackgroundTask() {
         DispatchQueue.main.async {
-            guard self.backgroundTask != .invalid else { return }
-            UIApplication.shared.endBackgroundTask(self.backgroundTask)
-            self.backgroundTask = .invalid
+            task = UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: end)
         }
+        return { DispatchQueue.main.async(execute: end) }
     }
 }
 

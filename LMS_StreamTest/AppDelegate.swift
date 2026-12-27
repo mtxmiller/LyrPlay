@@ -16,9 +16,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         let settings = SettingsManager.shared
         os_log(.info, log: logger, "Settings loaded - Configured: %{public}s", settings.isConfigured ? "YES" : "NO")
         
-        // REMOVED: BASS will handle audio session configuration when initialized
         // Manual session setup in AppDelegate would conflict with BASS_CONFIG_IOS_SESSION
-        os_log(.info, log: logger, "AVAudioSession will be managed by BASS framework")
         
         // Request Siri authorization for voice commands
         INPreferences.requestSiriAuthorization { [weak self] status in
@@ -31,16 +29,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     
     // MARK: UISceneSession Lifecycle
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
-        os_log(.info, log: logger, "🔷 SCENE ROUTING START")
         os_log(.info, log: logger, "  Session Role: %{public}s", String(describing: connectingSceneSession.role))
         os_log(.info, log: logger, "  Session Identifier: %{public}s", connectingSceneSession.persistentIdentifier)
         os_log(.info, log: logger, "  Connection Options: %{public}s", String(describing: options))
 
         // SwiftUI manages main app scene automatically - only route CarPlay
         if connectingSceneSession.role == .carTemplateApplication {
-            os_log(.info, log: logger, "🚗 CARPLAY SCENE DETECTED")
-            os_log(.info, log: logger, "  ✅ Returning CarPlay configuration")
-            os_log(.info, log: logger, "  Delegate: LMS_StreamTest.CarPlaySceneDelegate")
             let config = UISceneConfiguration(name: "CarPlay", sessionRole: connectingSceneSession.role)
             os_log(.info, log: logger, "🔷 SCENE ROUTING COMPLETE - CarPlay config created")
             return config
@@ -106,7 +100,7 @@ class SiriMediaHandler: NSObject, INPlayMediaIntentHandling {
             self?.searchLMS(query: searchTerm, type: "albums", resultKey: "albums_loop", idKey: "id", nameKey: "album", prefix: "album_id") { result in
                 if let item = result { completion([.success(with: item)]); return }
 
-                self?.searchLMS(query: searchTerm, type: "tracks", resultKey: "tracks_loop", idKey: "id", nameKey: "title", prefix: "track_id") { result in
+                self?.searchLMS(query: searchTerm, type: "tracks", resultKey: "titles_loop", idKey: "id", nameKey: "title", prefix: "track_id") { result in
                     if let item = result { completion([.success(with: item)]); return }
 
                     os_log(.info, log: self?.logger ?? OSLog.default, "🎤 No results found for: %{public}s", searchTerm)
@@ -199,8 +193,9 @@ class SiriMediaHandler: NSObject, INPlayMediaIntentHandling {
             return
         }
 
-        URLSession.lms.dataTask(with: request) { data, _, error in
+        URLSession.lms.dataTask(with: request) { data, response, error in
             guard let data = data, error == nil,
+                  SlimProtoCoordinator.jsonRPCReplyAccepted(statusCode: (response as? HTTPURLResponse)?.statusCode, data: data),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 completion(nil)
                 return

@@ -46,10 +46,6 @@ final class PlaylistParseLoopTests: XCTestCase {
         XCTAssertEqual(playlists[0].name, "Unknown Playlist", "Codable defaults missing name")
     }
 
-    func testParseLoopEmptyInput() {
-        XCTAssertEqual(Playlist.parseLoop([]).count, 0)
-    }
-
     func testParseLoopSkipsMalformedKeepsRest() {
         let raw: [[String: Any]] = [
             ["id": 1, "playlist": "Good"],

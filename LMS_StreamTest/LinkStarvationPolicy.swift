@@ -89,9 +89,20 @@ enum DownloadHoldPolicy {
     /// Under this much decoded audio queued for output, the stream is behind.
     /// On a fast link the queue passes it within a second of a song's start.
     static let holdBelow: TimeInterval = 15
-    /// Above this the link has room again. The queue holds about 30 s
-    /// (AudioStreamDecoder.maxBufferSize), so a healthy stream always gets here.
+    /// Above this the link has room again. The queue holds about 30 s at
+    /// 48 kHz (AudioStreamDecoder.maxBufferSize), so a healthy stream gets here.
     static let releaseAbove: TimeInterval = 25
+
+    /// The two marks for a queue that holds `capacitySeconds` of this stream.
+    /// The queue is a fixed number of bytes, so it holds 15 s at 96 kHz and
+    /// 7.5 s at 192 kHz: with fixed marks a hold there was never released
+    /// while the song streamed (bd 92bz.5). Half and five sixths of the
+    /// capacity are 15 s and 25 s at 48 kHz, and never more than that.
+    /// Capacity unknown (no stream yet): the fixed marks.
+    static func thresholds(capacitySeconds: Double) -> (holdBelow: TimeInterval, releaseAbove: TimeInterval) {
+        guard capacitySeconds > 0 else { return (holdBelow, releaseAbove) }
+        return (min(holdBelow, capacitySeconds / 2), min(releaseAbove, capacitySeconds * 5 / 6))
+    }
 
     /// Hold (or keep holding) the downloads this second? Only a network stream
     /// still downloading needs the link: a saved copy playing, a download
@@ -100,10 +111,12 @@ enum DownloadHoldPolicy {
     /// whatever the engine's state; a pause the user asked for drains nothing,
     /// so the downloads may use the idle link.
     static func holds(holding: Bool, playerState: String, downloadOpen: Bool, decodeComplete: Bool,
-                      playingCopy: Bool, rebuffering: Bool, bufferedSeconds: Double) -> Bool {
+                      playingCopy: Bool, rebuffering: Bool, bufferedSeconds: Double,
+                      capacitySeconds: Double) -> Bool {
         guard !playingCopy, downloadOpen, !decodeComplete else { return false }
         if rebuffering { return true }
         guard playerState == "Playing" || playerState == "Buffering" else { return false }
-        return bufferedSeconds < (holding ? releaseAbove : holdBelow)
+        let marks = thresholds(capacitySeconds: capacitySeconds)
+        return bufferedSeconds < (holding ? marks.releaseAbove : marks.holdBelow)
     }
 }

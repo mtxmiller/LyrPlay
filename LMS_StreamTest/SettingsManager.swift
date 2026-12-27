@@ -1,5 +1,4 @@
 // File: SettingsManager.swift
-// UPDATED: Native FLAC support with StreamingKit
 import Foundation
 import Combine
 import Network
@@ -145,13 +144,17 @@ class SettingsManager: ObservableObject {
     /// write or delete it: the empty fields mean "unknown", not "none".
     private var primaryCredentialsUnreadable = false
     private var backupCredentialsUnreadable = false
+    /// Slots whose item couldn't be read while the slot had no saved host:
+    /// an orphan, deleted at the next read whatever host is saved by then.
+    private var unreadOrphans: Set<KeychainManager.ServerKey> = []
+    /// Where the server logins are stored. Tests put in a Keychain with its
+    /// own service name.
+    var keychain = KeychainManager.shared
     private var protectedDataObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
 
     // MARK: - Read-only Properties
     private(set) var playerMACAddress: String = ""
-    private(set) var deviceModel: String = "squeezelite"
-    private(set) var deviceModelName: String = "LyrPlay"
     
     
     // MARK: - Server Type Enum
@@ -184,25 +187,25 @@ class SettingsManager: ObservableObject {
 
         var displayName: String {
             switch self {
-            case .compressed: return "Compressed (MP3 preferred)"
-            case .aacPreferred: return "Compressed (AAC preferred)"
-            case .wavSeekable: return "Lossless (WAV)"
-            case .oggVorbis: return "High Quality (OGG Vorbis)"
-            case .opus: return "Premium Quality (Opus)"
-            case .flac: return "Lossless (FLAC)"
-            case .custom: return "Custom Format Codes"
+            case .compressed: return String(localized: "Compressed (MP3 preferred)")
+            case .aacPreferred: return String(localized: "Compressed (AAC preferred)")
+            case .wavSeekable: return String(localized: "Lossless (WAV)")
+            case .oggVorbis: return String(localized: "High Quality (OGG Vorbis)")
+            case .opus: return String(localized: "Premium Quality (Opus)")
+            case .flac: return String(localized: "Lossless (FLAC)")
+            case .custom: return String(localized: "Custom Format Codes")
             }
         }
 
         var description: String {
             switch self {
-            case .compressed: return "Compressed formats: mp3, aac"
-            case .aacPreferred: return "Compressed formats: aac, mp3"
-            case .wavSeekable: return "Lossless (higher data usage): wav, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))"
-            case .oggVorbis: return "High quality: ogg, aac, mp3"
-            case .opus: return "Premium quality: ops, ogg, aac, mp3"
-            case .flac: return "Lossless: flc, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))"
-            case .custom: return "User-defined format codes"
+            case .compressed: return String(localized: "Compressed formats: mp3, aac")
+            case .aacPreferred: return String(localized: "Compressed formats: aac, mp3")
+            case .wavSeekable: return String(localized: "Lossless (higher data usage): wav, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))")
+            case .oggVorbis: return String(localized: "High quality: ogg, aac, mp3")
+            case .opus: return String(localized: "Premium quality: ops, ogg, aac, mp3")
+            case .flac: return String(localized: "Lossless: flc, ops, ogg, aac, mp3\(Self.dsdCodes.replacingOccurrences(of: ",", with: ", "))")
+            case .custom: return String(localized: "User-defined format codes")
             }
         }
 
@@ -235,6 +238,10 @@ class SettingsManager: ObservableObject {
     // MARK: - UserDefaults Keys
     private enum Keys {
         static let serverHost = "ServerHost"
+        /// A Keychain login that must go but couldn't be deleted yet: it is
+        /// not loaded and the delete is tried again at the next read.
+        static let serverLoginDiscardPending = "ServerLoginDiscardPending"
+        static let backupServerLoginDiscardPending = "BackupServerLoginDiscardPending"
         static let serverWebPort = "ServerWebPort"
         static let serverWebUseHTTPS = "ServerWebUseHTTPS"
         static let serverAllowSelfSignedCert = "ServerAllowSelfSignedCert"
@@ -265,7 +272,7 @@ class SettingsManager: ObservableObject {
         static let maxSampleRate = "MaxSampleRate"
         static let customFormatCodes = "CustomFormatCodes"
         static let iOSPlayerFocus = "lyrplay_iOS_Player_Focus"
-        static let syncGroupID = "SyncGroupID"  // PHASE 5: Multi-room audio sync group
+        static let syncGroupID = "SyncGroupID"  // Multi-room audio sync group
         static let experimentalRateMatching = "ExperimentalRateMatching"
         static let hardwareVolumeButtonsEnabled = "HardwareVolumeButtonsEnabled"
         static let enabledLibraryShelves = "EnabledLibraryShelves"
@@ -273,7 +280,7 @@ class SettingsManager: ObservableObject {
         static let seenPluginShelfKeys = "SeenPluginShelfKeys"
     }
     
-    private let currentSettingsVersion = 3 // UPDATED: Increment for AudioFormat enum
+    private let currentSettingsVersion = 3 // 3: AudioFormat enum
 
     // MARK: - Platform-specific defaults
 
@@ -344,7 +351,7 @@ class SettingsManager: ObservableObject {
     static let shared = SettingsManager()
 
     private init() {
-        loadSettings()
+        loadAtLaunch()
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
             object: nil, queue: .main
@@ -359,6 +366,32 @@ class SettingsManager: ObservableObject {
         ) { [weak self] _ in
             self?.reloadUnreadableCredentials()
         }
+    }
+
+    /// Whether files protected until the first unlock can be read. A
+    /// property so tests can imitate a launch before the first unlock.
+    var isProtectedDataAvailable: () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
+
+    /// True from a launch before the first unlock until the settings are
+    /// read again: UserDefaults read as empty then, like the Keychain. While
+    /// true nothing is saved (it would replace the stored server addresses
+    /// with the empty ones in memory) and no stored login is judged.
+    private(set) var settingsStoreUnreadable = false
+
+    /// `SettingsVersion` and the player ID are written by `saveSettings()` at
+    /// the end of every launch (since before 1.6.2), so a store without them
+    /// has never been read by this app: a fresh install, or not readable yet.
+    /// The two differ by whether protected data is available. A locked launch
+    /// after the first unlock (GH #146, CarPlay) reads its defaults fine and
+    /// has the markers, so it is never in this state.
+    static func settingsStoreLooksUnreadable(protectedDataAvailable: Bool, hasHost: Bool, hasLaunchMarkers: Bool) -> Bool {
+        !protectedDataAvailable && !hasHost && !hasLaunchMarkers
+    }
+
+    /// What a launch reads and writes. Runs again when a store that couldn't
+    /// be read at launch becomes readable.
+    func loadAtLaunch() {
+        loadSettings()
         reloadUnreadableCredentials()   // unlocked between the read and the observer
         if playerMACAddress.isEmpty {
             generateMACAddress()
@@ -367,8 +400,6 @@ class SettingsManager: ObservableObject {
             playerName = Self.defaultPlayerName
         }
 
-        // UPDATED: Set FLAC-first priority order with StreamingKit
-        // REMOVED: preferredFormats initialization - capabilities hardcoded
         saveSettings()
     }
     
@@ -421,8 +452,17 @@ class SettingsManager: ObservableObject {
     // MARK: - Settings Persistence
     private func loadSettings() {
         os_log(.info, log: logger, "Loading settings from UserDefaults")
-        
-        migrateSettingsIfNeeded()
+
+        settingsStoreUnreadable = Self.settingsStoreLooksUnreadable(
+            protectedDataAvailable: isProtectedDataAvailable(),
+            hasHost: !(UserDefaults.standard.string(forKey: Keys.serverHost) ?? "").isEmpty,
+            hasLaunchMarkers: UserDefaults.standard.object(forKey: Keys.settingsVersion) != nil
+                || !(UserDefaults.standard.string(forKey: Keys.playerMACAddress) ?? "").isEmpty)
+        if settingsStoreUnreadable {
+            os_log(.default, log: logger, "🔒 Settings can't be read yet (before the first unlock) - nothing is saved until they are read again")
+        }
+
+        if !settingsStoreUnreadable { migrateSettingsIfNeeded() }
         persistDeveloperSwitchesFromLaunchArguments()
         
         serverHost = UserDefaults.standard.string(forKey: Keys.serverHost) ?? ""
@@ -430,13 +470,12 @@ class SettingsManager: ObservableObject {
         serverWebUseHTTPS = UserDefaults.standard.object(forKey: Keys.serverWebUseHTTPS) as? Bool ?? false
         serverAllowSelfSignedCert = UserDefaults.standard.object(forKey: Keys.serverAllowSelfSignedCert) as? Bool ?? false
         serverSlimProtoPort = UserDefaults.standard.object(forKey: Keys.serverSlimProtoPort) as? Int ?? 3483
-        playerName = UserDefaults.standard.string(forKey: Keys.playerName) ?? ""
+        playerName = Self.cleanPlayerName(UserDefaults.standard.string(forKey: Keys.playerName) ?? "")
         playerMACAddress = UserDefaults.standard.string(forKey: Keys.playerMACAddress) ?? ""
         connectionTimeout = UserDefaults.standard.object(forKey: Keys.connectionTimeout) as? TimeInterval ?? 10.0
         // Load CBass-specific buffer settings
         flacBufferSeconds = UserDefaults.standard.object(forKey: Keys.flacBufferSeconds) as? Int ?? 15
         networkBufferKB = UserDefaults.standard.object(forKey: Keys.networkBufferKB) as? Int ?? 512
-        isConfigured = UserDefaults.standard.bool(forKey: Keys.isConfigured)
         showFallbackSettingsButton = UserDefaults.standard.object(forKey: Keys.showFallbackSettingsButton) as? Bool ?? true
         backupServerHost = UserDefaults.standard.string(forKey: Keys.backupServerHost) ?? ""
         backupServerWebPort = UserDefaults.standard.object(forKey: Keys.backupServerWebPort) as? Int ?? 9000
@@ -481,9 +520,31 @@ class SettingsManager: ObservableObject {
             seenPluginShelfKeys = []
         }
 
+        loadStoredLogins()
+
+        // Published last: ContentView connects when this turns true, and
+        // must find the servers and logins already loaded (this load runs
+        // again when a store unreadable at launch becomes readable).
+        isConfigured = UserDefaults.standard.bool(forKey: Keys.isConfigured)
+
+        os_log(.info, log: logger, "Settings loaded - Host: %{public}s, Player: %{public}s, Configured: %{public}s, Format: %{public}s, AppOpenRecovery: %{public}s",
+               serverHost, playerName, isConfigured ? "YES" : "NO", String(describing: audioFormat), enableAppOpenRecovery ? "ON" : "OFF")
+    }
+    
+    /// The launch-time read of both server logins (after the addresses are
+    /// loaded: a login is only used for the server it was saved for).
+    func loadStoredLogins() {
+        serverUsername = ""
+        serverPassword = ""
+        backupServerUsername = ""
+        backupServerPassword = ""
+        primaryCredentialsUnreadable = false
+        backupCredentialsUnreadable = false
+        unreadOrphans = []
+
         // Load credentials from Keychain
-        switch KeychainManager.shared.loadResult(for: .primary) {
-        case let .found(username, password):
+        switch storedLogin(for: .primary) {
+        case let .found(username, password, _):
             serverUsername = username
             serverPassword = password
             os_log(.info, log: logger, "✅ Loaded primary server credentials from Keychain (username: %{public}s)", username)
@@ -502,14 +563,17 @@ class SettingsManager: ObservableObject {
            let seededUser = UserDefaults.standard.string(forKey: "ServerUsername"), !seededUser.isEmpty {
             serverUsername = seededUser
             serverPassword = UserDefaults.standard.string(forKey: "ServerPassword") ?? ""
-            _ = KeychainManager.shared.save(username: serverUsername, password: serverPassword, for: .primary)
+            if keychain.save(username: serverUsername, password: serverPassword, for: .primary,
+                             endpoint: currentLoginEndpoint(for: .primary)) {
+                setDiscardPending(false, for: .primary)
+            }
             UserDefaults.standard.removeObject(forKey: "ServerUsername")
             UserDefaults.standard.removeObject(forKey: "ServerPassword")
             os_log(.info, log: logger, "🛠️ Primary server credentials seeded from defaults (user: %{public}s)", seededUser)
         }
 
-        switch KeychainManager.shared.loadResult(for: .backup) {
-        case let .found(username, password):
+        switch storedLogin(for: .backup) {
+        case let .found(username, password, _):
             backupServerUsername = username
             backupServerPassword = password
             os_log(.info, log: logger, "✅ Loaded backup server credentials from Keychain (username: %{public}s)", username)
@@ -519,11 +583,8 @@ class SettingsManager: ObservableObject {
         case .notFound:
             break
         }
-
-        os_log(.info, log: logger, "Settings loaded - Host: %{public}s, Player: %{public}s, Configured: %{public}s, Format: %{public}s, AppOpenRecovery: %{public}s",
-               serverHost, playerName, isConfigured ? "YES" : "NO", audioFormat.displayName, enableAppOpenRecovery ? "ON" : "OFF")
     }
-    
+
     enum CredentialWrite: Equatable { case save, delete, keep }
 
     /// What a settings save does with one server's Keychain item. An empty
@@ -534,17 +595,207 @@ class SettingsManager: ObservableObject {
         return unreadable ? .keep : .delete
     }
 
+    enum LoginCarry: Equatable { case keep, forget }
+
+    /// One LMS server as the login sees it: host (case, surrounding spaces
+    /// and IPv6 brackets ignored) and web port. Two servers can share one host (lms +
+    /// lms-demo on one machine), so the port counts.
+    static func loginEndpoint(host: String, webPort: Int) -> String {
+        let host = LMSConnections.host(fromTyped: host) ?? host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(host.lowercased()):\(webPort)"
+    }
+
+    static func isSameServer(host: String, webPort: Int, asHost otherHost: String, webPort otherWebPort: Int) -> Bool {
+        loginEndpoint(host: host, webPort: webPort) == loginEndpoint(host: otherHost, webPort: otherWebPort)
+    }
+
+    /// What happens to a server's stored login when its address is saved
+    /// (bd 92bz.13). A login belongs to one host + web port: it stays for the
+    /// same server and is forgotten for a different one. The editor forms
+    /// empty their login fields for a different server (`ServerLoginFields`),
+    /// so what they save is what the user typed for it.
+    static func loginCarry(savedHost: String, savedWebPort: Int, newHost: String, newWebPort: Int) -> LoginCarry {
+        isSameServer(host: savedHost, webPort: savedWebPort, asHost: newHost, webPort: newWebPort) ? .keep : .forget
+    }
+
+    /// Call before writing a new host or web port for `server`. Forgets the
+    /// slot's login when the address is a different server, so the next
+    /// saveSettings() removes it from the Keychain. Also when the item
+    /// couldn't be read at launch (GH #146): it belongs to the old server,
+    /// and must not be adopted for the new one after unlock. The stored
+    /// item is marked as not to be used until that save replaces or deletes
+    /// it, so it is not picked up later if the Keychain refuses the write.
+    @discardableResult
+    func applyLoginCarry(for server: ServerType, newHost: String, newWebPort: Int) -> LoginCarry {
+        let carry: LoginCarry
+        switch server {
+        case .primary:
+            carry = Self.loginCarry(savedHost: serverHost, savedWebPort: serverWebPort,
+                                    newHost: newHost, newWebPort: newWebPort)
+            if carry == .forget {
+                serverUsername = ""
+                serverPassword = ""
+                primaryCredentialsUnreadable = false
+            }
+        case .backup:
+            carry = Self.loginCarry(savedHost: backupServerHost, savedWebPort: backupServerWebPort,
+                                    newHost: newHost, newWebPort: newWebPort)
+            if carry == .forget {
+                backupServerUsername = ""
+                backupServerPassword = ""
+                backupCredentialsUnreadable = false
+            }
+        }
+        if carry == .forget {
+            setDiscardPending(true, for: server)
+            os_log(.default, log: logger, "🔐 Server address changed - stored login for the old server forgotten")
+        }
+        return carry
+    }
+
+    /// iOS Settings › Discover Servers: use a server found on the network as
+    /// the primary. Discovery reports the plain HTTP port, so a different
+    /// server also starts without the old server's HTTPS settings.
+    func selectDiscoveredServer(host: String, webPort: Int) {
+        if applyLoginCarry(for: .primary, newHost: host, newWebPort: webPort) == .forget {
+            serverWebUseHTTPS = false
+            serverAllowSelfSignedCert = false
+        }
+        serverHost = host
+        serverWebPort = webPort
+        serverSlimProtoPort = 3483
+        saveSettings()
+    }
+
+    /// The ports iOS Settings › Advanced shows and edits: the primary
+    /// server's, also while the backup is the active one (bd 92bz.13).
+    var advancedPorts: (webPort: Int, slimProtoPort: Int) {
+        (serverWebPort, serverSlimProtoPort)
+    }
+
+    /// Saves what iOS Settings › Advanced edits (see `advancedPorts`).
+    func saveAdvancedSettings(webPort: Int, slimProtoPort: Int, connectionTimeout: TimeInterval) {
+        // Another web port on the same host is another server (bd 92bz.13).
+        applyLoginCarry(for: .primary, newHost: serverHost, newWebPort: webPort)
+        serverWebPort = webPort
+        serverSlimProtoPort = slimProtoPort
+        self.connectionTimeout = connectionTimeout
+        saveSettings()
+    }
+
+    // MARK: - Stored login ↔ server binding
+
+    enum StoredLoginUse: Equatable { case use, adopt, discard }
+
+    /// What to do with a Keychain login that was read. The server it was
+    /// saved for is stored on the item itself (`itemEndpoint`).
+    /// - A slot without a saved host has no login: an item for it is an
+    ///   orphan (the Keychain outlives a reinstall) and is never used.
+    /// - An item whose delete failed earlier (`discardPending`) is not used.
+    /// - An item saved for another server is not used.
+    /// - An item with no endpoint was written by a version that did not
+    ///   record it: it is adopted for the current server, so an upgrade (or
+    ///   a downgrade and back) loses no login.
+    static func storedLoginUse(itemEndpoint: String?, host: String, webPort: Int, discardPending: Bool) -> StoredLoginUse {
+        if discardPending || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .discard }
+        guard let itemEndpoint else { return .adopt }
+        return itemEndpoint == loginEndpoint(host: host, webPort: webPort) ? .use : .discard
+    }
+
+    private func currentLoginEndpoint(for server: ServerType) -> String {
+        server == .primary
+            ? Self.loginEndpoint(host: serverHost, webPort: serverWebPort)
+            : Self.loginEndpoint(host: backupServerHost, webPort: backupServerWebPort)
+    }
+
+    private func setDiscardPending(_ pending: Bool, for server: ServerType) {
+        guard !settingsStoreUnreadable else { return }
+        let key = server == .primary ? Keys.serverLoginDiscardPending : Keys.backupServerLoginDiscardPending
+        if pending {
+            UserDefaults.standard.set(true, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+            unreadOrphans.remove(server == .primary ? .primary : .backup)
+        }
+    }
+
+    /// Reads one slot's login from the Keychain. Returns `.notFound` for an
+    /// item that is not this slot's current server's login (see
+    /// `storedLoginUse`) and tries to delete it. Used at launch and at the
+    /// read after unlock, so neither can bring such an item into memory.
+    private func storedLogin(for server: ServerType) -> KeychainManager.LoadResult {
+        // The saved addresses aren't known yet, so no item can be judged.
+        if settingsStoreUnreadable { return .unavailable(errSecInteractionNotAllowed) }
+        let slot: KeychainManager.ServerKey = server == .primary ? .primary : .backup
+        let host = server == .primary ? serverHost : backupServerHost
+        let webPort = server == .primary ? serverWebPort : backupServerWebPort
+        let pending = unreadOrphans.contains(slot) || UserDefaults.standard.bool(
+            forKey: server == .primary ? Keys.serverLoginDiscardPending : Keys.backupServerLoginDiscardPending)
+
+        let result = keychain.loadResult(for: slot)
+        let use: StoredLoginUse
+        switch result {
+        case .notFound:
+            setDiscardPending(false, for: server)
+            return result
+        case let .found(_, _, endpoint):
+            use = Self.storedLoginUse(itemEndpoint: endpoint, host: host, webPort: webPort, discardPending: pending)
+        case .unavailable:
+            // Can't see which server it belongs to yet. With a saved host it
+            // is "not known yet" (GH #146) and checked when it can be read.
+            // Without one it is an orphan whatever it holds: left alone
+            // while unreadable, deleted at the next read.
+            use = Self.storedLoginUse(itemEndpoint: currentLoginEndpoint(for: server), host: host, webPort: webPort,
+                                      discardPending: pending)
+        }
+
+        switch use {
+        case .use:
+            return result
+        case .adopt:
+            keychain.setEndpoint(currentLoginEndpoint(for: server), for: slot)
+            return result
+        case .discard:
+            os_log(.default, log: logger, "🔐 Stored %{public}s login is not for this server - not loaded", slot.rawValue)
+            if case .unavailable = result {
+                unreadOrphans.insert(slot)
+                return result
+            }
+            if unreadOrphans.contains(slot), host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Unreadable at launch and still no host: before the first
+                // unlock the saved address can't be read either, so this may
+                // be a valid login. Not loaded, not deleted: the next launch
+                // decides, with the address it reads then.
+                return .unavailable(errSecInteractionNotAllowed)
+            }
+            // Remembered until the delete works, so a later host can't adopt it.
+            setDiscardPending(!keychain.delete(for: slot), for: server)
+            return .notFound
+        }
+    }
+
     /// The phone unlocked: read credentials a locked launch couldn't. Values
     /// the user typed meanwhile (non-empty) win and were already saved.
-    private func reloadUnreadableCredentials() {
+    func reloadUnreadableCredentials() {
+        if settingsStoreUnreadable {
+            guard isProtectedDataAvailable() else { return }
+            // Read the settings first, then the logins for the real addresses.
+            os_log(.default, log: logger, "🔓 Settings readable now - loading them again")
+            loadAtLaunch()
+            shouldReloadWebView = true
+            // A login may be there now: whoever waited for one asks the server again.
+            NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
+            return
+        }
         if primaryCredentialsUnreadable && serverUsername.isEmpty {
-            switch KeychainManager.shared.loadResult(for: .primary) {
-            case let .found(username, password):
+            switch storedLogin(for: .primary) {
+            case let .found(username, password, _):
                 serverUsername = username
                 serverPassword = password
                 primaryCredentialsUnreadable = false
                 os_log(.default, log: logger, "🔓 Primary server credentials read after unlock (username: %{public}s)", username)
                 shouldReloadWebView = true   // Material may have loaded without them
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             case .notFound:
                 primaryCredentialsUnreadable = false
             case .unavailable:
@@ -552,13 +803,14 @@ class SettingsManager: ObservableObject {
             }
         }
         if backupCredentialsUnreadable && backupServerUsername.isEmpty {
-            switch KeychainManager.shared.loadResult(for: .backup) {
-            case let .found(username, password):
+            switch storedLogin(for: .backup) {
+            case let .found(username, password, _):
                 backupServerUsername = username
                 backupServerPassword = password
                 backupCredentialsUnreadable = false
                 os_log(.default, log: logger, "🔓 Backup server credentials read after unlock (username: %{public}s)", username)
                 shouldReloadWebView = true   // Material may have loaded without them
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             case .notFound:
                 backupCredentialsUnreadable = false
             case .unavailable:
@@ -568,6 +820,10 @@ class SettingsManager: ObservableObject {
     }
 
     func saveSettings() {
+        guard !settingsStoreUnreadable else {
+            os_log(.default, log: logger, "🔒 Settings not read yet - not saved")
+            return
+        }
         os_log(.info, log: logger, "Saving settings to UserDefaults")
 
         // Self-signed trust is meaningless without HTTPS; normalize here so no
@@ -619,24 +875,41 @@ class SettingsManager: ObservableObject {
         // mean "not known yet": leave the stored item alone (GH #146).
         switch Self.credentialWrite(username: serverUsername, unreadable: primaryCredentialsUnreadable) {
         case .save:
-            if KeychainManager.shared.save(username: serverUsername, password: serverPassword, for: .primary) {
+            // The login and the server it belongs to go in one Keychain write.
+            if keychain.save(username: serverUsername, password: serverPassword, for: .primary,
+                             endpoint: currentLoginEndpoint(for: .primary)) {
                 primaryCredentialsUnreadable = false
+                setDiscardPending(false, for: .primary)
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             }
         case .delete:
-            KeychainManager.shared.delete(for: .primary)
-            os_log(.debug, log: logger, "Deleted primary server credentials (empty username)")
+            let deleted = keychain.delete(for: .primary)
+            setDiscardPending(!deleted, for: .primary)
+            if deleted {
+                os_log(.debug, log: logger, "Deleted primary server credentials (empty username)")
+            } else {
+                os_log(.error, log: logger, "❌ Primary server credentials couldn't be deleted - not loaded again, delete retried at the next launch")
+            }
         case .keep:
             os_log(.default, log: logger, "🔒 Primary server credentials not read yet - left as stored")
         }
 
         switch Self.credentialWrite(username: backupServerUsername, unreadable: backupCredentialsUnreadable) {
         case .save:
-            if KeychainManager.shared.save(username: backupServerUsername, password: backupServerPassword, for: .backup) {
+            if keychain.save(username: backupServerUsername, password: backupServerPassword, for: .backup,
+                             endpoint: currentLoginEndpoint(for: .backup)) {
                 backupCredentialsUnreadable = false
+                setDiscardPending(false, for: .backup)
+                NotificationCenter.default.post(name: .serverLoginChanged, object: nil)
             }
         case .delete:
-            KeychainManager.shared.delete(for: .backup)
-            os_log(.debug, log: logger, "Deleted backup server credentials (empty username)")
+            let deleted = keychain.delete(for: .backup)
+            setDiscardPending(!deleted, for: .backup)
+            if deleted {
+                os_log(.debug, log: logger, "Deleted backup server credentials (empty username)")
+            } else {
+                os_log(.error, log: logger, "❌ Backup server credentials couldn't be deleted - not loaded again, delete retried at the next launch")
+            }
         case .keep:
             os_log(.default, log: logger, "🔒 Backup server credentials not read yet - left as stored")
         }
@@ -654,7 +927,7 @@ class SettingsManager: ObservableObject {
         os_log(.info, log: logger, "Settings saved successfully")
     }
 
-    // MARK: - PHASE 5: Sync Group Persistence
+    // MARK: - Sync Group Persistence
 
     /// Save sync group ID (10 ASCII digits from the serv packet) for reconnection persistence
     func saveSyncGroupID(_ syncGroupID: String) {
@@ -725,12 +998,53 @@ class SettingsManager: ObservableObject {
     }
     
     // MARK: - Connection Testing
+    /// The web port answered, but not as LMS does.
+    enum WebFailure: Equatable {
+        case status(Int)
+        case certificate
+        case tls
+        case notLMS
+
+        init(_ code: URLError.Code) {
+            switch code {
+            case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid,
+                 .serverCertificateHasUnknownRoot:
+                self = .certificate
+            case .secureConnectionFailed, .clientCertificateRequired, .clientCertificateRejected:
+                self = .tls
+            default:
+                self = .notLMS
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .status(401):
+                return String(localized: "The server asked for a password. Check the username and password.")
+            case .status(let code) where code >= 500:
+                return String(localized: "The server answered with error \(String(code)). Try again in a moment.")
+            case .status(let code):
+                return String(localized: "The server answered with error \(String(code)). Check the address, the web port and the HTTPS setting.")
+            case .certificate:
+                return String(localized: "The server's certificate is not trusted.")
+            case .tls:
+                return String(localized: "The secure connection failed. Check the web port and the HTTPS setting.")
+            case .notLMS:
+                return String(localized: "Something answered, but it does not look like LMS. Check the address, the web port and the HTTPS setting.")
+            }
+        }
+    }
+
+    /// iOS reports both the same way.
+    static let offlineMessage = String(localized: "iPhone is offline, or iOS blocks LyrPlay from your network. Check Wi-Fi, and Local Network in iOS Settings › Privacy & Security.")
+
     enum ConnectionTestResult {
         case success
-        case webPortFailure(String)
+        case webPortFailure(WebFailure)
         case slimProtoPortFailure(String)
         case invalidHost(String)
-        case timeout
+        /// Nothing answered at the address and web port.
+        case unreachable(String)
         case networkError(String)
     }
     
@@ -744,9 +1058,14 @@ class SettingsManager: ObservableObject {
     ) async -> ConnectionTestResult {
         os_log(.info, log: logger, "Testing connection to %{public}s", host)
 
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else {
-            return .invalidHost("Host address cannot be empty")
+        guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .invalidHost(String(localized: "Host address cannot be empty"))
+        }
+        guard let cleanHost = LMSConnections.host(fromTyped: host) else {
+            return .invalidHost(LMSConnections.invalidHostMessage)
+        }
+        guard (1...65535).contains(webPort), (1...65535).contains(slimProtoPort) else {
+            return .invalidHost(String(localized: "Ports must be between 1 and 65535"))
         }
 
         // Note: Local network permission is triggered by server discovery UDP broadcasts
@@ -761,16 +1080,16 @@ class SettingsManager: ObservableObject {
         switch webTestResult {
         case .offline(let msg):
             return .networkError(msg)
-        case .failure(let error):
-            return .webPortFailure(error)
+        case .unreachable(let error):
+            return .unreachable(error)
+        case .badAnswer(let failure):
+            return .webPortFailure(failure)
         case .success:
             break
         }
 
         let slimProtoTestResult = await testTCPConnection(host: cleanHost, port: slimProtoPort)
         switch slimProtoTestResult {
-        case .offline(let msg):
-            return .networkError(msg)
         case .failure(let error):
             return .slimProtoPortFailure(error)
         case .success:
@@ -781,10 +1100,16 @@ class SettingsManager: ObservableObject {
         return .success
     }
 
+    private enum WebTestResult {
+        case success
+        case badAnswer(WebFailure)
+        case unreachable(String)
+        case offline(String)
+    }
+
     private enum PortTestResult {
         case success
         case failure(String)
-        case offline(String)
     }
 
     private func testHTTPConnection(
@@ -793,14 +1118,14 @@ class SettingsManager: ObservableObject {
         useHTTPS: Bool,
         allowSelfSignedCert: Bool,
         authHeader: String?
-    ) async -> PortTestResult {
+    ) async -> WebTestResult {
         let urlString = LMSConnections.buildURLString(
             useHTTPS: useHTTPS,
             host: host,
             port: port,
             path: "/")
         guard let url = URL(string: urlString) else {
-            return .failure("Invalid URL format")
+            return .badAnswer(.notLMS)
         }
 
         var request = URLRequest(url: url)
@@ -822,22 +1147,24 @@ class SettingsManager: ObservableObject {
                     os_log(.info, log: logger, "HTTP test successful - Status: %d", httpResponse.statusCode)
                     return .success
                 } else {
-                    return .failure("HTTP Error \(httpResponse.statusCode)")
+                    return .badAnswer(.status(httpResponse.statusCode))
                 }
             } else {
-                return .failure("Invalid HTTP response")
+                return .badAnswer(.notLMS)
             }
         } catch {
             os_log(.error, log: logger, "HTTP test failed: %{public}s", error.localizedDescription)
             if let urlError = error as? URLError {
                 switch urlError.code {
                 case .notConnectedToInternet, .dataNotAllowed, .networkConnectionLost:
-                    return .offline("iPhone is offline. Reconnect to Wi-Fi or cellular to test.")
+                    return .offline(Self.offlineMessage)
+                case .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                    return .unreachable(error.localizedDescription)
                 default:
-                    break
+                    return .badAnswer(WebFailure(urlError.code))
                 }
             }
-            return .failure("HTTP connection failed: \(error.localizedDescription)")
+            return .badAnswer(.notLMS)
         }
     }
 
@@ -866,12 +1193,12 @@ class SettingsManager: ObservableObject {
                         if !hasResumed {
                             hasResumed = true
                             os_log(.error, log: self.logger, "TCP connection test failed: %{public}s", error.localizedDescription)
-                            continuation.resume(returning: .failure("TCP connection failed: \(error.localizedDescription)"))
+                            continuation.resume(returning: .failure(String(localized: "TCP connection failed: \(error.localizedDescription)")))
                         }
                     case .cancelled:
                         if !hasResumed {
                             hasResumed = true
-                            continuation.resume(returning: .failure("Connection cancelled"))
+                            continuation.resume(returning: .failure(String(localized: "Connection cancelled")))
                         }
                     default:
                         break
@@ -884,7 +1211,7 @@ class SettingsManager: ObservableObject {
                     if !hasResumed {
                         hasResumed = true
                         connection.cancel()
-                        continuation.resume(returning: .failure("Connection timeout"))
+                        continuation.resume(returning: .failure(String(localized: "Connection timeout")))
                     }
                 }
             }
@@ -900,8 +1227,71 @@ class SettingsManager: ObservableObject {
         os_log(.info, log: logger, "App marked as configured")
     }
     
+    // MARK: - Reset All Settings (bd 92bz.11)
+
+    /// Every UserDefaults key the app writes is in one of these two lists;
+    /// `ResetAllSettingsTests` fails for a key that is in neither, and for a
+    /// key listed here that a reset leaves changed.
+    ///
+    /// Put back to a fresh install's value by Reset All Settings: the servers,
+    /// every preference, and what the app remembers about the old server.
+    static let keysResetByResetAll: Set<String> = Set([
+        // Servers and connection
+        Keys.serverHost, Keys.serverWebPort, Keys.serverWebUseHTTPS, Keys.serverAllowSelfSignedCert,
+        Keys.serverSlimProtoPort, Keys.connectionTimeout, Keys.isConfigured,
+        Keys.backupServerHost, Keys.backupServerWebPort, Keys.backupServerWebUseHTTPS,
+        Keys.backupServerAllowSelfSignedCert, Keys.backupServerSlimProtoPort,
+        Keys.isBackupServerEnabled, Keys.automaticFailoverEnabled, Keys.currentActiveServer,
+        // The name is a preference; the player ID is kept (see below)
+        Keys.playerName,
+        // Audio
+        Keys.audioFormat, Keys.customFormatCodes, Keys.maxSampleRate, Keys.dsdGainDB,
+        Keys.flacBufferSeconds, Keys.networkBufferKB, Keys.matchOutputSampleRate,
+        Keys.fixOutputAt100Percent, Keys.experimentalRateMatching,
+        // Playback and interface
+        Keys.enableAppOpenRecovery, Keys.keepScreenAwake, Keys.hardwareVolumeButtonsEnabled,
+        Keys.iOSPlayerFocus, Keys.showFallbackSettingsButton,
+        Keys.enabledLibraryShelves, Keys.showBrowseShelf, Keys.seenPluginShelfKeys,
+        "lyrplay_visualizer_preset", "lyrplay_visualizer_seen_swap_hint",   // tvOS visualizer
+        "tvos.search.history", "tvos_controlled_player_id", "tvos_controlled_player_name",
+        // Offline playback ("Keep Playing Offline"); the view also drops the saved copies
+        "Lifeboat", "LifeboatMinutes", "LifeboatFlacVariants",
+        // What the app remembers about the old server's queue and sync group
+        Keys.syncGroupID,
+    ]).union(ServerIdentityStore.allDefaultsKeys)   // which LMS answers at which address
+     .union(RecoveryStore.allDefaultsKeys)       // the saved positions and the servers they were saved for
+
+    /// Left as they are by Reset All Settings.
+    static let keysKeptByResetAll: Set<String> = [
+        // The player's identity on the server: a new ID would leave the old
+        // player (and its server-side settings) behind as an orphan.
+        Keys.playerMACAddress,
+        // Launch markers (see `settingsStoreLooksUnreadable`)
+        Keys.settingsVersion,
+        // Owned by the login rules: set while a Keychain delete is still owed,
+        // cleared by the save that deletes the item (bd 92bz.13).
+        Keys.serverLoginDiscardPending, Keys.backupServerLoginDiscardPending,
+        // Developer / rig switches with no UI
+        "SeamlessReconnect", "LayoutProbeFile",
+        "ServerUsername", "ServerPassword",   // rig seed, moved to the Keychain at launch
+        "FLACEnabled",                        // pre-v3 setting, removed by the migration
+        // The icon itself is system state (and may be a purchase): the key only mirrors it
+        "lyrplay_selected_app_icon",
+        // The phone's own volume, owed back to the user while the volume buttons are forwarded
+        "VolumeRockerSavedSystemVolume",
+    ]
+
     func resetConfiguration() {
         os_log(.info, log: logger, "Resetting all configuration")
+
+        // Everything in `keysResetByResetAll` goes; saveSettings() below
+        // writes the defaults for the ones held in memory. Nothing is written
+        // while the store can't be read (before the first unlock).
+        if !settingsStoreUnreadable {
+            for key in Self.keysResetByResetAll {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
 
         // Reset primary server
         serverHost = ""
@@ -937,7 +1327,32 @@ class SettingsManager: ObservableObject {
         flacBufferSeconds = 15
         networkBufferKB = 512
 
-        os_log(.info, log: logger, "✅ Reset complete: All server settings cleared, active server reset to primary")
+        // Audio, playback and interface preferences: the first-launch values
+        // (the same ones loadSettings() falls back to).
+        audioFormat = Self.defaultAudioFormat
+        customFormatCodes = ""
+        maxSampleRate = 192000
+        dsdGainDB = 0
+        matchOutputSampleRate = false
+        fixOutputAt100Percent = Self.fixOutputAt100PercentDefault
+        experimentalRateMatching = true
+        enableAppOpenRecovery = true
+        keepScreenAwake = Self.keepScreenAwakeDefault
+        hardwareVolumeButtonsEnabled = false
+        iOSPlayerFocus = false
+        showFallbackSettingsButton = true
+        enabledLibraryShelves = Self.defaultEnabledLibraryShelves
+        showBrowseShelf = true
+        seenPluginShelfKeys = []
+        // tvOS Library: what was fetched from the old server. Kept, the same
+        // server set up again would skip the plugin shelf discovery that
+        // turns a fresh install's plugin shelves on.
+        pluginExtraRegistry = []
+        pluginExtraRegistryToken = nil
+        lastSeenLastScan = [:]
+        lastShelfFetchDate = [:]
+
+        os_log(.info, log: logger, "✅ Reset complete: servers, logins and preferences back to defaults, active server reset to primary")
         saveSettings()
         persistActiveServer()  // saveSettings no longer writes this key — persist the reset explicitly
     }
@@ -953,7 +1368,10 @@ class SettingsManager: ObservableObject {
         playerMACAddress.uppercased()
     }
     
-    // REMOVED: Legacy capabilities string building - now hardcoded in SlimProtoClient
+    /// LMS ends the names it sends with a NUL; older versions stored it.
+    static func cleanPlayerName(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
+    }
 
     var effectivePlayerName: String {
         if !playerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1067,14 +1485,6 @@ class SettingsManager: ObservableObject {
         return !activeServerUsername.isEmpty
     }
 
-    var hasPrimaryServerAuthentication: Bool {
-        return !serverUsername.isEmpty
-    }
-
-    var hasBackupServerAuthentication: Bool {
-        return !backupServerUsername.isEmpty
-    }
-
     // MARK: - Backup Server Test Helpers
     var shouldTestBackup: Bool {
         isBackupServerEnabled && !backupServerHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1116,14 +1526,20 @@ class SettingsManager: ObservableObject {
     // USER-initiated switches PERSIST the choice — this is the saved server preference.
     func switchToBackupServer() {
         guard isBackupServerEnabled && !backupServerHost.isEmpty else { return }
+        userServerSwitches += 1
         currentActiveServer = .backup
         persistActiveServer()
     }
 
     func switchToPrimaryServer() {
+        userServerSwitches += 1
         currentActiveServer = .primary
         persistActiveServer()
     }
+
+    /// Counts the user's own switches between the servers (never automatic
+    /// failover): what tells one from the other after the fact (bd 92bz.3).
+    private(set) var userServerSwitches = 0
 
     // Automatic-failover switches are SESSION-ONLY: they redirect the live connection (and
     // the WebView, via the @Published change) but do NOT persist, so a transient connect
@@ -1141,6 +1557,7 @@ class SettingsManager: ObservableObject {
     /// Persist ONLY the active-server choice. Called by user-initiated switches and the
     /// full-reset path — never by automatic failover, so failover stays session-only.
     private func persistActiveServer() {
+        guard !settingsStoreUnreadable else { return }
         UserDefaults.standard.set(currentActiveServer == .backup ? 1 : 0, forKey: Keys.currentActiveServer)
     }
 
@@ -1193,4 +1610,39 @@ extension String {
     var maskingURLCredentials: String {
         replacingOccurrences(of: #"://[^/@]+@"#, with: "://***:***@", options: .regularExpression)
     }
+
+    /// Log text with logins taken out, for the exported diagnostic log: URL
+    /// user:password@, Authorization (any scheme) and Cookie / Set-Cookie
+    /// values, raw and percent-encoded. A second line of defence behind
+    /// maskingURLCredentials. User-info is only looked for in the authority
+    /// (up to the first / ? or #): a password written with an unencoded / is
+    /// not a valid URL and is not caught (injectCredentialsIntoURL always
+    /// encodes it). Every pattern stops at the next / or line end, so the
+    /// time is linear in the text. bd 92bz.2
+    var scrubbingCredentials: String {
+        var text = self
+        for (pattern, template) in Self.credentialScrubs {
+            text = text.replacingOccurrences(of: pattern, with: template,
+                                             options: [.regularExpression, .caseInsensitive])
+        }
+        return text
+    }
+
+    private static let credentialScrubs: [(String, String)] = [
+        // Authorization / Cookie / Set-Cookie value: a quoted value to its closing
+        // quote, an unquoted one to the end of the line. Header, key=value and
+        // dictionary or tuple dump forms.
+        (#"\b((?:authorization|cookie)["')\]]{0,3}+[ \t]*+[:=][ \t]*+\(?+[ \t]*+)(?:"(?:[^"\\\r\n]|\\.)*+"?+|'(?:[^'\\\r\n]|\\.)*+'?+|[^\r\n&]*+)"#,
+         "$1***"),
+        // The same, percent-encoded: to the end of the word.
+        (#"((?:authorization|cookie)(?:%22|%27)?+(?:%20|\+)*+(?:%3A|%3D)(?:%20|\+)*+)[^\s&"']*+"#,
+         "$1***"),
+        // user:password@ in a URL's authority. After a colon the password may hold
+        // spaces and @ (to the last @ of the authority); host:port is not a login,
+        // nor is an IPv6 host.
+        (#"(:\\?+/\\?+/)(?!\[)(?:[^/?#@\s:"]*+:(?!\d{1,5}(?:[/?#\s"',)\]>]|$))[^/?#\r\n"]*|[^/?#@\s"]*+)@"#,
+         "$1***:***@"),
+        // The same inside a percent-encoded URL (%3A%2F%2F user %3A password %40).
+        (#"%3A%2F%2F(?:(?!%2F|%3F|%23)[^\s&"'])*%40"#, "%3A%2F%2F***%3A***%40"),
+    ]
 }

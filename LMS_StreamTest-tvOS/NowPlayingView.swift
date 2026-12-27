@@ -1,6 +1,5 @@
 import SwiftUI
 import Combine
-import MediaPlayer
 import os.log
 
 struct NowPlayingView: View {
@@ -50,9 +49,7 @@ struct NowPlayingView: View {
             .padding(.vertical, 60)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        // Top-right cluster: reconnect badge when offline. Settings used to
-        // live here (53n D5) but moved to a dedicated tab (Elissen #1 round 1
-        // — superseded design doc 20260515-053612).
+        // Top-right cluster: reconnect badge when offline.
         .overlay(alignment: .topTrailing) {
             if !isConnected {
                 reconnectBadge
@@ -90,6 +87,7 @@ struct NowPlayingView: View {
                            nowPlaying: nowPlaying)
                 .ignoresSafeArea()
                 .onExitCommand { showVisualizer = false }
+                .playPauseTogglesChosenPlayer(coordinator)
         }
         // Queue is presented as fullScreenCover (not NavigationStack push) so it doesn't
         // interact with the TabView's tab-strip auto-hide-on-push behavior. Wrap in
@@ -118,19 +116,6 @@ struct NowPlayingView: View {
     private var trackArtist: String { remote?.artist ?? nowPlaying.currentArtist }
     private var trackAlbum: String { remote?.album ?? nowPlaying.currentAlbum }
     private var trackDuration: Double { remote?.duration ?? nowPlaying.metadataDuration }
-
-    // MARK: - Foreground content
-
-    @ViewBuilder
-    private var content: some View {
-        HStack(alignment: .center, spacing: 64) {
-            artworkPanel
-                .frame(maxWidth: .infinity)
-
-            metadataPanel
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
 
     // MARK: - Artwork (left half)
 
@@ -194,6 +179,7 @@ struct NowPlayingView: View {
             .fullScreenCover(isPresented: $showPlayerPicker) {
                 PlayerPickerView(controlled: controlled) { showPlayerPicker = false }
                     .onExitCommand { showPlayerPicker = false }
+                    .playPauseTogglesChosenPlayer(coordinator)
             }
 
             Spacer(minLength: 24)
@@ -239,10 +225,6 @@ struct NowPlayingView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(.tertiary)
-
-            // Stream info (FLAC / kHz / bit / kbps) moved out of trackHeader and
-            // into playbackPanel — sits as a small caption directly above the
-            // timer bar, matching Material's layout (Elissen #2 round 1).
         }
         .padding(.horizontal, 24)
     }

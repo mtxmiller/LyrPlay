@@ -5,7 +5,11 @@
 // reset handler only logged. BASS is now always re-initialized; these cover
 // whether playback is then resumed through the playlist-jump recovery.
 import Testing
+#if os(tvOS)
 @testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
 
 @MainActor
 struct MediaServicesResetTests {

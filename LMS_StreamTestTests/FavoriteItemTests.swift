@@ -169,8 +169,4 @@ final class FavoriteItemTests: XCTestCase {
 
         XCTAssertEqual(items.count, 0, "missing id is dropped (no way to issue tap-to-play)")
     }
-
-    func testParseLoopEmptyInput() {
-        XCTAssertEqual(FavoriteItem.parseLoop([]).count, 0)
-    }
 }

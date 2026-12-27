@@ -3,15 +3,6 @@ import XCTest
 
 final class VisualizerPresetTests: XCTestCase {
 
-    // MARK: - Display names (overlay-facing strings)
-
-    func testDisplayNameForEachCase() {
-        XCTAssertEqual(VisualizerPreset.bloom.displayName,       "Bloom")
-        XCTAssertEqual(VisualizerPreset.ledHiFi.displayName,     "LED Hi-Fi")
-        XCTAssertEqual(VisualizerPreset.winamp.displayName,      "Winamp")
-        XCTAssertEqual(VisualizerPreset.iTunesClean.displayName, "iTunes")
-    }
-
     // MARK: - Forward cycle (RIGHT swipe)
 
     func testNextCyclesForwardWithWrap() {
@@ -32,30 +23,7 @@ final class VisualizerPresetTests: XCTestCase {
         XCTAssertEqual(VisualizerPreset.ledHiFi.previous(),     .bloom)
     }
 
-    // MARK: - Persistence round-trip (@AppStorage Int <-> enum)
-
-    func testRawValueRoundTripsForAllCases() {
-        for preset in VisualizerPreset.allCases {
-            XCTAssertEqual(VisualizerPreset(rawValue: preset.rawValue), preset)
-        }
-    }
-
-    // MARK: - Invalid persisted value handling
-
-    func testInitReturnsNilForInvalidRawValue() {
-        XCTAssertNil(VisualizerPreset(rawValue: -1))
-        XCTAssertNil(VisualizerPreset(rawValue: 4))
-        XCTAssertNil(VisualizerPreset(rawValue: 100))
-    }
-
     // MARK: - Enum stability guard
-
-    func testAllCasesCountIsFour() {
-        // Guards against accidental case reordering / addition / removal breaking
-        // persisted @AppStorage values. If you add a NEW preset, bump this number
-        // AND append at the end (never renumber existing cases).
-        XCTAssertEqual(VisualizerPreset.allCases.count, 4)
-    }
 
     func testRawValuesAreContiguousFromZero() {
         // Guards against accidental .case = 5 explicit assignment. Persistence

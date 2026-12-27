@@ -31,7 +31,8 @@ struct OfflineDownloadStatusTests {
 
     @Test func downloading() {
         #expect(status(saved: 18 * 60, planned: 30 * 60 + 20, pending: 5, idle: nil).text
-                == "18 of 30 min saved · downloading 5 of 9")
+                == "18 of 30 min saved · 5 of 9 songs left to download")
+        #expect(status(saved: 0, planned: 300, plannedCount: 1, pending: 1, idle: nil).stateText == "1 song left to download")
     }
 
     @Test func upToDate() {
@@ -53,7 +54,7 @@ struct OfflineDownloadStatusTests {
         #expect(downloading.isDownloading)
         #expect(downloading.glyph == nil)
         #expect(downloading.numbersText == "18 of 30 min")
-        #expect(downloading.stateText == "downloading 5 of 9")
+        #expect(downloading.stateText == "5 of 9 songs left to download")
         let done = status(saved: 1800, planned: 1800, idle: .upToDate)
         #expect(done.fraction == 1)
         #expect(!done.isDownloading)

@@ -1,0 +1,765 @@
+import XCTest
+import Foundation
+import Network
+#if os(tvOS)
+@testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
+
+/// Keep Playing Offline through the real coordinator and decoder, against a
+/// SlimProto listener and a web listener on 127.0.0.1. The saved copies are
+/// silent WAVs written to a made-up server's folder.
+final class OfflineRecoveryTests: XCTestCase {
+
+    private struct Song {
+        let title: String
+        let duration: Double
+        /// Length of the saved copy (nil: none).
+        var copySeconds: Int? = nil
+        var copyRate: UInt32 = 44_100
+    }
+
+    private static let uuid = "cccccccc-3333-4333-8333-cccccccccccc"   // made up
+
+    private let settings = SettingsManager.shared
+    private let store = RecoveryStore.shared
+    private let bundleID = Bundle.main.bundleIdentifier ?? "elm.LMS-StreamTest"
+    private var savedDefaults: [String: Any]?
+    private var saved: (host: String, slim: Int, web: Int, https: Bool, active: SettingsManager.ServerType,
+                        backupOn: Bool, failover: Bool)?
+    private var slim: SlimServer!
+    private var web: WebServer!
+    private let waits = AppWaits()
+    private var downloads: [StallingStream] = []
+
+    private var folder: URL { LifeboatCache.defaultRoot.appendingPathComponent(Self.uuid, isDirectory: true) }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        savedDefaults = UserDefaults.standard.persistentDomain(forName: bundleID)
+        saved = (settings.serverHost, settings.serverSlimProtoPort, settings.serverWebPort, settings.serverWebUseHTTPS,
+                 settings.currentActiveServer, settings.isBackupServerEnabled, settings.automaticFailoverEnabled)
+        slim = try SlimServer()
+        web = try WebServer()
+        AudioManager.shared.slimClient?.endSessionForReset()
+        for key in RecoveryStore.allDefaultsKeys.union(ServerIdentityStore.allDefaultsKeys).union(["SyncGroupID", "SeamlessReconnect"]) {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        settings.automaticFailoverEnabled = false
+        settings.isBackupServerEnabled = false
+        settings.currentActiveServer = .primary
+        settings.serverWebUseHTTPS = false
+        settings.serverHost = "127.0.0.1"
+        settings.serverSlimProtoPort = slim.port
+        settings.serverWebPort = web.port
+        settings.lifeboatMode = 2
+    }
+
+    override func tearDown() {
+        waits.putBack()
+        AudioManager.shared.slimClient?.endSessionForReset()
+        slim?.stop()
+        web?.stop()
+        downloads.forEach { $0.stop() }
+        try? FileManager.default.removeItem(at: folder)
+        if let saved {
+            settings.serverHost = saved.host
+            settings.serverSlimProtoPort = saved.slim
+            settings.serverWebPort = saved.web
+            settings.serverWebUseHTTPS = saved.https
+            settings.isBackupServerEnabled = saved.backupOn
+            settings.automaticFailoverEnabled = saved.failover
+            settings.currentActiveServer = saved.active
+        }
+        UserDefaults.standard.setPersistentDomain(savedDefaults ?? [:], forName: bundleID)
+        super.tearDown()
+    }
+
+    // MARK: - Helpers
+
+    @discardableResult
+    private func runMain(upTo seconds: TimeInterval, until done: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done() {
+            if Date() >= deadline { return false }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        return true
+    }
+
+    private func pass(_ seconds: TimeInterval) {
+        let until = Date().addingTimeInterval(seconds)
+        runMain(upTo: seconds + 1) { Date() >= until }
+    }
+
+    private var audio: AudioManager { AudioManager.shared }
+
+    private var coordinator: SlimProtoCoordinator {
+        if let existing = AudioManager.shared.slimClient { return existing }
+        let made = SlimProtoCoordinator(audioManager: AudioManager.shared)
+        AudioManager.shared.setSlimClient(made)
+        return made
+    }
+
+    /// The made-up server's queue holds `songs` from playlist index `first`,
+    /// with the copies they name already saved, and we are connected to it.
+    private func connect(songs: [Song], first: Int = 0, file: StaticString = #filePath, line: UInt = #line) throws {
+        try? FileManager.default.removeItem(at: folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let tracks = songs.enumerated().map { offset, song in
+            LifeboatCache.Track(index: first + offset, id: "\(1000 + first + offset)", title: song.title, artist: "", album: "",
+                                duration: song.duration, remote: false)
+        }
+        for (track, song) in zip(tracks, songs) {
+            guard let seconds = song.copySeconds else { continue }
+            try WebServer.silentWAV(seconds: seconds, rate: song.copyRate)
+                .write(to: folder.appendingPathComponent("\(track.id).audio"))
+        }
+        let plan = try JSONSerialization.jsonObject(with: JSONEncoder().encode(tracks))
+        try JSONSerialization.data(withJSONObject: ["tracks": plan, "streamFormat": "WAV", "replayGainApplied": false, "currentIndex": first])
+            .write(to: folder.appendingPathComponent("plan.json"))
+
+        let mac = settings.playerMACAddress
+        web.respond { [weak self] body in
+            if body.contains("serverstatus") {
+                return (200, #"{"result":{"uuid":"\#(Self.uuid)","players_loop":[{"playerid":"\#(mac)","connected":1}]}}"#)
+            }
+            // The app's own plan request: unless a test answers it, the saved plan stands.
+            if body.contains(#"["status","-",41"#) { return (200, self?.planReply ?? "{}") }
+            return self?.queueReply?(body).map { (200, $0) }
+        }
+        let before = slim.connectionCount
+        coordinator.connect()
+        XCTAssertTrue(runMain(upTo: 5) { self.slim.helo(ofConnection: before) != nil }, "precondition: connected", file: file, line: line)
+        speak()
+        XCTAssertTrue(runMain(upTo: 5) { self.coordinator.serverVerification == .verified(ServerIdentity(uuid: Self.uuid)!) },
+                      "precondition: the server is verified", file: file, line: line)
+    }
+    private var planReply: String?
+    private var listenersVolume: Double?   // `mixer volume` in LMS's status
+    private var queueReply: ((String) -> String?)?   // read on the web server's queue; set before it is asked
+
+    private func speak() {
+        let payload = Array("vers9.0.0".utf8)
+        slim.send(Data([0, UInt8(payload.count)] + payload), thenClose: false)
+    }
+
+    /// A frame every 2 s, as LMS polls a connected player.
+    private func staysLive() {
+        guard Date().timeIntervalSince(lastSpoke) > 2 else { return }
+        lastSpoke = Date()
+        speak()
+    }
+    private var lastSpoke = Date.distantPast
+
+    /// The server is gone: nothing answers, nothing accepts.
+    private func goOffline(file: StaticString = #filePath, line: UInt = #line) {
+        slim.stop()
+        web.stop()
+        downloads.forEach { $0.stop() }
+        XCTAssertTrue(runMain(upTo: 5) { !self.coordinator.isConnected }, "precondition: offline", file: file, line: line)
+    }
+
+    /// LMS's strm 's' for the 20 s stream the test server has.
+    private func strm() {
+        coordinator.didStartDirectStream(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "WAV", startTime: 0,
+                                         replayGain: 1, autostart: UInt8(ascii: "1"))
+    }
+
+    /// LMS's strm 's' for a stream of this length.
+    private func strm(downloading seconds: Int) throws {
+        let download = try StallingStream(audioSeconds: seconds, ofSeconds: seconds)
+        downloads.append(download)
+        coordinator.didStartDirectStream(url: download.url, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
+    }
+
+    /// Exactly one jump went out: to `index`, at `seconds` into the song.
+    private func assertOneJump(to index: Int, at seconds: Double, within: Double = 1.5,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        pass(2)
+        let all = jumps()
+        XCTAssertEqual(all.count, 1, "\(all)", file: file, line: line)
+        XCTAssertTrue(all.first?.contains(#""jump",\#(index),1,0,"#) ?? false, "\(all)", file: file, line: line)
+        XCTAssertEqual(offset(ofJump: all.first), seconds, accuracy: within, "\(all)", file: file, line: line)
+    }
+
+    private func offset(ofJump jump: String?) -> Double {
+        guard let jump = jump, let key = jump.range(of: #""timeOffset":"#) else { return -1 }
+        return Double(jump[key.upperBound...].prefix { "0123456789.".contains($0) }) ?? -1
+    }
+
+    private func jumps() -> [String] { web.requests(since: 0).filter { $0.contains(#""jump""#) } }
+
+    // tvOS has no Keep Playing Offline: only the tests that need no saved copies run there.
+    #if os(iOS)
+    // MARK: - Short songs
+
+    /// Copies decode in a moment: with songs shorter than the decoder's
+    /// buffer several would fit behind the playing one.
+    func testShortSongsPlayOnceEachOfflineUnderTheirOwnTitle() throws {
+        let songs = (0..<5).map { Song(title: "Song \($0)", duration: 3, copySeconds: 3) }
+        try connect(songs: songs)
+        goOffline()
+        coordinator.playSavedTrackOffline(index: 0)
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" }, "precondition: the copy plays")
+        for (index, song) in songs.enumerated() {
+            XCTAssertTrue(runMain(upTo: 7) { self.store.index().value == index }, "song \(index) never started (at \(String(describing: store.index().value)))")
+            pass(1.5)
+            XCTAssertEqual(store.index().value, index)
+            XCTAssertEqual(audio.getNowPlayingManager().getCurrentTrackTitle(), song.title)
+            XCTAssertEqual(coordinator.getCurrentInterpolatedTime().time, 1.5, accuracy: 0.9, "the clock of song \(index)")
+        }
+        XCTAssertTrue(runMain(upTo: 6) { self.audio.getPlayerState() != "Playing" }, "a song played again after the last one")
+    }
+
+    // MARK: - Where LMS is moved to
+
+    /// Answers `status <from> <count>` for a queue with these ids, as LMS does.
+    private func queueHolds(_ ids: [String], current: Int = 0) {
+        queueReply = { body in
+            guard let match = body.range(of: #""status",\d+,\d+"#, options: .regularExpression) else { return nil }
+            let numbers = body[match].split(separator: ",").compactMap { Int($0) }
+            let (from, count) = (numbers[0], numbers[1])
+            let head = #"{"result":{"mode":"play","time":1,"playlist repeat":0,"playlist_cur_index":\#(current),"playlist_tracks":\#(ids.count)"#
+            guard from < ids.count else { return head + "}}" }
+            let rows = (from..<min(ids.count, from + count)).map { #"{"playlist index":\#($0),"id":\#(ids[$0])}"# }
+            return head + #","playlist_loop":["# + rows.joined(separator: ",") + "]}}"
+        }
+    }
+
+    /// The copy of the first of `songs`, at playlist index 600, plays while
+    /// the connection is down; `offline` runs, then the server is back.
+    private func playSong600OfflineAndReconnect(songs: [Song] = [Song(title: "Far down", duration: 60, copySeconds: 60)],
+                                                offline: (() -> Void)? = nil) throws {
+        if offline == nil { SlimProtoConnectionManager.reconnectDelay = 0.3 }   // the fourth failure in a row waits 10 s
+        try connect(songs: songs, first: 600)
+        let port = slim.port
+        slim.stop()
+        XCTAssertTrue(runMain(upTo: 5) { !self.coordinator.isConnected }, "precondition: the connection dropped")
+        coordinator.playSavedTrackOffline(index: 600)
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" }, "precondition: the copy plays")
+        offline?()
+        slim = try SlimServer(port: port)
+        XCTAssertTrue(runMain(upTo: 40) { self.slim.helo(ofConnection: 0) != nil }, "precondition: reconnected")
+        speak()
+    }
+
+    /// A queue of 3,000 with song 1600 at `index`.
+    private func queueOf3000(song1600At index: Int) -> [String] {
+        (0..<3000).map { $0 == index ? "1600" : "\(5000 + $0)" }
+    }
+
+    func testBackOnlineLMSIsMovedToASongFarDownTheQueue() throws {
+        queueHolds((0..<700).map { "\(1000 + $0)" })
+        try playSong600OfflineAndReconnect()
+        XCTAssertTrue(runMain(upTo: 10) { !self.jumps().isEmpty }, "LMS was not moved to the song")
+        let playhead = audio.getAudioPlayerTimeForFallback()
+        assertOneJump(to: 600, at: playhead)
+        XCTAssertEqual(audio.getPlayerState(), "Playing", "the music stopped")
+    }
+
+    func testBackOnlineASongThatMovedFarAwayIsFound() throws {
+        queueHolds(queueOf3000(song1600At: 2600))
+        try playSong600OfflineAndReconnect()
+        XCTAssertTrue(runMain(upTo: 10) { !self.jumps().isEmpty }, "LMS was not moved to the song")
+        assertOneJump(to: 2600, at: audio.getAudioPlayerTimeForFallback())
+    }
+
+    /// A part of the queue got no answer: the song may be in it.
+    func testBackOnlineASongIsNotGivenUpWhilePartOfTheQueueIsUnread() throws {
+        queueHolds(queueOf3000(song1600At: 2600))
+        let whole = queueReply
+        queueReply = { $0.contains(#""status",500,"#) ? "no answer" : whole?($0) }
+        try playSong600OfflineAndReconnect()
+        pass(5)
+        XCTAssertEqual(audio.getPlayerState(), "Playing", "the music stopped")
+        XCTAssertEqual(jumps(), [])
+    }
+
+    /// The song moved to where a shorter one was: it has not ended.
+    func testBackOnlineAMovedSongIsJudgedByItsOwnLength() throws {
+        queueHolds((0..<700).map { $0 == 601 ? "1600" : "\(5000 + $0)" })
+        try playSong600OfflineAndReconnect(songs: [Song(title: "Long", duration: 60, copySeconds: 60),
+                                                   Song(title: "Short", duration: 3, copySeconds: 3)],
+                                           offline: { self.pass(4) })
+        XCTAssertTrue(runMain(upTo: 10) { !self.jumps().isEmpty }, "LMS was not moved to the song")
+        assertOneJump(to: 601, at: audio.getAudioPlayerTimeForFallback())
+    }
+
+    /// LMS forgot the player: it loads its queue in another order and starts it from the top.
+    private func lmsStartsTheQueueAgain(autostart: Character = "1") throws -> StallingStream {
+        let first = try StallingStream(audioSeconds: 60, ofSeconds: 60)
+        coordinator.didStartDirectStream(url: first.url, format: "WAV", startTime: 0, replayGain: 1, autostart: autostart.asciiValue!)
+        return first
+    }
+
+    func testAForgottenPlayerIsMovedToTheSongItsCopyPlays() throws {
+        queueHolds(queueOf3000(song1600At: 2600))
+        try playSong600OfflineAndReconnect(offline: { self.pass(4) })
+        let heard = coordinator.getCurrentTimeForSaving()
+        let first = try lmsStartsTheQueueAgain()
+        defer { first.stop() }
+        XCTAssertTrue(audio.isSilentRecoveryMuted, "precondition: taken for a forgotten player's restart")
+        XCTAssertTrue(runMain(upTo: 10) { !self.jumps().isEmpty }, "the song was taken for a removed one")
+        assertOneJump(to: 2600, at: heard)
+    }
+
+    /// Paused at about 3 s while offline, then LMS starts its queue again.
+    private func pauseOfflineThenLMSForgets(autostart: Character = "1") throws -> StallingStream {
+        try playSong600OfflineAndReconnect(offline: {
+            self.pass(3)
+            self.coordinator.offlinePlayerCommand("pause")
+        })
+        XCTAssertTrue(coordinator.lifeboatPausedLocally, "precondition: paused offline")
+        let first = try lmsStartsTheQueueAgain(autostart: autostart)
+        XCTAssertTrue(audio.isSilentRecoveryMuted, "precondition: taken for a forgotten player's restart")
+        return first
+    }
+
+    /// The same; answers whether that was heard.
+    private func pausedOfflineThenForgotten(autostart: Character = "1", listenFor seconds: TimeInterval) throws -> Bool {
+        let first = try pauseOfflineThenLMSForgets(autostart: autostart)
+        defer { first.stop() }
+        return runMain(upTo: seconds) { self.audio.getPlayerState() == "Playing" && !self.audio.isSilentRecoveryMuted }
+    }
+
+    /// However long the search through LMS's queue takes, its restart stays
+    /// silent and it is moved to the song paused on the phone. The song there
+    /// has to play, muted, before LMS takes the pause that keeps its place.
+    func testAForgottenPlayerPausedOfflineStaysSilentDuringALongSearch() throws {
+        SlimProtoCoordinator.forgottenRestartMuteLimit = 2
+        queueHolds(queueOf3000(song1600At: 2600))
+        let whole = queueReply
+        queueReply = { body in
+            if body.contains(#",500,"tags:"]"#) { Thread.sleep(forTimeInterval: 0.4) }   // seven pages: longer than the mute lasts
+            return whole?(body)
+        }
+        XCTAssertFalse(try pausedOfflineThenForgotten(listenFor: 5), "a paused listener heard music")
+        assertOneJump(to: 2600, at: 3)
+        let restored = try lmsStartsTheQueueAgain(autostart: "0")
+        defer { restored.stop() }
+        pass(1)
+        strm("u")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "LMS loses the paused place")
+        XCTAssertTrue(audio.isSilentRecoveryMuted, "a paused listener heard music")
+    }
+
+    /// The song is not at its old place, and a later page got no answer.
+    func testAForgottenPlayerPausedOfflineIsNotMovedAfterAFailedSearch() throws {
+        queueHolds(queueOf3000(song1600At: 2600))
+        let whole = queueReply
+        queueReply = { $0.contains(#""status",1500,"#) ? "no answer" : whole?($0) }
+        XCTAssertFalse(try pausedOfflineThenForgotten(autostart: "0", listenFor: 6), "a paused listener heard music")
+        strm("u")
+        XCTAssertFalse(runMain(upTo: 2) { self.audio.getPlayerState() == "Playing" }, "a paused listener heard music")
+        XCTAssertEqual(jumps(), [], "moved to whatever is at the old place now")
+        XCTAssertNotEqual(audio.getPlayerState(), "Playing")
+        XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause",1]"#) }, "LMS was not paused")
+        XCTAssertEqual(store.index().value, 600)
+        XCTAssertEqual(store.position().value, 3, accuracy: 1.5)
+    }
+
+    /// LMS fades its restart in: the song waits for a 'u', which here comes
+    /// after the mute's time is up. A Play pressed once LMS has paused counts.
+    func testALateUnpauseOfAForgottenPlayersRestartIsNotHeard() throws {
+        SlimProtoCoordinator.forgottenRestartMuteLimit = 2
+        SlimProtoCoordinator.queueLookupLimit = 2.5
+        queueHolds(queueOf3000(song1600At: 2600))
+        let whole = queueReply
+        queueReply = { body in
+            if body.contains(#",500,"tags:"]"#) { Thread.sleep(forTimeInterval: 0.5) }   // longer than the mute lasts
+            return whole?(body)
+        }
+        let first = try pauseOfflineThenLMSForgets(autostart: "0")
+        defer { first.stop() }
+        XCTAssertTrue(runMain(upTo: 12) { !self.audio.isSilentRecoveryMuted }, "precondition: the mute's time is up")
+        strm("u")
+        XCTAssertFalse(runMain(upTo: 2) { self.audio.getPlayerState() == "Playing" }, "a paused listener heard music")
+        XCTAssertTrue(web.requests(since: 0).contains { $0.contains(#"["pause","1"]"#) }, "LMS was not paused")
+        strm("p")
+        pass(2)
+        strm("u")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "a later Play was held")
+    }
+
+    /// A strm command without a stream, over the connection.
+    private func strm(_ command: Character) {
+        let frame = Data([command.asciiValue!, UInt8(ascii: "0"), UInt8(ascii: "w")]) + Data(count: 21)
+        slim.send(Data([0, UInt8(frame.count + 4)]) + Data("strm".utf8) + frame, thenClose: false)
+    }
+
+    // MARK: - Paused online, then Play offline
+
+    /// The first of two songs streams for 5 s; then its copy is there too.
+    private func playFor5s() throws {
+        try connect(songs: [Song(title: "This", duration: 20), Song(title: "Next", duration: 40, copySeconds: 40)])
+        store.setIndex(0)
+        lmsPlaysTheSong(until: 5, duration: 20)
+        strm()
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" && self.audio.pushStreamState().completedNaturally },
+                      "precondition: the song plays, all of it downloaded")
+        pass(5)
+        try WebServer.silentWAV(seconds: 20).write(to: folder.appendingPathComponent("1000.audio"))
+    }
+
+    /// LMS pauses, then can't be reached any more.
+    private func pauseOnline() {
+        strm("p")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Paused" }, "precondition: paused")
+        goOffline()
+    }
+
+    private func playOffline() {
+        XCTAssertTrue(runMain(upTo: 15) { self.coordinator.savedMusicOffer != nil }, "precondition: the app offers the saved music")
+        coordinator.offlinePlayerCommand("play")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "Play did nothing")
+    }
+
+    /// Opening the app while LMS can't be reached drops what the paused song had
+    /// buffered; the app gives up waiting for LMS and is paused again.
+    private func openTheApp() {
+        audio.enableSilentRecoveryMode()
+        pass(1)
+        audio.pause()
+        audio.disableSilentRecoveryMode()
+    }
+
+    private func assertTheSongGoesOnFrom5s(file: StaticString = #filePath, line: UInt = #line) {
+        pass(3)
+        XCTAssertEqual(store.index().value, 0, "the rest of the song was skipped", file: file, line: line)
+        XCTAssertEqual(audio.getAudioPlayerTimeForFallback(), 8, accuracy: 1.5, file: file, line: line)
+    }
+
+    func testPlayOfflineAfterTheBufferWasDroppedGoesOnWithTheSongsCopy() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        playOffline()
+        assertTheSongGoesOnFrom5s()
+    }
+
+    /// The offer finds the song in the saved plan.
+    func testADroppedSongGoesOnWithNoIndexSaved() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        store.remove(.index)
+        playOffline()
+        assertTheSongGoesOnFrom5s()
+    }
+
+    /// Our place offline would move every player of the group.
+    func testInASyncGroupADroppedSongIsNotReplacedByItsCopy() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        settings.saveSyncGroupID("1234567890")
+        coordinator.lifeboatPausedLocally = true
+        coordinator.offlinePlayerCommand("play")
+        pass(1)
+        XCTAssertTrue(audio.songAudioDropped, "the copy was started")
+    }
+
+    func testANextSongOnlyQueuedLeavesThePausedOneDropped() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        let next = folder.appendingPathComponent("1001.audio").absoluteString
+        audio.startPushStreamPlayback(url: next, format: "WAV", isGapless: true)
+        XCTAssertTrue(audio.songAudioDropped, "until the next song starts")
+        audio.startPushStreamPlayback(url: next, format: "WAV")
+        XCTAssertFalse(audio.songAudioDropped, "a song started afresh")
+    }
+
+    // MARK: - The volume of an offline Play
+
+    private static let fade: [UInt32] = [2304, 1538, 973, 275, 70, 18]   // LMS's steps down from volume 50
+
+    private func audg(_ gains: UInt32..., dvc: UInt8 = 1) { audg(gains, dvc: dvc) }
+    private func audg(_ gains: [UInt32], dvc: UInt8 = 1) {
+        for gain in gains {
+            let bytes = withUnsafeBytes(of: gain.bigEndian) { Data($0) }
+            slim.send(Data([0, 22]) + Data("audg".utf8) + Data(count: 8) + Data([dvc, 255]) + bytes + bytes, thenClose: false)
+        }
+    }
+
+    /// LMS has this volume (nil: it doesn't say) and sends the frames; the app has time to ask.
+    private func lmsVolume(_ volume: Double?, _ gains: UInt32..., dvc: UInt8 = 1) {
+        listenersVolume = volume
+        audg(gains, dvc: dvc)
+        pass(1)
+    }
+
+    private func pauseFade(from gain: UInt32 = 3840) {
+        audg([gain] + Self.fade.filter { $0 < gain } + [0])
+        strm("p")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Paused" && self.outputVolume == 0 }, "precondition: paused, faded out")
+    }
+
+    private func resumeFade(to gain: UInt32) {
+        audg(0)
+        strm("u")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "precondition: resumed")
+        audg(Self.fade.reversed().filter { $0 < gain } + [gain])
+    }
+
+    private var outputVolume: Float { audio.audioPlayer.currentOutputVolume }
+
+    private func assertOfflinePlayIsHeard(at gain: UInt32, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
+        if coordinator.isConnected { goOffline(file: file, line: line) }
+        playOffline()
+        XCTAssertEqual(outputVolume, Float(gain) / 65536, accuracy: 0.00001, message, file: file, line: line)
+    }
+
+    func testPlayOfflineAfterAnOnlinePauseIsHeard() throws {
+        try playFor5s()
+        lmsVolume(50, 3840, 3840)
+        pauseFade()
+        assertOfflinePlayIsHeard(at: 3840, "from the paused buffer")
+        audio.setVolume(0)
+        coordinator.playSavedTrackOffline(index: 1)
+        XCTAssertTrue(runMain(upTo: 5) { self.store.index().value == 1 && self.audio.getPlayerState() == "Playing" }, "precondition: the copy plays")
+        XCTAssertEqual(outputVolume, 3840 / 65536, accuracy: 0.00001, "from a saved copy")
+    }
+
+    func testPlayOfflineWhileMutedStaysSilent() throws {
+        try playFor5s()
+        lmsVolume(-50, 0, 0, 0)
+        pauseFade()   // LMS fades from the full volume although muted
+        assertOfflinePlayIsHeard(at: 0)
+    }
+
+    func testPlayOfflineUsesTheLastVolumeSetWhilePaused() throws {
+        try playFor5s()
+        lmsVolume(100, 65536, 65536)
+        pauseFade(from: 65536)
+        lmsVolume(90, 37120)
+        lmsVolume(50, 3840)
+        resumeFade(to: 3840)
+        pass(1)
+        pauseFade()
+        assertOfflinePlayIsHeard(at: 3840)
+    }
+
+    func testPlayOfflineAfterFixedOutputWasTurnedOff() throws {
+        try playFor5s()
+        lmsVolume(100, 65536, dvc: 0)
+        lmsVolume(50, 3840)
+        pauseFade()
+        assertOfflinePlayIsHeard(at: 3840)
+    }
+
+    func testAnotherServersVolumeIsNotUsed() throws {
+        try playFor5s()
+        let other = try WebServer()
+        defer { other.stop() }
+        other.respond { _ in (200, #"{"result":{"player_connected":1,"mixer volume":100}}"#) }
+        settings.serverWebPort = other.port
+        lmsVolume(nil, 65536, 65536)
+        XCTAssertTrue(other.requests(since: 0).contains { $0.contains(#""tags:"]"#) }, "precondition: the other server was asked")
+        settings.serverWebPort = web.port   // muted there
+        audg(0)
+        strm("p")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Paused" && self.outputVolume == 0 }, "precondition: paused, muted")
+        assertOfflinePlayIsHeard(at: 0)
+    }
+
+    /// LMS that no longer has our player answers with what it saved for it once.
+    func testAVolumeFromAnLMSWithoutOurPlayerIsNotUsed() throws {
+        try playFor5s()
+        queueReply = { body in body.contains(#""tags:"]"#) ? #"{"result":{"player_connected":0,"mixer volume":100}}"# : nil }
+        lmsVolume(nil, 3840, 3840)
+        pauseFade()
+        assertOfflinePlayIsHeard(at: 0)
+    }
+
+    func testAnUnknownVolumeIsLeftAsItIs() throws {
+        try playFor5s()
+        lmsVolume(nil, 3840, 3840)
+        pauseFade()
+        assertOfflinePlayIsHeard(at: 0)
+    }
+
+    #endif
+
+    // MARK: - A cut download
+
+    /// LMS's answers while the only song plays: its clock stops at `end`, where the audio does.
+    private func lmsPlaysTheSong(until end: Double, duration: Int = 60) {
+        let start = Date()
+        queueReply = { [weak self] body in
+            guard body.contains(#"["status","-","#) else { return nil }
+            let time = min(Date().timeIntervalSince(start), end)
+            let volume = self?.listenersVolume.map { #""mixer volume":\#($0),"# } ?? ""
+            return #"{"result":{\#(volume)"player_connected":1,"mode":"play","time":\#(time),"duration":\#(duration),"playlist_cur_index":0,"playlist_tracks":1}}"#
+        }
+    }
+
+    /// 20 of the song's 60 seconds arrive; LMS is asked to go on 3 s into it.
+    private func cutADownloadAt20() throws {
+        try connect(songs: [Song(title: "Cut", duration: 60)])
+        store.setIndex(0)
+        web.holdRequests(containing: #"["status","-",1]"#)
+        lmsPlaysTheSong(until: 60)
+        strm()   // 20 of its 60 seconds arrive
+        XCTAssertTrue(runMain(upTo: 10) { self.web.heldCount(containing: #"["status","-",1]"#) == 1 }, "precondition: the cut was noticed")
+        pass(3)
+        let playhead = audio.getAudioPlayerTimeForFallback()
+        web.releaseHeld(with: #"{"result":{"mode":"play","time":3,"playlist_cur_index":0,"playlist_tracks":1}}"#)
+        XCTAssertTrue(runMain(upTo: 5) { !self.jumps().isEmpty }, "nothing resumes the song when its buffer ends")
+        assertOneJump(to: 0, at: playhead)
+    }
+
+    func testADownloadCutOnALiveConnectionIsResumed() throws {
+        try cutADownloadAt20()
+
+        // LMS sends the rest, and it ends at the same place: the file is
+        // shorter than LMS says. That is the end of the song.
+        let rest = try StallingStream(audioSeconds: 20 - Int(offset(ofJump: jumps().first)), ofSeconds: 20)
+        defer { rest.stop() }
+        let decodeEnds = slim.statCount("STMd")
+        coordinator.didStartDirectStream(url: rest.url, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
+        pass(1)
+        rest.cut()
+        XCTAssertTrue(runMain(upTo: 10) { self.staysLive(); return self.slim.statCount("STMd") > decodeEnds },
+                      "LMS never hears that the song ended")
+        XCTAssertEqual(jumps().count, 1, "the end of the song was fetched again and again")
+    }
+
+    /// A bad link cuts the new stream too, near the same place but before it
+    /// brought even what had been buffered: the song goes on.
+    func testASecondCutCloseToTheFirstIsResumedToo() throws {
+        try cutADownloadAt20()
+        let rest = try StallingStream(audioSeconds: 14, ofSeconds: 57)
+        defer { rest.stop() }
+        let decodeEnds = slim.statCount("STMd")
+        coordinator.didStartDirectStream(url: rest.url, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
+        pass(1)
+        rest.cut()
+        XCTAssertTrue(runMain(upTo: 10) { self.staysLive(); return self.jumps().count == 2 }, "the rest of the song is skipped")
+        XCTAssertEqual(slim.statCount("STMd"), decodeEnds)
+    }
+
+    /// The same with the audio already out when the connection to the stream breaks.
+    func testADownloadCutAfterItsBufferRanDryIsResumed() throws {
+        let stalling = try StallingStream(audioSeconds: 4, ofSeconds: 60)
+        defer { stalling.stop() }
+        try connect(songs: [Song(title: "Cut", duration: 60)])
+        store.setIndex(0)
+        lmsPlaysTheSong(until: 4)
+        coordinator.didStartDirectStream(url: stalling.url, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" }, "precondition: the song plays")
+        XCTAssertTrue(runMain(upTo: 10) { self.audio.getPlayerState() != "Playing" }, "precondition: the buffer runs dry")
+        speak()
+        stalling.cut()
+        XCTAssertTrue(runMain(upTo: 10) { !self.jumps().isEmpty }, "nothing resumes the song")
+        assertOneJump(to: 0, at: 4)
+        XCTAssertEqual(web.requests(since: 0).filter { $0.contains(#"["pause","1"]"#) }, [], "resumed paused")
+    }
+
+    #if os(iOS)
+    /// The next song's download is cut while this one plays, and its copy
+    /// (another sample rate) can't continue the stream.
+    private func cutTheNextSongWhileThisOnePlays(file: StaticString = #filePath, line: UInt = #line) throws {
+        try connect(songs: [Song(title: "This", duration: 6), Song(title: "Next", duration: 24, copySeconds: 24, copyRate: 48_000),
+                            Song(title: "Other", duration: 18, copySeconds: 18, copyRate: 48_000)])
+        store.setIndex(0)
+        try strm(downloading: 6)
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" && self.audio.pushStreamState().completedNaturally },
+                      "precondition: the song plays, all of it downloaded", file: file, line: line)
+        pass(2)
+        speak()
+        try strm(downloading: 5)   // of its 24 s
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.pushStreamState().decodingAhead }, "precondition: the next song is loading",
+                      file: file, line: line)
+        pass(1)
+    }
+
+    private func assertTheNextSongFollowsFromItsBeginning(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(store.index().value, 0, file: file, line: line)
+        XCTAssertGreaterThan(audio.getAudioPlayerTimeForFallback(), 2, "this song was cut short", file: file, line: line)
+        XCTAssertTrue(runMain(upTo: 20) { self.staysLive(); return self.store.index().value == 1 }, "the next song never started", file: file, line: line)
+        pass(3)
+        XCTAssertEqual(audio.getAudioPlayerTimeForFallback(), 3, accuracy: 1, "the next song did not start at its beginning", file: file, line: line)
+        XCTAssertEqual(coordinator.getCurrentInterpolatedTime().time, 3, accuracy: 1, file: file, line: line)
+    }
+
+    func testACopyThatCannotContinueTheNextSongStartsItAtItsBeginningOffline() throws {
+        try cutTheNextSongWhileThisOnePlays()
+        goOffline()
+        assertTheNextSongFollowsFromItsBeginning()
+        XCTAssertEqual(audio.getNowPlayingManager().getCurrentTrackTitle(), "Next")
+        pass(4)   // past the 5 s of it that had been downloaded
+        XCTAssertEqual(audio.getPlayerState(), "Playing", "the song ended where its download was cut")
+        XCTAssertEqual(audio.getAudioPlayerTimeForFallback(), 7, accuracy: 1.5)
+        XCTAssertEqual(store.index().value, 1)
+    }
+
+    /// Connected, LMS starts that song at the same moment and goes on as
+    /// usual once it has decoded.
+    func testACopyThatCannotContinueTheNextSongStartsItAtItsBeginningOnline() throws {
+        try cutTheNextSongWhileThisOnePlays()
+        let decodeEnds = slim.statCount("STMd")
+        assertTheNextSongFollowsFromItsBeginning()
+        XCTAssertTrue(runMain(upTo: 40) { self.staysLive(); return self.slim.statCount("STMd") > decodeEnds },
+                      "LMS never heard that the song was decoded")
+        XCTAssertEqual(audio.pushStreamState().decodedEndSeconds ?? 0, 24, accuracy: 1, "not the whole song")
+        XCTAssertEqual(store.index().value, 1)
+    }
+
+    /// Another song was put in front of it while it waited.
+    func testAQueueEditDoesNotPutAnotherSongInItsPlace() throws {
+        func row(_ index: Int, _ id: Int, _ duration: Int) -> String {
+            #"{"playlist index":\#(index),"id":\#(id),"title":"Song \#(id)","duration":\#(duration)}"#
+        }
+        try cutTheNextSongWhileThisOnePlays()
+        planReply = #"{"result":{"mode":"play","time":3,"playlist_cur_index":0,"playlist_tracks":3,"playlist_loop":["#
+            + [row(0, 1000, 6), row(1, 1002, 18), row(2, 1001, 24)].joined(separator: ",") + "]}}"
+        XCTAssertTrue(runMain(upTo: 8) { self.staysLive(); return self.plannedIDs == ["1000", "1002", "1001"] },
+                      "precondition: the app has the new queue (\(plannedIDs))")
+        let decodeEnds = slim.statCount("STMd")
+        XCTAssertTrue(runMain(upTo: 50) { self.staysLive(); return self.slim.statCount("STMd") > decodeEnds })
+        XCTAssertEqual(audio.pushStreamState().decodedEndSeconds ?? 0, 24, accuracy: 1, "another song's copy was played")
+        XCTAssertEqual(store.index().value, 2)
+        XCTAssertEqual(audio.getNowPlayingManager().getCurrentTrackTitle(), "Song 1001")
+    }
+
+    /// The ids of the plan the app has saved, in queue order.
+    private var plannedIDs: [String] {
+        let plan = (try? Data(contentsOf: folder.appendingPathComponent("plan.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return (plan?["tracks"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    }
+    #endif
+}
+
+/// Serves the start of a WAV, then nothing until `cut` closes the connection.
+/// A whole one ends with the connection, as LMS's streams do.
+private final class StallingStream {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "OfflineRecoveryTests.stream")
+    private var connections: [NWConnection] = []
+
+    init(audioSeconds: Int, ofSeconds: Int) throws {
+        let whole = WebServer.silentWAV(seconds: ofSeconds)
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: \(whole.count)\r\n\r\n"
+        let start = Data(head.utf8) + whole.prefix(audioSeconds * 44_100 * 4)
+        listener = try loopbackListener()
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self = self else { return }
+            self.connections.append(connection)
+            connection.start(queue: self.queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
+                connection.send(content: start, completion: .contentProcessed { _ in
+                    if audioSeconds == ofSeconds { connection.cancel() }
+                })
+            }
+        }
+        try startAndWait(listener, on: queue)
+    }
+
+    var url: String { "http://127.0.0.1:\(listener.port?.rawValue ?? 0)/cut.wav" }
+    func cut() { queue.sync { connections.forEach { $0.cancel() } } }
+    func stop() { cut(); listener.cancel() }
+}

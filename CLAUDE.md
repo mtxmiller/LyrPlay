@@ -34,20 +34,22 @@ For the CLI build → install → launch loop on a connected iPhone, see the wik
 Unit test targets exist on both platforms (Swift Testing + XCTest). Run them before claiming a change works:
 
 ```bash
-# tvOS — -only-testing keeps it to the unit suite (the UI runner also loads since 2026-10-23, bd 39m fixed)
+# tvOS — -only-testing keeps the run to the unit suite (the UI test runner loads too)
 xcodebuild test -workspace LMS_StreamTest.xcworkspace -scheme LMS_StreamTest-tvOS \
   -destination 'platform=tvOS Simulator,name=Apple TV 4K (3rd generation)' \
-  -parallel-testing-enabled NO -only-testing:LMS_StreamTest-tvOSTests
+  -parallel-testing-enabled NO -collect-test-diagnostics never -only-testing:LMS_StreamTest-tvOSTests
 
 # iOS — device name must exist on the LATEST installed iOS runtime
 # (xcodebuild implies OS:latest; a name that only exists on an older runtime
 # fails with "Unable to find a device matching"). Check: xcrun simctl list devices available
 xcodebuild test -workspace LMS_StreamTest.xcworkspace -scheme LMS_StreamTest \
   -destination 'platform=iOS Simulator,name=iPhone 17' \
-  -parallel-testing-enabled NO -only-testing:LMS_StreamTestTests
+  -parallel-testing-enabled NO -collect-test-diagnostics never -only-testing:LMS_StreamTestTests
 ```
 
 Always `-parallel-testing-enabled NO` (the shared schemes have it off too): with parallel testing, xcodebuild runs on a *clone* of the simulator ("Clone 2 of iPhone 17" in `~/Library/Developer/XCTestDevices`) that Xcode 27 does not reliably delete — 93 clones had piled up by 2026-10-25. The suites are small, so nothing is lost. `scripts/smoke/sweep_clones.sh` removes leftovers from interrupted runs; the cut-build gate runs it.
+
+`-collect-test-diagnostics never`: without it xcodebuild sometimes sits for 10 minutes after the tests have passed ("Failure collecting diagnostics from simulator: Timed out after 600.0 sec", seen on both simulators 2026-12-24). A warm run is under a minute per platform; if one takes much longer, look for that line.
 
 The full unit suites pass on both platforms. If a test fails, investigate — don't pre-attribute it to a known-failing list.
 
@@ -75,12 +77,12 @@ This project uses [bd (beads)](https://github.com/steveyegge/beads) for issue tr
 
 ## Critical Rules
 
-1. **NO ASSUMPTIONS** — Verify everything against the code and reference repos. Use adversarial review when making changes to critical systems (audio pipeline, SlimProto, recovery).
+1. **Check claims against the code and reference repos** — before stating how something behaves, read the Swift source or the squeezelite/slimserver reference (see Reference Sources). Use adversarial review when making changes to critical systems (audio pipeline, SlimProto, recovery).
 2. **Never manually manage AVAudioSession** — BASS handles all session lifecycle via `BASS_CONFIG_IOS_SESSION`. Manual management causes silent audio failures and conflicts.
 3. **Never add an Intents Extension for Siri** — INPlayMediaIntent is handled in the main app via `SiriMediaHandler` in AppDelegate. This is an App Store validation constraint.
 4. **Never simplify playlist jump recovery to a simple seek** — Playlist jump is atomic (track index + time offset). Simple seek breaks when the playlist position has changed during backgrounding. Always use noplay=0 (start playing), then pause in callback if needed — noplay=1 breaks position recovery after server timeout.
 5. **Never change the bundle ID** — `elm.LMS-StreamTest` is locked for App Store continuity.
-6. **Don't add logic to InterruptionManager** — It's a legacy stub. All interruption handling lives in `PlaybackSessionController`.
+6. **Keep interruption handling in `PlaybackSessionController`** — Audio interruptions and route changes are handled only there.
 7. **Don't refactor singletons** — `AudioManager.shared` and `SettingsManager.shared` are singletons by design. CarPlay and main app share the same instances.
 8. **Never create a new SlimProtoCoordinator when one exists** — CarPlay and main app share the same coordinator via `AudioManager.shared`. Creating a second one stops playback. See `ContentView.init()` for the reuse pattern.
 9. **Connection liveness decides recovery, not background time** — `connectionIsLive` (a server frame within 10s on this connection) picks resume-in-place vs reconnect + playlist jump. LMS closes a player it hasn't heard from for 15s, and a suspended app can't answer. Test both paths if changing it (the simulator harness can freeze the app with SIGSTOP to imitate suspension).
@@ -96,7 +98,8 @@ This project uses [bd (beads)](https://github.com/steveyegge/beads) for issue tr
 - `ContentView.swift` — Main SwiftUI view with Material WebView
 
 ### Audio Pipeline
-- `AudioPlayer.swift` — BASS integration, push stream logic, gapless transitions
+- `AudioPlayer.swift` — BASS integration, gapless transitions
+- `AudioStreamDecoder.swift` — BASS push stream (created with `STREAMPROC_PUSH`, fed with `BASS_StreamPutData`)
 - `AudioManager.swift` — Singleton coordinating audio components
 - `PlaybackSessionController.swift` — Interruptions, remote commands, CarPlay/lock screen commands, position saving
 
@@ -110,7 +113,7 @@ This project uses [bd (beads)](https://github.com/steveyegge/beads) for issue tr
 2. **JSON-RPC (HTTP)**: Metadata queries, playlist operations, browse commands — stateless requests. Don't mix these up.
 
 ### Push Stream Data Flow (Gapless)
-Network data → `SlimProtoCommandHandler` → `AudioPlayer.pushStreamProc` (BASS push stream buffer) → BASS pulls and decodes → sync callback fires at track boundary → next track loads. Write position tracking drives boundary detection.
+Network data → `SlimProtoCommandHandler` → the push stream in `AudioStreamDecoder.swift` (BASS push stream buffer) → BASS pulls and decodes → sync callback fires at track boundary → next track loads. Write position tracking drives boundary detection.
 
 ### Playlist Jump Recovery
 Atomic track+position recovery via JSON-RPC `playlist jump` with `timeOffset`. Used for all reconnection scenarios (lock screen, CarPlay, backgrounding). Position saved to UserDefaults on pause, route change, disconnect, and backgrounding. See `performPlaylistRecovery()` in `SlimProtoCoordinator.swift`.
@@ -151,19 +154,19 @@ We're building a Swift squeezelite. Always consult these when implementing or de
 
 ## Current Work
 
-For open work and what's in flight: run `bd ready` for the issue queue and read the latest `Releases/v1.7.X.md` in the wiki for the in-progress release's scope and status. Don't rely on a hardcoded "current work" list here — it rots.
+For open work and what's in flight: run `bd ready` for the issue queue and read the newest `Releases/v<version>.md` in the wiki for the in-progress release's scope and status. Don't rely on a hardcoded "current work" list here — it rots.
 
 ## Deep Documentation
 
 **Read the matching `Architecture/*.md` BEFORE grepping Swift source for any debug or design task in an architecture-touching area.** It gives you the trigger taxonomy, gating logic, and flow diagrams without having to reconstruct them.
 
-The wiki is an Obsidian vault at `wiki/` in the main checkout. It is gitignored (private notes, never commit it), so it does not exist in worktrees — use the main checkout's absolute path there. Architecture topics: Audio Pipeline, CarPlay, Gapless Playback, Position Recovery, SlimProto Protocol, Material WebView Injection, Server Failover, Reconnection.
+The wiki is an Obsidian vault at `wiki/` in the main checkout. It is gitignored (private notes, never commit it), so it does not exist in worktrees — use the main checkout's absolute path there. Architecture topics include Audio Pipeline, CarPlay, Gapless Playback, Position Recovery, SlimProto Protocol, Material WebView Injection, Server Failover, HTTPS & Connections, tvOS Target.
 
 Also: `Releases/` for shipped-feature changelogs, `Decisions/` for architectural decision records.
 
 ## Skill routing
 
-Skills are available for common workflows (e.g. `investigate` for bugs, `code-review` for reviews, `cut-build` for TestFlight builds). Use one when it clearly fits the request — don't force a skill onto a quick question or a simple push.
+Skills are available for common workflows (e.g. `code-review` for reviews, `cut-build` for TestFlight builds). Use one when it clearly fits the request — don't force a skill onto a quick question or a simple push.
 
 # Coding
 
