@@ -7563,8 +7563,13 @@ extension SlimProtoCoordinator {
     }
 
     /// Play on the phone from the paused buffer, then the copies: LMS isn't
-    /// asked (it can't be reached).
-    private func resumeOfflineFromPause() {
+    /// asked (it can't be reached). `offer`: where the caller found the saved music goes on.
+    private func resumeOfflineFromPause(_ offer: SavedMusicOffer? = nil) {
+        if audioManager.songAudioDropped, let index = offer?.index ?? RecoveryStore.shared.index().value,
+           playLifeboatTrackNow(index: index, from: offer?.position ?? getCurrentTimeForSaving()) {
+            os_log(.default, log: logger, "📴 Offline: the paused audio was dropped - playing the copy of track %d", index)
+            return
+        }
         userPausePendingSince = nil
         userPauseIntent = nil
         lifeboatPausedLocally = false
@@ -7687,8 +7692,9 @@ extension SlimProtoCoordinator {
         // back to the copy, not restart LMS's stream over it.
         let pressed = audibleRecoveryTarget
         if audioManager.getPlayerState() == "Paused" && !overLiveLink {
+            let offer = savedMusicFromLastPosition()
             cancelServerRecoveryForCopies()
-            resumeOfflineFromPause()
+            resumeOfflineFromPause(offer)
             return
         }
         // Over a live SlimProto link the paused buffer belongs to a stream
@@ -7798,7 +7804,7 @@ extension SlimProtoCoordinator {
             // Not handleOfflineCommand: on a weak link iOS reports a network and
             // no outage hold is on yet (bd kpu0).
             cancelServerRecoveryForCopies()
-            resumeOfflineFromPause()
+            resumeOfflineFromPause(offer)
             return
         }
         os_log(.info, log: logger, "📴 Offline: playing saved music from track %d at %.1fs", offer.index, offer.position)

@@ -117,7 +117,7 @@ final class OfflineRecoveryTests: XCTestCase {
                 .write(to: folder.appendingPathComponent("\(track.id).audio"))
         }
         let plan = try JSONSerialization.jsonObject(with: JSONEncoder().encode(tracks))
-        try JSONSerialization.data(withJSONObject: ["tracks": plan, "streamFormat": "WAV", "replayGainApplied": false])
+        try JSONSerialization.data(withJSONObject: ["tracks": plan, "streamFormat": "WAV", "replayGainApplied": false, "currentIndex": first])
             .write(to: folder.appendingPathComponent("plan.json"))
 
         let mac = settings.playerMACAddress
@@ -386,15 +386,86 @@ final class OfflineRecoveryTests: XCTestCase {
         slim.send(Data([0, UInt8(frame.count + 4)]) + Data("strm".utf8) + frame, thenClose: false)
     }
 
+    // MARK: - Paused online, then Play offline
+
+    /// The first of two songs streams for 5 s; then its copy is there too.
+    private func playFor5s() throws {
+        try connect(songs: [Song(title: "This", duration: 20), Song(title: "Next", duration: 40, copySeconds: 40)])
+        store.setIndex(0)
+        lmsPlaysTheSong(until: 5, duration: 20)
+        strm()
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" && self.audio.pushStreamState().completedNaturally },
+                      "precondition: the song plays, all of it downloaded")
+        pass(5)
+        try WebServer.silentWAV(seconds: 20).write(to: folder.appendingPathComponent("1000.audio"))
+    }
+
+    /// LMS pauses, then can't be reached any more.
+    private func pauseOnline() {
+        strm("p")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Paused" }, "precondition: paused")
+        goOffline()
+    }
+
+    private func playOffline() {
+        XCTAssertTrue(runMain(upTo: 15) { self.coordinator.savedMusicOffer != nil }, "precondition: the app offers the saved music")
+        coordinator.offlinePlayerCommand("play")
+        XCTAssertTrue(runMain(upTo: 3) { self.audio.getPlayerState() == "Playing" }, "Play did nothing")
+    }
+
+    /// Opening the app while LMS can't be reached drops what the paused song had
+    /// buffered; the app gives up waiting for LMS and is paused again.
+    private func openTheApp() {
+        audio.enableSilentRecoveryMode()
+        pass(1)
+        audio.pause()
+        audio.disableSilentRecoveryMode()
+    }
+
+    private func assertTheSongGoesOnFrom5s(file: StaticString = #filePath, line: UInt = #line) {
+        pass(3)
+        XCTAssertEqual(store.index().value, 0, "the rest of the song was skipped", file: file, line: line)
+        XCTAssertEqual(audio.getAudioPlayerTimeForFallback(), 8, accuracy: 1.5, file: file, line: line)
+    }
+
+    func testPlayOfflineAfterTheBufferWasDroppedGoesOnWithTheSongsCopy() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        playOffline()
+        assertTheSongGoesOnFrom5s()
+    }
+
+    /// The offer finds the song in the saved plan.
+    func testADroppedSongGoesOnWithNoIndexSaved() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        store.remove(.index)
+        playOffline()
+        assertTheSongGoesOnFrom5s()
+    }
+
+    func testANextSongOnlyQueuedLeavesThePausedOneDropped() throws {
+        try playFor5s()
+        pauseOnline()
+        openTheApp()
+        let next = folder.appendingPathComponent("1001.audio").absoluteString
+        audio.startPushStreamPlayback(url: next, format: "WAV", isGapless: true)
+        XCTAssertTrue(audio.songAudioDropped, "until the next song starts")
+        audio.startPushStreamPlayback(url: next, format: "WAV")
+        XCTAssertFalse(audio.songAudioDropped, "a song started afresh")
+    }
+
     // MARK: - A cut download
 
     /// LMS's answers while the only song plays: its clock stops at `end`, where the audio does.
-    private func lmsPlaysTheSong(until end: Double) {
+    private func lmsPlaysTheSong(until end: Double, duration: Int = 60) {
         let start = Date()
         queueReply = { body in
             guard body.contains(#"["status","-","#) else { return nil }
             let time = min(Date().timeIntervalSince(start), end)
-            return #"{"result":{"player_connected":1,"mode":"play","time":\#(time),"duration":60,"playlist_cur_index":0,"playlist_tracks":1}}"#
+            return #"{"result":{"player_connected":1,"mode":"play","time":\#(time),"duration":\#(duration),"playlist_cur_index":0,"playlist_tracks":1}}"#
         }
     }
 
