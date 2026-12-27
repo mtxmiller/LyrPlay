@@ -325,24 +325,27 @@ class SlimProtoCoordinator: ObservableObject {
     /// A forgotten player's queue is loaded again, and with shuffle on its
     /// order is new: the index alone is then another song (bd 2bmd).
     private var reconnectTargetTrack: (id: String, duration: Double)?
-    /// Paused offline and LMS forgot us: see `keepPausedPlace`. Main thread only.
+    /// Paused offline, and LMS forgot us (see `keepPausedPlace`). Main thread only.
     private struct PausedPlace {
-        var target: RecoveryTarget
-        /// The song there: LMS loads a forgotten player's queue again, maybe in a new order.
-        var id: String
-        let duration: Double
+        /// The paused song and where it was in LMS's queue.
+        let id: String
+        var index: Int
         let token = UUID()
-        /// LMS's restart (strm 's') is still to come on this connection.
-        var restartExpected: Bool
-        /// Our stop landed: seen as LMS's strm 'q' (none if it was stopped
-        /// already), and as the answer to the request.
-        var stopSeen = false
-        var stopConfirmed = false
         var stopSentOn: Date?
-        /// Play was pressed while LMS was being stopped or asked where the song is.
-        var playWanted = false
+        var stopConfirmed = false
+        /// Our silent move of the stopped LMS to the paused song is on its way.
+        var moving = false
+        /// Play: the jump to our place is being prepared.
+        var leaving = false
+        /// Next or Previous pressed here, for when LMS is on the paused song.
+        var skip: String?
+        var skipSent = false
     }
-    private var pausedPlace: PausedPlace?
+    private var pausedPlace: PausedPlace? {
+        didSet { if pausedPlace == nil { heldStream = nil } }
+    }
+    /// The last strm 's' that came while a place is kept, not opened: running it opens it.
+    private var heldStream: (() -> Void)?
     /// LMS's forgotten-player restart was muted (it would play the wrong place).
     private var lifeboatRestartMuted = false
     /// Downloaded copies of the queue (ride out network loss, phase 2).
@@ -970,8 +973,14 @@ class SlimProtoCoordinator: ObservableObject {
         let generation = recoveryGeneration
         // Started by a pending resume: so is the recovery that starts over.
         let resuming = resumeRecovery.flatMap { $0.generation == generation ? $0.intent : nil }
+        let wasPausedOffline = lifeboatPausedLocally
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.serverWaitInterval) { [weak self] in
             guard let self = self, self.currentSessionEpoch == epoch else { return }
+            if shouldPlay && self.lifeboatPausedLocally && !wasPausedOffline {
+                os_log(.info, log: self.logger, "[APP-RECOVERY] 🏷️ Not starting over: paused offline since")
+                self.recoverySuspensions = 0
+                return
+            }
             guard self.recoveryGeneration == generation else {
                 // Another recovery ran meanwhile: it owns playback (and the mute).
                 if !shouldPlay { self.silentRecoveryWaiting = false }
@@ -1549,8 +1558,7 @@ class SlimProtoCoordinator: ObservableObject {
             os_log(.info, log: logger, "💾 No current position to save for recovery")
             return
         }
-        // The stopped LMS may still be on another song than the one paused here.
-        guard pausedPlace == nil else { return }
+        guard pausedPlace == nil else { return }  // saved at the pause; LMS may be on another song
         // The reply writes later: the index for the server this was asked
         // on, the position for the server whose audio plays (the same one,
         // except just after a switch of server).
@@ -1584,6 +1592,7 @@ class SlimProtoCoordinator: ObservableObject {
                     return
                 }
 
+                guard self.pausedPlace == nil else { return }
                 // Parse playlist_cur_index - could be Int or String
                 let playlistCurIndex: Int
                 if let indexAsInt = result["playlist_cur_index"] as? Int {
@@ -2290,7 +2299,7 @@ class SlimProtoCoordinator: ObservableObject {
         }
         recoverySuspensions = 0
         silentResumeAwaitingIdentity = nil
-        leavePausedPlace()  // before the mute below: this recovery owns it now
+        pausedPlace = nil  // LMS's next strm is this jump's
 
         if shouldPlay && outageHoldActive {
             audibleRecoveryTarget = target
@@ -2556,9 +2565,8 @@ class SlimProtoCoordinator: ObservableObject {
             return
         }
 
-        // LMS is stopped at (or being stopped for) our paused place: nothing to
-        // restore until Play. `sessionEstablished` sees to it on this connection.
-        if pausedPlace != nil, trigger == .networkRestored || trigger == .none { return }
+        // LMS stays stopped until Play; `sessionEstablished` sees to it on this connection.
+        if pausedPlace != nil { return }
 
         switch trigger {
         case .appOpen:
@@ -2678,7 +2686,7 @@ class SlimProtoCoordinator: ObservableObject {
             recoveryStartsBy = Date().addingTimeInterval(1)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self = self, self.currentSessionEpoch == epoch else { return }
-                guard self.pausedPlace == nil else { return }  // kept since: LMS stays stopped until Play
+                guard self.pausedPlace == nil else { return }
                 // LMS restarts a known playing client itself right after HELO.
                 // Jumping on top of that collides; let the server's restart run
                 // and the outage-hold watchdog retry if it doesn't produce audio.
@@ -2840,7 +2848,10 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         changedAddressListing = nil
         followSavedCopiesServer()  // the saved copies exposed are this socket's server's from here on
         dropRecoveryTargetsOfAnotherServer()
-        holdPausedPlaceOnNewConnection()
+        if pausedPlace != nil {   // LMS may have restarted, or loaded its queue, again
+            pausedPlace?.stopSentOn = nil
+            stopLMSForPausedPlace()
+        }
         serverIdentityProbe.start()
         NotificationCenter.default.post(name: .slimProtoSessionEstablished, object: nil)
     }
@@ -2857,6 +2868,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         playOverUnconfirmedPause = nil
         streamConnectionEpoch += 1
         streamRerequest.void()  // the failed open belonged to this connection
+        heldStream = nil
         serverIdentityProbe.cancel()
         connectionIdentity = nil
         serverVerification = .none
@@ -2882,9 +2894,6 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
             copyDecodeEndHeld = false
             DispatchQueue.main.async { [weak self] in self?.sendTrackDecodeComplete() }  // after this handler's bookkeeping
         }
-
-        // What is buffered is LMS's muted restart, not the song paused here.
-        if pausedPlace != nil { audioManager.stopPushStreamPlayback() }
 
         // UNIFIED RECOVERY: Capture playback state for networkRestored recovery (LMS_StreamTest-6lb)
         let playerState = audioManager.getPlayerState()
@@ -3256,11 +3265,13 @@ extension SlimProtoCoordinator: SlimProtoConnectionManagerDelegate {
 extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {
+        if holdForPausedPlace({ [weak self] in
+            self?.didStartStream(url: url, format: format, startTime: startTime, replayGain: replayGain)
+        }) { return }
         // What a change of server left to stop is stopped before this stream
         // starts (not after), no copy's late result is wanted any more, and
         // a push stream that holds copy audio is freed: this stream plays
         // on the URL player, and an unpause would find the copy's.
-        _ = pausedPlaceLeftByStream(isGapless: false)
         stopStaleCopies()
         copyOwnership.ended()
         freeBufferedCopyAudio()
@@ -3321,6 +3332,9 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     }
 
     func didStartDirectStream(url: String, format: String, startTime: Double, replayGain: Float, autostart: UInt8) {
+        if holdForPausedPlace({ [weak self] in
+            self?.didStartDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain, autostart: autostart)
+        }) { return }
         userPlayUndeliveredSince = nil
         streamArrivedOnEpoch = streamConnectionEpoch
         streamArrivedAt = client.socketServer?.endpoint
@@ -3345,8 +3359,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
             lifeboatCacheCleared = true
             lifeboat.removeAll()  // switched off: don't keep copies around
         }
-        let leftPlace = pausedPlaceLeftByStream(isGapless: expectingGaplessTransition)
-        muteForgottenRestartOverCopies(restartExpected: false)
+        muteForgottenRestartOverCopies()
         streamRerequest.streamStartAccepted()  // after the mute above: it counts as a recovery
         // A saved copy riding out a dead command channel: this strm may be a
         // late landing of the press's jump or play. If LMS can't answer which
@@ -3410,7 +3423,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // only sync groups: LMS starts a playlist jump with it too. The status
         // below tells a sync group.)
         guard lifeboatEnabled, lifeboat.server != nil,
-              !handbacks.isEmpty || lifeboat.hasSavedCopies || leftPlace != nil else {
+              !handbacks.isEmpty || lifeboat.hasSavedCopies else {
             if !isGapless { statElapsedOffset = 0 }  // gapless: the handed-back song still plays
             startDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain,
                               waitForUnpause: waitForUnpause, isGapless: isGapless, copy: nil, connectedSent: false)
@@ -3451,16 +3464,6 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
                 self.savedMusicStartedOffline = riding.startedOffline
                 self.connectionManager.persistForPlayback = true
                 self.beginCopiesOverDeadCommands()
-                return
-            }
-            if let place = leftPlace, !self.pausedDuringCopyDecision,
-               let index = Self.startsPausedSong(id: place.id, status: status) {
-                self.resumePausedPlace(place, at: index) { [weak self] in
-                    guard let self = self, generation == self.copyDecisionGeneration else { return }
-                    self.statElapsedOffset = 0
-                    self.startDirectStream(url: url, format: format, startTime: startTime, replayGain: replayGain,
-                                           waitForUnpause: waitForUnpause, isGapless: false, copy: nil, connectedSent: true)
-                }
                 return
             }
             // LMS paused us meanwhile: start, but play only on its 'u'.
@@ -3847,6 +3850,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     }
 
     private func stopStream(freeCopyAudio: Bool) {
+        if holdForPausedPlace(nil) { return }
         os_log(.info, log: logger, "⏹️ Server stop command")
         streamCommandSerial += 1
         streamRerequest.void()
@@ -3889,12 +3893,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         decodingCopy = nil
         playingCopy = nil
         copyOwnership.ended()  // a splice still under way ends with this stop: its result starts nothing
-        if pausedPlace?.restartExpected == false {
-            pausedPlace?.stopSeen = true
-            if pausedPlace?.stopConfirmed == true { liftLifeboatRestartMute(after: 1.0) }
-        }
         // LMS's forgotten-player restart is q then s: decide before the flags clear.
-        muteForgottenRestartOverCopies(restartExpected: true)
+        muteForgottenRestartOverCopies()
         clearHeldTrackEnd()
         endCopiesOverDeadCommands(reason: "LMS stopped the stream")
         lifeboatActive = false
@@ -3932,8 +3932,6 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         // the window closes — the "backward" leg of the timer-hunting bug.
         if serverTimeUpdatesSuppressed() {
             os_log(.info, log: logger, "⏱️ Skipping time reset on strm 'q' during recovery window")
-        } else if let place = pausedPlace {
-            updateServerTime(position: place.target.position, isPlaying: false)
         } else if reconnectStop {
             // Play recovers to the saved position, so show that instead of 0:00.
             os_log(.info, log: logger, "⏱️ Reconnect stop while paused - lock screen stays at %.2f", shownPosition)
@@ -4848,10 +4846,6 @@ extension SlimProtoCoordinator {
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll: LMS has us disconnected (frozen time %.2f)", serverTime)
                 return
             }
-            if pausedPlace != nil {
-                os_log(.info, log: logger, "⏱️ Ignoring server-time poll: LMS is stopped, our paused place stands (server=%.2f)", serverTime)
-                return
-            }
             // Neither the clock nor the saved track: a save meanwhile would
             // put this time against that target's track (review round 4, F1).
             if savedTargetAwaitsRecovery {
@@ -4975,8 +4969,7 @@ extension SlimProtoCoordinator {
     /// started.
     private var isPlayingOrAboutTo: Bool {
         // Our own Play is on its way: to LMS, or not yet carried out by it.
-        if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil
-            || pausedPlace?.playWanted == true { return true }
+        if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil { return true }
         // A strm 's' whose audio has not begun. The engine may still say
         // "Paused" (the song before) and the clock "stopped".
         let songIsStarting = copyDecisionPending || (pendingUnpauseSTMs && commandHandler.isStreamActive)
@@ -5047,6 +5040,15 @@ extension SlimProtoCoordinator {
 // MARK: - Enhanced Lock Screen Integration with SlimProto Connection Fix
 extension SlimProtoCoordinator {
     
+    /// Paused offline, back online, and LMS is not told yet (or kept stopped at
+    /// our place): the buttons act on the phone, as offline.
+    private var buttonsActOnThePhone: Bool {
+        guard connectionIsLive else { return false }
+        if pausedPlace != nil { return true }
+        return lifeboatPausedLocally && !copiesOverDeadCommands && lifeboatJumpConnection != lastConnectedAt
+            && !silentRecoveryOwnsMute
+    }
+
     func sendLockScreenCommand(_ command: String) {
         os_log(.default, log: logger, "🔒 Lock Screen command: %{public}s", command)
         // Saving a position and the user's intent are the main thread's
@@ -5065,7 +5067,6 @@ extension SlimProtoCoordinator {
             remotePlayIntent = nil
             copyFallbackForPlay = nil
             sendJSONRPCPlayGeneration += 1   // no late retry of a failed Play
-            pausedPlace?.playWanted = false
         }
 
         resumeInPlaceCheck = nil
@@ -5091,7 +5092,7 @@ extension SlimProtoCoordinator {
             os_log(.info, log: logger, "💾 Saved position on pause command for future recovery")
         }
 
-        if !(command.lowercased() == "play" && pausedPlaceTakesPlay), handleOfflineCommand(command.lowercased()) { return }
+        if handleOfflineCommand(command.lowercased()) { return }
 
         if command.lowercased() == "pause" { pauseLocallyForUser() }
 
@@ -5112,7 +5113,6 @@ extension SlimProtoCoordinator {
             if takeOverSilentRecoveryForUserPlay() {
                 return
             }
-            if playFromPausedPlace() { return }
             let intent = UUID()
             remotePlayIntent = intent
             decideResumeRoute { [weak self] route in
@@ -6544,8 +6544,7 @@ extension SlimProtoCoordinator {
     /// (strm q, then s, right after the HELO), far behind the copies we
     /// played. Mute before the restart's stream is created; the correction
     /// jump to our place unmutes.
-    /// `restartExpected`: this is the restart's 'q', its 's' follows.
-    private func muteForgottenRestartOverCopies(restartExpected: Bool) {
+    private func muteForgottenRestartOverCopies() {
         guard !lifeboatRestartMuted, lifeboatUsed || lifeboatActive,
               client.lastHeloWasReconnect, reconnectTarget != nil,
               let connected = lastConnectedAt, Date().timeIntervalSince(connected) < 3 else { return }
@@ -6555,7 +6554,7 @@ extension SlimProtoCoordinator {
         os_log(.info, log: logger, "🛟 LMS restarted a forgotten player over our downloaded copies - muted until we move it")
         // A pause offline ended the outage hold, so no recovery trigger will call it.
         if lifeboatPausedLocally {
-            keepPausedPlace(restartExpected: restartExpected)
+            correctForgottenRestart()
         }
     }
 
@@ -6564,7 +6563,7 @@ extension SlimProtoCoordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, self.lifeboatRestartMuted else { return }
             self.lifeboatRestartMuted = false
-            if self.lifeboatPausedLocally || self.pausedPlace != nil {  // paused here: LMS's restart is not to be heard
+            if self.lifeboatPausedLocally {  // paused here: LMS's restart is not to be heard
                 self.audioManager.pause()
                 self.userPausePendingSince = Date()  // LMS never got that pause: its 'u' may still come
             }
@@ -6575,29 +6574,50 @@ extension SlimProtoCoordinator {
     // MARK: - Paused offline, and LMS forgot us (bd c5ta)
 
     /// LMS restarts a player it forgot, on its own song and time, though we are
-    /// paused elsewhere. Jumping there at once collided with that restart (its
-    /// request took the jump's stream, and LMS skipped to the next song). So LMS
-    /// is only stopped (a pause does nothing while it buffers), and the place is
-    /// kept: Play here, or in Material, jumps to it.
-    private func keepPausedPlace(restartExpected: Bool) {
+    /// paused elsewhere. A jump at once collided with that restart (its request
+    /// took the jump's stream, and LMS skipped to the next song). So LMS is only
+    /// stopped (a pause does nothing while it buffers), its restart is never
+    /// opened, and the phone stays as it was: paused on its own audio. Play
+    /// goes on from there and moves LMS, as after any offline playback.
+    /// - Returns: whether a place is kept now.
+    private func keepPausedPlace() -> Bool {
         dropRecoveryTargetsOfAnotherServer()
-        guard let target = reconnectTarget, let song = reconnectTargetTrack else {
-            correctForgottenRestart()   // no song to look for: the old way
-            return
-        }
+        guard lifeboatPausedLocally, lifeboatUsed || lifeboatActive, !lifeboatRestartMuted, !silentRecoveryOwnsMute,
+              client.lastHeloWasReconnect, let target = reconnectTarget, let song = reconnectTargetTrack,
+              let connected = lastConnectedAt, Date().timeIntervalSince(connected) < 3,
+              lifeboatJumpConnection != connected, settings.loadSyncGroupID() == nil else { return false }
         reconnectTarget = nil
         os_log(.default, log: logger, "🔖 LMS forgot us while we were paused offline - stopping it, keeping track %d at %.1f",
                target.index, target.position)
-        pausedPlace = PausedPlace(target: target, id: song.id, duration: song.duration, restartExpected: restartExpected)
-        RecoveryStore.shared.save(index: target.index, position: target.position, at: Date())
+        pausedPlace = PausedPlace(id: song.id, index: target.index)
         stopLMSForPausedPlace()
+        return true
     }
 
-    /// Until LMS answers: again every 2 s, and on the next connection.
+    /// LMS's 'u' is then for a stream we did not open.
+    var keepsPausedPlace: Bool { pausedPlace != nil }
+
+    /// LMS's strm 's' (`open`) or 'q'/'f' (nil) while a place is kept: not
+    /// carried out. True = held.
+    private func holdForPausedPlace(_ open: (() -> Void)?) -> Bool {
+        guard pausedPlace != nil || keepPausedPlace() else { return false }
+        heldStream = open
+        os_log(.default, log: logger, "🔖 LMS %{public}s while our paused place is kept - held", open == nil ? "stopped" : "started a stream")
+        if open != nil, pausedPlace?.stopConfirmed == true { lookIntoHeldStream() }
+        return true
+    }
+
+    /// Once per connection, and every 2 s until LMS answers.
     private func stopLMSForPausedPlace(retry: Bool = false) {
-        guard let place = pausedPlace, !place.stopConfirmed, let connected = lastConnectedAt,
-              retry || place.stopSentOn != connected else { return }
+        guard let place = pausedPlace, let connected = lastConnectedAt, retry || place.stopSentOn != connected else { return }
+        guard settings.loadSyncGroupID() == nil else {  // would stop the whole group
+            pausedPlace = nil
+            return
+        }
         pausedPlace?.stopSentOn = connected
+        pausedPlace?.stopConfirmed = false
+        pausedPlace?.moving = false
+        pausedPlace?.leaving = false
         let operation = beginRecoveryOperation()
         sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
                                   "params": [settings.playerMACAddress, ["stop"]]]) { [weak self] response in
@@ -6612,174 +6632,116 @@ extension SlimProtoCoordinator {
                 }
                 os_log(.default, log: self.logger, "🔖 LMS is stopped - the paused place waits for Play")
                 self.pausedPlace?.stopConfirmed = true
-                self.lifeboatPausedLocally = false
-                self.userPausePendingSince = nil
-                self.connectionManager.persistForPlayback = self.outageHoldActive
-                self.cutStreamStartedAt = self.lastServerStreamStartAt  // Play must jump, not wait for LMS's restart
-                self.audioManager.stopPushStreamPlayback()              // LMS's restart, not our song
-                self.updateServerTime(position: place.target.position, duration: place.duration, isPlaying: false)
-                // The restart may still be opening: silent until LMS's 'q' ends it.
-                if self.pausedPlace?.stopSeen == true || !self.serverStartedStreamSinceConnect {
-                    self.liftLifeboatRestartMute(after: 1.0)
-                }
-                self.findPausedSong()
+                if self.lifeboatPausedLocally { self.connectionManager.persistForPlayback = false }
+                if self.heldStream != nil { self.lookIntoHeldStream() }
+                self.moveLMSToPausedSong()
             }
         }
     }
 
-    /// A connection came up while a paused place is kept: LMS may still have to
-    /// be stopped, or may have loaded its queue again.
-    private func holdPausedPlaceOnNewConnection() {
-        guard let place = pausedPlace else { return }
-        pausedPlace?.restartExpected = false
-        if place.stopConfirmed {
-            findPausedSong()
-            return
+    /// LMS is stopped: do what was pressed on the phone meanwhile.
+    private func proceedFromPausedPlace() {
+        guard let place = pausedPlace, place.stopConfirmed, !place.moving, !place.leaving, !place.skipSent else { return }
+        if !lifeboatPausedLocally {
+            os_log(.default, log: logger, "🔖 Play - moving LMS to our place")
+            pausedPlace?.leaving = true
+            lifeboatJumpConnection = nil
+            jumpLMSToLifeboatPosition()
+        } else if let skip = place.skip {
+            pausedPlace?.skipSent = true   // the stream it brings is opened (lookIntoHeldStream)
+            sendJSONRPCCommand(skip)
         }
-        pausedPlace?.stopSeen = false
-        if !lifeboatRestartMuted {
-            audioManager.enableSilentRecoveryMode()
-            lifeboatRestartMuted = true
-            liftLifeboatRestartMute(after: Self.forgottenRestartMuteLimit)
-        }
-        stopLMSForPausedPlace()
     }
 
-    /// Where the paused song is in LMS's queue now. Then either a waiting Play
-    /// starts it, or the stopped LMS is put on it (no sound), so that Material
-    /// shows it and its Play and Next go from there.
-    private func findPausedSong(attempt: Int = 0) {
+    /// Put the stopped LMS on the paused song, without playing: Material shows
+    /// it, and Play and Next there go from it.
+    private func moveLMSToPausedSong(attempt: Int = 0) {
         guard let place = pausedPlace, place.stopConfirmed else { return }
+        guard lifeboatPausedLocally else { proceedFromPausedPlace(); return }  // Play looks the song up itself
         let operation = beginRecoveryOperation()
-        lookUpQueue(track: place.id, near: place.target.index) { [weak self] result, index in
-            guard let self = self, let now = self.pausedPlace, now.token == place.token, self.stillOnItsConnection(operation) else { return }
+        lookUpQueue(track: place.id, near: place.index) { [weak self] result, index in
+            guard let self = self, self.pausedPlace?.token == place.token, self.pausedPlace?.stopConfirmed == true,
+                  self.pausedPlace?.leaving == false, self.stillOnItsConnection(operation) else { return }
             guard let result = result else {
-                if now.playWanted {
-                    self.pausedPlace?.playWanted = false
-                    self.startLockScreenRecovery()
-                } else if attempt < 5 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                        guard let self = self, self.pausedPlace?.token == place.token, self.stillOnItsConnection(operation) else { return }
-                        self.findPausedSong(attempt: attempt + 1)
-                    }
+                self.proceedFromPausedPlace()
+                guard attempt < 5 else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    guard let self = self, self.pausedPlace?.token == place.token, self.stillOnItsConnection(operation) else { return }
+                    self.moveLMSToPausedSong(attempt: attempt + 1)
                 }
                 return
             }
             guard let index = index else {
                 os_log(.default, log: self.logger, "🔖 The paused song is no longer in LMS's queue - following the server")
-                self.leavePausedPlace()
-                RecoveryStore.shared.remove(.position, .timestamp)
-                if now.playWanted { self.sendJSONRPCCommand("play") }
+                let skip = self.pausedPlace?.skip
+                self.abandonLifeboat(stopLocal: true)
+                if let skip = skip { self.sendJSONRPCCommand(skip) }
                 return
             }
-            // Paused at the very end of the song: the next one (the last song again).
-            let target = Self.settledJumpTarget(index: index, position: now.target.position, duration: now.duration,
-                                                playlistTracks: Self.playlistTracks(fromStatus: result),
-                                                repeatMode: Self.playlistRepeat(fromStatus: result))
-                ?? RecoveryTarget(index: index, position: 0.5)
-            // The song before keeps its id when the place moved on: only its own strm may be taken for it.
-            if target.index != index, let next = Self.songID(at: target.index, inStatus: result) { self.pausedPlace?.id = next }
-            if target != now.target {   // a save under a running recovery makes it start over
-                self.pausedPlace?.target = target
-                RecoveryStore.shared.save(index: target.index, position: target.position, at: Date())
-            }
-            if now.playWanted {
-                self.pausedPlace?.playWanted = false
-                self.startLockScreenRecovery()
+            self.pausedPlace?.index = index
+            // On a player that is not stopped the move would play.
+            guard self.lifeboatPausedLocally, self.heldStream == nil, self.pausedPlace?.skipSent == false,
+                  result["mode"] as? String == "stop", Self.playlistIndex(fromStatus: result) != index else {
+                self.proceedFromPausedPlace()
                 return
             }
-            // `noplay` only holds on a stopped player: on any other this would play.
-            guard result["mode"] as? String == "stop", !self.isRecoveryInProgress, !self.outageHoldActive, !self.remotePlayPending else { return }
+            self.pausedPlace?.moving = true
             self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [
-                self.settings.playerMACAddress, ["playlist", "jump", target.index, 1, 1]
+                self.settings.playerMACAddress, ["playlist", "jump", index, 1, 1]
             ]]) { [weak self] _ in
                 DispatchQueue.main.async {
                     guard let self = self, self.pausedPlace?.token == place.token else { return }
-                    self.fetchCurrentTrackMetadata()
+                    self.pausedPlace?.moving = false
+                    self.proceedFromPausedPlace()
                 }
             }
         }
     }
 
-    static func songID(at index: Int, inStatus result: [String: Any]?) -> String? {
-        let row = (result?["playlist_loop"] as? [[String: Any]])?.first {
-            playlistIndex(fromStatus: ["playlist_cur_index": $0["playlist index"] as Any]) == index
-        }
-        return row?["id"].map { "\($0)" }
-    }
-
-    /// Online, or our stop is on its way on a connection that just came up: its
-    /// 'q' would end a saved copy started now.
-    private var pausedPlaceTakesPlay: Bool {
-        guard let place = pausedPlace, connectionManager.connectionState.isConnected else { return false }
-        return connectionIsLive || (place.stopSentOn == lastConnectedAt
-                                    && Date().timeIntervalSince(lastConnectedAt ?? .distantPast) < 5)
-    }
-
-    /// Play on the phone while a place is kept. False: the usual route has it.
-    private func playFromPausedPlace() -> Bool {
-        guard let place = pausedPlace, pausedPlaceTakesPlay else { return false }
-        guard !place.playWanted else { return true }   // pressed twice
-        pausedPlace?.playWanted = true
-        findPausedSong()   // not yet stopped: the stop's answer calls it
-        // LMS answers nothing: recover without it (that also brings the saved copies in).
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self = self, let now = self.pausedPlace, now.token == place.token, now.playWanted,
-                  !self.isRecoveryInProgress, !self.outageHoldActive else { return }
-            self.cutStreamStartedAt = self.lastServerStreamStartAt
-            self.leavePausedPlace()
-            self.startLockScreenRecovery()
-        }
-        return true
-    }
-
-    /// The place is used or given up: nothing of LMS's muted restart is heard after this.
-    private func leavePausedPlace() {
+    /// LMS started a stream and has carried out our stop. Asked now, it says
+    /// whether that was its restart (it is stopped) or a person's doing.
+    private func lookIntoHeldStream() {
         guard let place = pausedPlace else { return }
-        pausedPlace = nil
-        if !place.stopConfirmed { audioManager.stopPushStreamPlayback() }
-        lifeboatPausedLocally = false
-        userPausePendingSince = nil
-        guard lifeboatRestartMuted else { return }
-        lifeboatRestartMuted = false
-        audioManager.disableSilentRecoveryMode()
-    }
-
-    /// LMS starts a stream while a place is kept: its own restart (nil, the
-    /// place stays), or something a person started after our stop (the place).
-    private func pausedPlaceLeftByStream(isGapless: Bool) -> PausedPlace? {
-        guard let place = pausedPlace else { return nil }
-        if place.restartExpected || isGapless || !(place.stopSeen || place.stopConfirmed) {
-            pausedPlace?.restartExpected = false
-            return nil
+        let status: [String: Any] = ["id": 1, "method": "slim.request",
+                                     "params": [settings.playerMACAddress, ["status", "-", 1, "tags:"]]]
+        let operation = beginRecoveryOperation()
+        sendJSONRPCCommandDirect(status, timeout: 2.0) { [weak self] response in
+            DispatchQueue.main.async {
+                // A 'q' since then ended that stream.
+                guard let self = self, let now = self.pausedPlace, now.token == place.token, self.stillOnItsConnection(operation),
+                      let open = self.heldStream else { return }
+                let result = response["result"] as? [String: Any]
+                if let mode = result?["mode"] as? String, mode != "play" {
+                    self.heldStream = nil
+                    return
+                }
+                if !now.skipSent, Self.startsPausedSong(id: now.id, index: now.index, position: self.getCurrentTimeForSaving(), status: result) {
+                    // Play in Material starts the stopped song at 0:00.
+                    self.heldStream = nil
+                    guard self.lifeboatPausedLocally else { return }   // Play on the phone has it
+                    os_log(.default, log: self.logger, "🔖 Play on LMS")
+                    self.resumeOfflineFromPause()
+                    self.proceedFromPausedPlace()
+                    return
+                }
+                os_log(.default, log: self.logger, "🔖 LMS plays something else - leaving the paused place")
+                self.pausedPlace = nil
+                self.lifeboatPausedLocally = false
+                self.endOutageHold(reason: "LMS plays something else")
+                self.stopStream(freeCopyAudio: true)
+                open()
+            }
         }
-        os_log(.default, log: logger, "🔖 LMS was started again - leaving the paused place")
-        leavePausedPlace()
-        return place
     }
 
-    /// The index of the song LMS just started, if it is the paused one from its
-    /// beginning: that is what Play in Material does to a stopped player.
-    static func startsPausedSong(id: String, status: [String: Any]?) -> Int? {
-        guard let status = status, status["mode"] as? String == "play",
-              status["sync_master"] == nil, status["sync_slaves"] == nil,
-              let index = playlistIndex(fromStatus: status), songID(at: index, inStatus: status) == id,
-              (status["time"] as? NSNumber)?.doubleValue ?? 0 < 3 else { return nil }
-        return index
-    }
-
-    /// Jump to the paused place instead of opening LMS's stream from 0:00.
-    private func resumePausedPlace(_ place: PausedPlace, at index: Int, orElse playFromStart: @escaping () -> Void) {
-        os_log(.default, log: logger, "🔖 Play on LMS - going to the paused place: track %d at %.1f", index, place.target.position)
-        simpleTimeTracker.updateFromServer(time: place.target.position, playing: true)
-        clockIsThisServers()
-        suppressServerTimePollsUntil = Date().addingTimeInterval(3.0)
-        sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [settings.playerMACAddress, [
-            "playlist", "jump", index, 1, 0, ["timeOffset": place.target.position]
-        ]]]) { response in
-            guard response["result"] == nil else { return }
-            DispatchQueue.main.async(execute: playFromStart)
-        }
+    /// LMS's time is where its stream starts plus the time the player reports,
+    /// and we still report our paused `position`: "from 0:00" reads as either.
+    static func startsPausedSong(id: String, index: Int, position: Double, status: [String: Any]?) -> Bool {
+        guard let status = status, status["sync_master"] == nil, status["sync_slaves"] == nil,
+              playlistIndex(fromStatus: status) == index,
+              let song = (status["playlist_loop"] as? [[String: Any]])?.first?["id"], "\(song)" == id else { return false }
+        let time = (status["time"] as? NSNumber)?.doubleValue ?? 0
+        return time < 3 || abs(time - position) < 6   // LMS adds the seconds since our last report
     }
 
     /// How long a restart from LMS runs before `correctForgottenRestart` asks where it is.
@@ -6787,7 +6749,7 @@ extension SlimProtoCoordinator {
     /// (Not private, like `reconnectTarget` and `lifeboatPausedLocally`: tests.)
     func correctForgottenRestart() {
         dropRecoveryTargetsOfAnotherServer()
-        guard pausedPlace == nil else { return }  // LMS is being stopped instead
+        guard pausedPlace == nil else { return }
         guard let saved = reconnectTarget else { liftLifeboatRestartMute(); return }
         // The target is an index into the queue of the server the app was
         // on when the HELO went out: every later step is for that server.
@@ -7276,6 +7238,7 @@ extension SlimProtoCoordinator {
             // left the queue and keeps the index map right; only the bytes wait
             // (LifeboatCache checks mayDownload before each download).
             guard let self = self, self.connectionIsLive, !self.lifeboatActive else { return }
+            guard self.pausedPlace == nil else { return }  // LMS may be on another song: the paused one's copy stays
             guard self.lifeboatEnabled, self.lifeboat.token == token else { return }
             if let last = self.lifeboatPlanAt, Date().timeIntervalSince(last) < 1.5 { return }
             // No FLAC has streamed from this server yet (fresh install, feature
@@ -7827,15 +7790,28 @@ extension SlimProtoCoordinator {
         // No network at all (airplane mode) is one too, paused or not.
         // Not lifeboatUsed alone: after the copies ran out a suspended app with the
         // network fine must reconnect and tell LMS (review H6).
-        guard networkUnavailable || (!linkUsable &&
+        guard buttonsActOnThePhone || networkUnavailable || (!linkUsable &&
               (outageHoldActive || lifeboatPausedLocally || audioManager.getPlayerState() == "Playing")) else { return false }
         let state = audioManager.getPlayerState()
         let hasLocalAudio = state == "Playing" || state == "Paused" || audioManager.isPushStreamStalled() || lifeboatActive
-        guard hasLocalAudio, let index = RecoveryStore.shared.index().value else {
+        guard hasLocalAudio || pausedPlace != nil, let index = RecoveryStore.shared.index().value else {
             return false
+        }
+        if pausedPlace != nil {
+            if !connectionIsLive {
+                if command != "pause" && command != "stop" { pausedPlace = nil }  // plain offline playback from here
+            } else if command == "next" || command == "previous" {
+                pausedPlace?.skip = command
+                proceedFromPausedPlace()
+                return true
+            } else if command == "play" && !lifeboatPausedLocally {
+                return true  // pressed twice
+            }
         }
         switch command {
         case "pause", "stop":
+            pausedPlace?.leaving = false
+            pausedPlace?.skip = nil
             audioManager.pause()
             lifeboatPausedLocally = true
             lifeboatUsed = true
@@ -7854,6 +7830,7 @@ extension SlimProtoCoordinator {
                 return false
             }
             resumeOfflineFromPause()
+            proceedFromPausedPlace()
             return true
         case "next":
             if playLifeboatTrackNow(index: index + 1) {
@@ -7876,9 +7853,7 @@ extension SlimProtoCoordinator {
     /// Play on the phone from the paused buffer, then the copies: LMS isn't
     /// asked (it can't be reached). `offer`: where the caller found the saved music goes on.
     private func resumeOfflineFromPause(_ offer: SavedMusicOffer? = nil) {
-        let bufferIsAnotherSong = pausedPlace != nil
-        pausedPlace = nil
-        if audioManager.songAudioDropped || bufferIsAnotherSong, lifeboatEnabled, let index = offer?.index ?? RecoveryStore.shared.index().value,
+        if audioManager.songAudioDropped, lifeboatEnabled, let index = offer?.index ?? RecoveryStore.shared.index().value,
            playLifeboatTrackNow(index: index, from: offer?.position ?? getCurrentTimeForSaving()) {
             os_log(.default, log: logger, "📴 Offline: the paused audio was dropped - playing the copy of track %d", index)
             return
@@ -8159,7 +8134,6 @@ extension SlimProtoCoordinator {
     private func playLifeboatTrackNow(index: Int, from position: Double = 0) -> Bool {
         guard let file = lifeboat.fileURL(forIndex: index), let track = lifeboat.track(at: index),
               claimCopy() != nil else { return false }
-        pausedPlace = nil
         userPausePendingSince = nil
         userPauseIntent = nil
         clearHeldTrackEnd()
@@ -8192,7 +8166,7 @@ extension SlimProtoCoordinator {
     /// connection). Play or pause comes from what the phone is doing now, not
     /// from what a caller saw at the disconnect (review 2026-10-19, H1).
     private func jumpLMSToLifeboatPosition() {
-        guard pausedPlace == nil else {
+        if let place = pausedPlace, !place.leaving {
             stopLMSForPausedPlace()
             return
         }
@@ -8225,6 +8199,7 @@ extension SlimProtoCoordinator {
         // played by its id, near the index we think it has.
         lookUpQueue(track: playedID, near: index ?? 0) { [weak self] result, place in
             guard let self = self, self.lifeboatUsed || self.lifeboatPausedLocally else { return }
+            if let place = self.pausedPlace, !place.leaving { return }  // paused again: LMS is stopped already
             // A pause pressed since the lookup started wins.
             let shouldPlay = shouldPlay && (self.userPauseIntent == nil || self.userPauseIntent == pauseBefore)
             guard self.streamConnectionEpoch == askedOn, self.lifeboat.server == owner, self.isCurrent(operation) else {
@@ -8322,6 +8297,7 @@ extension SlimProtoCoordinator {
             freeBufferedCopyAudio()  // given up, not paused: nothing of the copy is left to resume
         }
         clearHeldTrackEnd()
+        pausedPlace = nil
         endCopiesOverDeadCommands(reason: "following the server")
         lifeboatActive = false
         lifeboatUsed = false

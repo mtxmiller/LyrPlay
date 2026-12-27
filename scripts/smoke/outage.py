@@ -828,6 +828,7 @@ def wait_connected(oracle, timeout=45):
 
 def check_paused_place(oracle, idx, track_id, at, play=lambda oracle: press("play")):
     """LMS is silent on the paused song, and Play goes on where Pause was pressed."""
+    back = time.time() - 2
     wait_connected(oracle)
     time.sleep(12)
     s, got = oracle.status(), current_track_id(oracle)
@@ -836,6 +837,10 @@ def check_paused_place(oracle, idx, track_id, at, play=lambda oracle: press("pla
         raise CheckFailed(f"LMS mode {s['mode']} after a pause made offline and LMS forgetting the player, expected stop")
     if got != track_id:
         raise CheckFailed(f"LMS on id {got}, expected the paused song: id {track_id}")
+    if not app_log_count("the paused place waits for Play", since=back):
+        raise CheckFailed("the app did not keep the paused place (app log)")
+    if app_log_count("Starting DIRECT stream", since=back):
+        raise CheckFailed("the app opened a stream before Play (app log)")
     pressed = time.time()
     play(oracle)
     oracle.wait_until_advancing(timeout=20)
