@@ -4,10 +4,10 @@ import Foundation
 import Combine
 import UIKit
 import os.log
+import AVFoundation
 #if os(iOS)
 import WebKit
 import MediaPlayer
-import AVFoundation
 #endif
 
 extension Notification.Name {
@@ -715,6 +715,9 @@ class SlimProtoCoordinator: ObservableObject {
 
     /// Set when a remote play was sent as a plain unpause; checked 3s later.
     private var resumeInPlaceCheck: UUID?
+    /// Play was pressed after a pause LMS had not confirmed: the audio outputs
+    /// at the press. nil once LMS pauses us, a call begins, or anything newer is pressed.
+    private var playOverUnconfirmedPause: [String]?
 
     /// True if the server has started a stream since we last (re)connected.
     private var serverStartedStreamSinceConnect: Bool {
@@ -3256,11 +3259,13 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
     func didStartStream(url: String, format: String, startTime: Double, replayGain: Float) {
         // What a change of server left to stop is stopped before this stream
         // starts (not after), no copy's late result is wanted any more, and
-        // a push stream that holds copy audio is freed: this stream plays
-        // on the URL player, and an unpause would find the copy's.
+        // the push stream is freed: this stream plays on the URL player, and
+        // pause and unpause would act on the push stream while it exists.
         stopStaleCopies()
         copyOwnership.ended()
-        freeBufferedCopyAudio()
+        audioManager.stopPushStreamPlayback()
+        copyOwnership.bufferReleased()
+        expectingGaplessTransition = false  // nothing to queue the next song behind
         DispatchQueue.main.async { [weak self] in
             // The server plays something: a position restored later would stop it.
             guard let self = self, self.silentResumeAwaitingIdentity != nil, !self.isRecoveryInProgress else { return }
@@ -3737,6 +3742,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     func didPauseStream() {
         os_log(.info, log: logger, "⏸️ Server pause command")
+        playOverUnconfirmedPause = nil
         if userPausePendingSince != nil {
             // Right after our STMo this may be LMS's rebuffer, which resumes by itself.
             if !OutputUnderrunPolicy.pauseIsRebuffer(reportedAt: outputUnderrunReportedAt, now: Date()) {
@@ -5045,6 +5051,8 @@ extension SlimProtoCoordinator {
             sendJSONRPCPlayGeneration += 1   // no late retry of a failed Play
         }
 
+        let overUnconfirmedPause = userPausePendingSince != nil || playOverUnconfirmedPause != nil
+        playOverUnconfirmedPause = command.lowercased() == "play" && overUnconfirmedPause ? Self.audioOutputs : nil
         if command.lowercased() != "pause" {
             // Play, next, previous, stop: LMS's next 'u' is wanted again.
             userPausePendingSince = nil
@@ -5220,6 +5228,8 @@ extension SlimProtoCoordinator {
         // slimProtoDidConnect will call handlePendingRecovery()
     }
 
+    private static var audioOutputs: [String] { AVAudioSession.sharedInstance().currentRoute.outputs.map(\.uid) }
+
     /// A plain unpause should have audio within a moment. If it doesn't (the
     /// socket died just after the liveness check, or LMS had stopped the
     /// player), recover. Cancelled by any pause or stop meanwhile.
@@ -5243,7 +5253,17 @@ extension SlimProtoCoordinator {
                 DispatchQueue.main.async {
                     guard let self = self, self.currentSessionEpoch == epoch,
                           !self.isRecoveryInProgress, self.pendingRecoveryTrigger == .none else { return }
-                    let mode = (response["result"] as? [String: Any])?["mode"] as? String
+                    let result = response["result"] as? [String: Any]
+                    let mode = result?["mode"] as? String
+                    // LMS never got the pause, so it ignored the Play: end our pause here.
+                    // Not in a sync group (we are behind it), nor while LMS rebuffers or a song opens.
+                    if mode == "play", self.playOverUnconfirmedPause == Self.audioOutputs, BASS_IsStarted() != 3,  // 3: interrupted
+                       result?["sync_master"] == nil, !self.silentRecoveryOwnsMute, self.streamPlaybackStarted,
+                       self.outputUnderrunReportedAt == nil, self.audioManager.getPlayerState() == "Paused" {
+                        os_log(.default, log: self.logger, "🔒 Lock screen PLAY: LMS never got the pause - resuming on the phone")
+                        self.commandHandler.handleUnpauseCommand()
+                        return
+                    }
                     guard mode != "play", self.audioManager.getPlayerState() != "Playing" else { return }
                     os_log(.error, log: self.logger, "🔒 Lock screen PLAY: no audio 3s after resuming in place (server mode %{public}s) - recovering",
                            mode ?? "none")
@@ -8192,6 +8212,7 @@ extension SlimProtoCoordinator {
     /// otherwise jump-and-play into it); a quick Siri request doesn't.
     func outageHoldInterruptionBegan(isSiri: Bool) {
         DispatchQueue.main.async { [weak self] in
+            self?.playOverUnconfirmedPause = nil
             guard let self = self, !isSiri else { return }
             self.endOutageHold(reason: "audio interruption")
         }
