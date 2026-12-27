@@ -3,7 +3,11 @@
 // and the probe that reads it at connect (bd LMS_StreamTest-92bz.3, part 1).
 import Foundation
 import Testing
+#if os(tvOS)
+@testable import LMS_StreamTest_tvOS
+#else
 @testable import LMS_StreamTest
+#endif
 
 struct ServerIdentityTests {
 

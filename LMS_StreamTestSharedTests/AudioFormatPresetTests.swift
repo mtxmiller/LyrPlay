@@ -1,6 +1,10 @@
 import Foundation
 import Testing
+#if os(tvOS)
 @testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
 
 /// The Audio Format presets against LMS's TranscodingHelper: the list is an
 /// ordered wish list, and "Prefer native format" (LMS default) moves a file's

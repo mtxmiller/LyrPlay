@@ -5,7 +5,11 @@
 // of reporting STMn (bd LMS_StreamTest-92bz.30).
 import Foundation
 import Testing
+#if os(tvOS)
 @testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
 
 struct StreamRerequestTests {
 

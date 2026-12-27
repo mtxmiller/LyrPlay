@@ -4,7 +4,11 @@
 // lines, and a remote station's request can carry tokens.
 import Testing
 import Foundation
+#if os(tvOS)
 @testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
 
 struct StrmRequestLogTests {
     @Test func summaryKeepsMethodPathAndHeaderNamesOnly() {

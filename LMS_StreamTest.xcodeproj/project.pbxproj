@@ -195,6 +195,11 @@
 			path = LMS_StreamTestUITests;
 			sourceTree = "<group>";
 		};
+		6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = LMS_StreamTestSharedTests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -281,6 +286,7 @@
 				6BB0C1EB2E34559500D673F7 /* PrivacyInfo.xcprivacy */,
 				6B9C4D502DEB81F500D22FD6 /* LMS_StreamTest */,
 				6B9C4D612DEB81F600D22FD6 /* LMS_StreamTestTests */,
+				6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */,
 				6B9C4D6B2DEB81F600D22FD6 /* LMS_StreamTestUITests */,
 				6B85398D2FA9414C00A05440 /* LMS_StreamTest-tvOS */,
 				6B85399B2FA9414D00A05440 /* LMS_StreamTest-tvOSTests */,
@@ -365,6 +371,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				6B85399B2FA9414D00A05440 /* LMS_StreamTest-tvOSTests */,
+				6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */,
 			);
 			name = "LMS_StreamTest-tvOSTests";
 			productName = "LMS_StreamTest-tvOSTests";
@@ -432,6 +439,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				6B9C4D612DEB81F600D22FD6 /* LMS_StreamTestTests */,
+				6B5A7ED02F00000000A05440 /* LMS_StreamTestSharedTests */,
 			);
 			name = LMS_StreamTestTests;
 			productName = LMS_StreamTestTests;

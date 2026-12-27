@@ -7,7 +7,11 @@
 import Combine
 import Foundation
 import Testing
+#if os(tvOS)
 @testable import LMS_StreamTest_tvOS
+#else
+@testable import LMS_StreamTest
+#endif
 
 @MainActor
 @Suite(.serialized)

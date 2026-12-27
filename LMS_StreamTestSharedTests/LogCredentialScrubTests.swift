@@ -4,7 +4,11 @@
 // raw and percent-encoded. Synthetic login only.
 import Testing
 import Foundation
+#if os(tvOS)
+@testable import LMS_StreamTest_tvOS
+#else
 @testable import LMS_StreamTest
+#endif
 
 struct LogCredentialScrubTests {
     static let user = "eric"
