@@ -132,6 +132,8 @@ class SlimProtoCoordinator: ObservableObject {
     /// repeated disconnects. Ends when new playback actually starts, on a
     /// pause, or after `outageHoldLimit`.
     private var outageHoldActive = false
+    /// The last hold ended because the audio played.
+    private var outageHoldEndedWithAudio = false
     private var outageHoldGeneration = 0
     private static let outageHoldLimit: TimeInterval = 600
     /// Audible recovery retries after a failed jump / no playback (bd 6lvg).
@@ -1518,7 +1520,7 @@ class SlimProtoCoordinator: ObservableObject {
         os_log(.info, log: logger, "🎵 Audio playback actually started - sending STMs")
         DispatchQueue.main.async { [weak self] in
             guard let self = self, !self.lifeboatHoldsSession else { return }
-            self.endOutageHold(reason: "playback started")
+            self.endOutageHold(reason: "playback started", withAudio: true)
         }
 
         // This is when we should send STMs (track started playing)
@@ -1941,20 +1943,34 @@ class SlimProtoCoordinator: ObservableObject {
     /// pause, or restarted a forgotten player). Carried by the call, not a
     /// shared flag: LMS's own strm s can arrive (on the socket queue) between
     /// the request and the status reply (rig O20, 2026-10-19).
+    ///
+    /// `stillNeeded` is asked when the recovery begins, a main-queue turn after the call.
     func performPlaylistRecovery(shouldPlay: Bool = true, serverWaitAttempt: Int = 0,
-                                 landPausedEvenIfPlaying: Bool = false, resuming: Int? = nil) {
+                                 landPausedEvenIfPlaying: Bool = false, resuming: Int? = nil,
+                                 stillNeeded: (() -> Bool)? = nil) {
         // Check-and-set must happen on the same queue that clears the lock (main).
         // The old recoveryQueue hop didn't serialize against main-thread clears, so
         // two near-simultaneous triggers could both pass the guard and interleave
         // (double playlist jump / double mute-unmute). bd LMS_StreamTest-433.3.2
         let epoch = currentSessionEpoch   // Reset All Settings ends what was queued or waiting
         let pauseBefore = userPauseIntent
+        let holdBefore = outageHoldActive
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.currentSessionEpoch == epoch else { return }
-            // A play's next try, and Pause came just before it.
-            if shouldPlay && serverWaitAttempt > 0 && self.userPauseIntent != nil && self.userPauseIntent != pauseBefore {
-                os_log(.info, log: self.logger, "[APP-RECOVERY] ⏳ Paused meanwhile - not trying again")
+            // Pause came between the call and now, or something else (a phone
+            // call, LMS's pause) ended the hold: beginning would open it again.
+            let paused = self.userPauseIntent != nil && self.userPauseIntent != pauseBefore
+            let holdGivenUp = holdBefore && !self.outageHoldActive && !self.outageHoldEndedWithAudio
+            if shouldPlay && (paused || holdGivenUp) {
+                os_log(.default, log: self.logger, "[APP-RECOVERY] ⏳ %{public}s meanwhile - not playing",
+                       paused ? "Paused" : "The outage hold ended")
                 self.playIdentityWaitUntil = nil
+                return
+            }
+            if let stillNeeded = stillNeeded, !stillNeeded() {
+                os_log(.default, log: self.logger, "[APP-RECOVERY] 🔄 LMS plays us by itself meanwhile - skipping jump")
+                self.playIdentityWaitUntil = nil
+                self.liftPreMuteForAudibleRecovery()
                 return
             }
 
@@ -2061,7 +2077,8 @@ class SlimProtoCoordinator: ObservableObject {
                             return
                         }
                         self.performPlaylistRecovery(shouldPlay: shouldPlay, serverWaitAttempt: serverWaitAttempt + 1,
-                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming)
+                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming,
+                                                     stillNeeded: stillNeeded)
                     }
                     return
                 }
@@ -2845,7 +2862,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
             index: RecoveryStore.shared.index().value,
             position: getCurrentTimeForSaving()) : nil
         reconnectTargetTrack = reconnectTarget.flatMap { lifeboat.track(at: $0.index) }.map { ($0.id, $0.duration) }
-        os_log(.info, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
+        os_log(.default, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
                reconnect ? "reconnect - LMS keeps the session" : "fresh",
                String(describing: pendingRecoveryTrigger), audioManager.getPlayerState(),
                outageHoldActive ? "ON" : "OFF")
@@ -6361,6 +6378,14 @@ extension SlimProtoCoordinator {
         return playerState == "Playing" || playerState == "Paused" || stalled || outageHold
     }
 
+    /// Whether a reconnect gives an open download time to get the audio going
+    /// by itself (2 s a try). Not when the user pressed Play on a paused
+    /// stream: nothing unpauses that but the jump (bd 00xo, 27 s of silence).
+    static func reconnectWaitsForRefill(intact: Bool, localState: String, attempt: Int, userPlayWaiting: Bool) -> Bool {
+        guard intact, attempt < 13 else { return false }
+        return !(userPlayWaiting && (localState == "Paused" || localState == "Unknown"))
+    }
+
     /// After a reconnect HELO LMS keeps our session and sends nothing. If the
     /// audio is still flowing from the buffer there is nothing to do; if it
     /// ran dry or the download was cut, jump to where we are (LMS won't
@@ -6428,17 +6453,26 @@ extension SlimProtoCoordinator {
             return
         }
         // A frozen download that came back can take a moment to refill a dry buffer.
-        if intact && attempt < 13 {
+        if Self.reconnectWaitsForRefill(intact: intact, localState: state, attempt: attempt,
+                                        userPlayWaiting: userPlayUndeliveredSince != nil) {
+            os_log(.default, log: logger, "🔁 Reconnected, audio not flowing (state %{public}s, download open) - waiting for it to refill (%d)",
+                   state, attempt)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self = self, self.outageHoldActive else { return }
                 self.continueAfterReconnectHelo(shouldPlay: true, attempt: attempt + 1, generation: generation)
             }
             return
         }
-        os_log(.info, log: logger, "🔁 Reconnected, audio not flowing (state %{public}s, download %{public}s) - jump to our position",
+        os_log(.default, log: logger, "🔁 Reconnected, audio not flowing (state %{public}s, download %{public}s) - jump to our position",
                state, intact ? "open" : "cut")
+        // LMS can resume the paused stream itself (strm 'u') while it is asked:
+        // the Play is delivered then, and a jump would only restart the audio.
+        // (Not over a cut download: what is left of it runs out.)
+        let playWaits = intact && userPlayUndeliveredSince != nil
         unlessPausedOnServer {
-            self.performPlaylistRecovery(shouldPlay: true)
+            self.performPlaylistRecovery(shouldPlay: true, stillNeeded: {
+                !playWaits || self.userPlayUndeliveredSince != nil
+            })
         }
     }
 
@@ -6484,7 +6518,7 @@ extension SlimProtoCoordinator {
                        mode ?? "?", index.map(String.init) ?? "?", local.map(String.init) ?? "?", String(describing: check))
                 switch check {
                 case .kept:
-                    self.endOutageHold(reason: "reconnected - session kept")
+                    self.endOutageHold(reason: "reconnected - session kept", withAudio: true)
                 case .pauseLocally:
                     self.endOutageHold(reason: "paused on the server meanwhile")
                     self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
@@ -7167,7 +7201,7 @@ extension SlimProtoCoordinator {
         } else if audioManager.getPlayerState() == "Playing" {
             // The tail still plays and the next track follows gaplessly:
             // nothing will "start playback" to end the hold.
-            endOutageHold(reason: "reconnected - track ended normally")
+            endOutageHold(reason: "reconnected - track ended normally", withAudio: true)
         }
     }
 
@@ -8549,7 +8583,7 @@ extension SlimProtoCoordinator {
                 // Audio is flowing on a live connection: nothing left to recover.
                 // (Not while copies play that LMS has yet to be moved to: ending
                 // the hold here dropped the pending retry of a lost jump, rig O27.)
-                self.endOutageHold(reason: "playing on a live connection")
+                self.endOutageHold(reason: "playing on a live connection", withAudio: true)
                 return
             }
             if self.connectionManager.connectionState.isConnected,
@@ -8587,9 +8621,11 @@ extension SlimProtoCoordinator {
     }
 
     /// End the outage hold. Main thread only; no-op when not active.
-    private func endOutageHold(reason: String) {
+    /// `withAudio`: because the audio plays, not because it was given up.
+    private func endOutageHold(reason: String, withAudio: Bool = false) {
         guard outageHoldActive else { return }
         outageHoldActive = false
+        outageHoldEndedWithAudio = withAudio
         outageHoldGeneration += 1  // cancels the pending time limit
         audibleRecoveryTarget = nil
         holdTimeUntilRecoveryJump = false
@@ -8870,7 +8906,7 @@ extension SlimProtoCoordinator {
             // Audio from a downloaded copy while the server is away isn't the
             // server's playback coming back: keep the hold (and the reconnects).
             if self.lifeboatHoldsSession { return }
-            self.endOutageHold(reason: "playback started")
+            self.endOutageHold(reason: "playback started", withAudio: true)
             if let generation = self.silentRecoveryPauseGeneration {
                 self.sendSilentRecoveryPause(generation: generation, reason: "silent stream playing")
             }

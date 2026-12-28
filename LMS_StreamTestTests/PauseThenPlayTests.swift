@@ -14,7 +14,7 @@ final class PauseThenPlayTests: XCTestCase {
     /// fade and only if LMS is still paused, and none is taken while a song
     /// that starts by itself is buffering (until its STMs).
     private final class LMS {
-        let slim: SlimServer
+        private(set) var slim: SlimServer
         let web: WebServer
         private let lock = NSLock()
         private var mode = "play"
@@ -42,6 +42,8 @@ final class PauseThenPlayTests: XCTestCase {
                 mode = "play"
                 strm("q")
                 sendSong(autostart: "1")
+            } else if body.contains("serverstatus") {
+                return (200, #"{"result":{"uuid":"0a1b2c3d-0000-4000-8000-000000000001"}}"#)
             } else if body.contains(#"["status","#) {
                 guard answersStatus else { return (401, "{}") }
                 return (200, #"{"result":{"mode":"\#(mode)","player_connected":1,"time":5,"duration":20,"playlist_cur_index":0,"playlist_tracks":1}}"#)
@@ -77,6 +79,9 @@ final class PauseThenPlayTests: XCTestCase {
         var currentMode: String { lock.lock(); defer { lock.unlock() }; return mode }
 
         func startBuffering() { lock.lock(); startsBeforeThisSong = slim.count(of: "STMs"); lock.unlock() }
+
+        /// Back on the port it had, after `slim.stop()`.
+        func listenAgain(on port: Int) throws { slim = try SlimServer(port: port) }
 
         /// Pause and Play in Material.
         func press(_ newMode: String) {
@@ -319,5 +324,114 @@ final class PauseThenPlayTests: XCTestCase {
         XCTAssertEqual(confirmed, true)
         XCTAssertEqual(lms.currentMode, "pause")
         XCTAssertFalse(isPlaying)
+    }
+
+    // MARK: - A recovery that was asked for and has not begun (bd 00xo)
+
+    private var jumps: Int { lms.web.requests(since: 0).filter { $0.contains(#"["playlist","jump""#) }.count }
+
+    /// Paused in LMS, with a place to jump to, and late enough after the last stream.
+    private func pausedWithAPlace() {
+        SlimProtoCoordinator.recentStreamWindow = 0.1
+        lms.press("pause")
+        XCTAssertTrue(runMain(upTo: 3) { !self.isPlaying })
+        RecoveryStore.shared.setIndex(0)
+        RecoveryStore.shared.save(position: 2, at: Date())
+        lms.slim.send(Data([0, 9]) + Data("vers9.0.0".utf8), thenClose: false)
+        runMain(upTo: 0.3) { false }
+        XCTAssertTrue(coordinator.connectionIsLive, "precondition: the connection is live")
+    }
+
+    func testAPauseBeforeAnAskedRecoveryBeginsKeepsItSilent() {
+        pausedWithAPlace()
+        coordinator.performPlaylistRecovery(shouldPlay: true)
+        coordinator.sendLockScreenCommand("pause")
+        runMain(upTo: 2) { false }
+        XCTAssertEqual(jumps, 0, "jumped over the Pause")
+        XCTAssertFalse(isPlaying)
+        XCTAssertEqual(lms.currentMode, "pause")
+    }
+
+    /// The Pause before the one play asked for says nothing about it.
+    func testAnAskedRecoveryAfterAnOlderPausePlays() {
+        pausedWithAPlace()
+        coordinator.sendLockScreenCommand("pause")
+        runMain(upTo: 0.3) { false }
+        coordinator.performPlaylistRecovery(shouldPlay: true)
+        XCTAssertTrue(runMain(upTo: 5) { self.isPlaying }, "the wanted Play was lost")
+        XCTAssertEqual(jumps, 1)
+    }
+
+    /// The first jump failed: the hold is on, and its next try is 5 s away.
+    private func holdAfterAFailedJump() {
+        pausedWithAPlace()
+        lms.web.holdRequests(containing: #"["playlist","jump""#)
+        coordinator.performPlaylistRecovery(shouldPlay: true)
+        XCTAssertTrue(runMain(upTo: 3) { self.lms.web.heldCount == 1 })
+        failHeldRequest(containing: #"["playlist","jump""#)
+        runMain(upTo: 0.3) { false }
+        XCTAssertEqual(jumps, 1)
+    }
+
+    func testAnInterruptionBeforeAnAskedRecoveryBeginsKeepsItSilent() {
+        holdAfterAFailedJump()
+        coordinator.outageHoldInterruptionBegan(isSiri: false)   // ends the hold a main-queue turn later
+        coordinator.performPlaylistRecovery(shouldPlay: true)
+        runMain(upTo: 2) { false }
+        XCTAssertEqual(jumps, 1, "jumped into the call")
+        XCTAssertFalse(isPlaying)
+    }
+
+    func testAnAskedRecoveryUnderTheHoldJumps() {
+        holdAfterAFailedJump()
+        coordinator.outageHoldInterruptionBegan(isSiri: true)
+        coordinator.performPlaylistRecovery(shouldPlay: true)
+        XCTAssertTrue(runMain(upTo: 2) { self.jumps == 2 }, "the wanted Play was lost")
+    }
+
+    // MARK: - Play whose first reconnect attempt fails (bd 00xo)
+
+    /// Paused, the connection gone, Play, a refused attempt, and then LMS is
+    /// back. Returns when the app has asked LMS whether it is paused, the last
+    /// thing before the jump; the answer is held.
+    private func playUntilTheCheckBeforeTheJump() throws {
+        pausedWithAPlace()
+        SlimProtoConnectionManager.reconnectDelay = 0.5
+        let port = lms.slim.port
+        lms.slim.stop()
+        XCTAssertTrue(runMain(upTo: 3) { !self.coordinator.isConnected })
+        coordinator.sendLockScreenCommand("play")
+        runMain(upTo: 0.3) { false }
+        lms.web.holdRequests(containing: #"["status","-",1]]"#)
+        try lms.listenAgain(on: port)
+        XCTAssertTrue(runMain(upTo: 10) { self.lms.slim.helo(ofConnection: 0) != nil }, "precondition: reconnected")
+        lms.slim.send(Data([0, 9]) + Data("vers9.0.0".utf8), thenClose: false)
+        XCTAssertTrue(runMain(upTo: 5) { self.lms.web.heldCount > 0 }, "no check before the jump")
+        XCTAssertEqual(jumps, 0)
+        XCTAssertFalse(isPlaying)
+    }
+
+    private let playing = #"{"result":{"mode":"play","player_connected":1,"time":2,"duration":20,"playlist_cur_index":0,"playlist_tracks":1}}"#
+
+    func testPlayAfterAFailedReconnectJumpsOnce() throws {
+        try playUntilTheCheckBeforeTheJump()
+        lms.web.releaseHeld(with: playing)
+        XCTAssertTrue(runMain(upTo: 3) { self.isPlaying }, "silent after the Play")
+        runMain(upTo: 2) { false }
+        XCTAssertEqual(jumps, 1)
+    }
+
+    /// LMS resumes us by itself while the answer that lets the jump go is on
+    /// its way through the main queue: the audio plays, and is not restarted.
+    func testAResumeFromLMSJustBeforeTheJumpIsNotRestarted() throws {
+        try playUntilTheCheckBeforeTheJump()
+        lms.web.releaseHeld(with: playing)
+        Thread.sleep(forTimeInterval: 0.3)   // the answer waits for the main thread
+        lms.press("play")
+        Thread.sleep(forTimeInterval: 0.3)   // and so does what the 'u' did
+        XCTAssertTrue(runMain(upTo: 3) { self.isPlaying }, "silent after LMS's resume")
+        runMain(upTo: 2) { false }
+        XCTAssertEqual(jumps, 0, "jumped over a stream LMS had just resumed")
+        XCTAssertTrue(isPlaying)
     }
 }
