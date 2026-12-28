@@ -556,6 +556,24 @@ class SlimProtoCoordinator: ObservableObject {
         return remote && duration <= 0.0
     }
 
+    /// Live radio: LMS has the station open and it sent no length (`live_edge`,
+    /// tag V, is -1 for a podcast, and for a station LMS hasn't opened yet).
+    static func statusIsLiveRadio(_ result: [String: Any]?) -> Bool {
+        let track = (result?["playlist_loop"] as? [[String: Any]])?.first
+        return statusIsLiveStream(result) && (Double("\(track?["live_edge"] ?? "")") ?? -1) >= 0
+    }
+
+    /// LMS said this stream is live radio. It has no place to go back to, so 0
+    /// is saved: with an offset LMS drops that much of the station's audio and
+    /// what is left can't be decoded (bd pwi1).
+    private var streamIsLiveRadio = false
+    var playsLiveRadio: Bool { streamIsLiveRadio && playingCopy == nil }
+
+    /// Whether to save `position`: 0 means "not known", except for live radio.
+    private func isAPlace(_ position: Double) -> Bool {
+        position > 0 || (playsLiveRadio && !playbackClockIsUnknown)
+    }
+
     private var secondsSinceServerHeardOnThisConnection: TimeInterval? {
         guard let connected = lastConnectedAt, let heard = lastServerMessageAt, heard >= connected else { return nil }
         return Date().timeIntervalSince(heard)
@@ -810,7 +828,9 @@ class SlimProtoCoordinator: ObservableObject {
     /// The song being decoded comes from a saved copy (queued or playing).
     private var decodingCopy: CopySource?
     /// The song playing now comes from a saved copy (Signal Path, handback).
-    private(set) var playingCopy: CopySource?
+    private(set) var playingCopy: CopySource? {
+        didSet { if playingCopy != nil { streamIsLiveRadio = false } }
+    }
     /// One per strm 's' / stop: a status reply for an older one is dropped.
     private var copyDecisionGeneration = 0
     /// STATs report 0 elapsed while we ask LMS where the strm starts (its
@@ -1034,6 +1054,7 @@ class SlimProtoCoordinator: ObservableObject {
             // saved for it that a jump went out with): it says nothing about
             // this server, and must not be saved as its.
             playbackClockIsUnknown = true
+            streamIsLiveRadio = false
             suppressServerTimePollsUntil = nil
             os_log(.default, log: logger, "🏷️ The clock is the server's before - nothing is saved from it here until this server reports its time")
             updateServerTime(position: 0.0, isPlaying: false)
@@ -1266,6 +1287,7 @@ class SlimProtoCoordinator: ObservableObject {
         recoverySession.ended()
         silentResumeAwaitingIdentity = nil
         playbackClockIsUnknown = false
+        streamIsLiveRadio = false
         recoverySuspensions = 0
         audibleRecoveryTarget = nil
         reconnectTarget = nil
@@ -1562,7 +1584,7 @@ class SlimProtoCoordinator: ObservableObject {
         }
         // Get current position from SimpleTimeTracker (most accurate, live position)
         let currentPosition = getCurrentTimeForSaving()
-        guard currentPosition > 0 else {
+        guard isAPlace(currentPosition) else {
             os_log(.info, log: logger, "💾 No current position to save for recovery")
             return
         }
@@ -1584,11 +1606,15 @@ class SlimProtoCoordinator: ObservableObject {
             return
         }
 
+        // LMS may still be on the station while a saved copy or another server's song plays.
+        let playsLMSsStream = !lifeboatUsed && playingCopy == nil && playbackOwnerIfNotTheSessions == nil
+        let streamStart = lastServerStreamStartAt
+
         // Query server for current playlist state (but use local time for position)
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": [settings.playerMACAddress, ["status", "-", 1, "tags:u,K,c"]]
+            "params": [settings.playerMACAddress, ["status", "-", 1, "tags:u,K,c,V"]]
         ]
 
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
@@ -1614,11 +1640,18 @@ class SlimProtoCoordinator: ObservableObject {
                     return
                 }
 
+                let acceptedIndex = self.acceptedServerRecoveryIndex(playlistCurIndex, owner: owner)
+                let isAboutThisAudio = playsLMSsStream && !self.lifeboatUsed && self.playingCopy == nil
+                    && streamStart == self.lastServerStreamStartAt && acceptedIndex != nil
+                // Radio's 0 is not for the song LMS went on to.
+                guard currentPosition > 0 || (isAboutThisAudio && Self.statusIsLiveStream(result)) else { return }
+                let currentPosition = isAboutThisAudio && Self.statusIsLiveRadio(result) ? 0 : currentPosition
+
                 // Save to user preferences for recovery (using live position, not server time).
                 // Not after Reset All Settings ended the session this was asked in:
                 // the store takes nothing then.
                 // One save: track, second and when are stored together.
-                RecoveryStore.shared.save(index: self.acceptedServerRecoveryIndex(playlistCurIndex, owner: owner), indexOwner: owner,
+                RecoveryStore.shared.save(index: acceptedIndex, indexOwner: owner,
                                           position: currentPosition, at: Date(), owner: positionOwner)
 
                 os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
@@ -1851,6 +1884,37 @@ class SlimProtoCoordinator: ObservableObject {
         isRecoveryInProgress = false
     }
 
+    /// The app was opened on paused live radio (saved as 0): it is not loaded
+    /// again. LMS is stopped if it isn't, so that a Play from anywhere starts
+    /// the station now, and not a paused stream that is gone (bd pwi1).
+    /// False: not that, or a sync group, which one player must not stop.
+    /// `overtaken`: LMS started or resumed a stream since it was asked.
+    private func leaveLiveRadioStopped(_ status: [String: Any]?, overtaken: Bool, generation: Int, operation: RecoveryOperation) -> Bool {
+        let unit = RecoveryStore.shared.resumeUnit()
+        guard unit.hasTimestamp, unit.position == 0, let index = unit.index, index == Self.playlistIndex(fromStatus: status),
+              Self.statusIsLiveStream(status), status?["sync_master"] == nil else { return false }
+        if overtaken {
+            isRecoveryInProgress = false
+            audioManager.disableSilentRecoveryMode()
+            return true
+        }
+        os_log(.default, log: logger, "[APP-RECOVERY] 📻 Track %d is live radio - leaving it stopped", index)
+        let sentAt = Date().timeIntervalSince1970
+        let finish = { [weak self] (stopped: Bool) in
+            guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
+            if stopped {
+                RecoveryStore.shared.jumpLanded(at: index, sentAt: sentAt, generation: operation.ownership, revision: operation.revision)
+            }
+            self.finishRecoveryWithoutJump(shouldPlay: false, pauseOnServer: !stopped)
+        }
+        if status?["mode"] as? String == "stop" { finish(true); return true }
+        sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [settings.playerMACAddress, ["stop"]]],
+                                 timeout: 2.0) { response in
+            DispatchQueue.main.async { finish(response["result"] != nil) }
+        }
+        return true
+    }
+
     /// Recovery waits for the server to talk on the new connection: checks every
     /// `serverWaitInterval`, up to `serverWaitAttempts` times (10s).
     static let serverWaitInterval: TimeInterval = 0.25
@@ -2074,6 +2138,7 @@ class SlimProtoCoordinator: ObservableObject {
             // The answer is the server's it was asked on, over the connection
             // it was asked on: nothing of it is used on another.
             let asked = self.beginRecoveryOperation()
+            let streams = [self.lastServerStreamStartAt, self.lastServerResumeAt]
             self.sendJSONRPCCommandDirect(statusCommand, timeout: 2.0) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
@@ -2093,6 +2158,11 @@ class SlimProtoCoordinator: ObservableObject {
                         self.audioManager.disableSilentRecoveryMode()
                         return
                     }
+                    // A pause made offline ends with a new stream: that takes the jump.
+                    if !landPausedEvenIfPlaying, !self.offlinePlaybackOwnsRecovery,
+                       self.leaveLiveRadioStopped(response["result"] as? [String: Any],
+                                                  overtaken: streams != [self.lastServerStreamStartAt, self.lastServerResumeAt],
+                                                  generation: generation, operation: asked) { return }
                     self.executePlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: landPausedEvenIfPlaying)
                 }
             }
@@ -2283,7 +2353,8 @@ class SlimProtoCoordinator: ObservableObject {
         let savedIndex = target.index
         let savedPosition = target.position
 
-        guard savedPosition > 0 else {
+        // Live radio is started again by a jump to 0: LMS may still say "play", and then ignores a play.
+        guard savedPosition > 0 || (shouldPlay ? playsLiveRadio || isAudibleRetry : landPausedEvenIfPlaying) else {
             os_log(.error, log: logger, "[APP-RECOVERY] 🔄 No saved position - using simple %{public}s command", shouldPlay ? "play" : "pause")
             finishRecoveryWithoutJump(shouldPlay: shouldPlay)
             return
@@ -2927,7 +2998,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
         // UNIFIED RECOVERY: Save position immediately (don't wait for timer)
         // Use interpolated server time (not decoder position) for accurate recovery
         let position = getCurrentTimeForSaving()
-        if position > 0 {
+        if isAPlace(position) {
             RecoveryStore.shared.save(position: position, at: Date())
             os_log(.info, log: logger, "💾 Saved recovery state on disconnect: %.2f seconds (interpolated)", position)
         }
@@ -3299,6 +3370,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         streamArrivedOnEpoch = streamConnectionEpoch
         streamArrivedAt = client.socketServer?.endpoint
         lastServerStreamStartAt = Date()
+        streamIsLiveRadio = false
         streamCommandSerial += 1
         streamRerequest.streamStartAccepted()
         userPlayUndeliveredSince = nil
@@ -3355,6 +3427,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         streamArrivedOnEpoch = streamConnectionEpoch
         streamArrivedAt = client.socketServer?.endpoint
         lastServerStreamStartAt = Date()
+        streamIsLiveRadio = false
         streamCommandSerial += 1
         DispatchQueue.main.async { [weak self] in
             // The server plays something: a position restored later would stop it.
@@ -4745,7 +4818,7 @@ extension SlimProtoCoordinator {
             "method": "slim.request",
             "params": [
                 playerID,
-                ["status", "-", "1", "tags:u,d,t,K,c"]
+                ["status", "-", "1", "tags:u,d,t,K,c,V"]
             ]
         ] as [String : Any]
         
@@ -4774,16 +4847,17 @@ extension SlimProtoCoordinator {
         
         let started = Date()
         let stamp = statusPollGate.stamp(server: pollServer, connection: lastConnectedAt)
+        let streamStart = lastServerStreamStartAt
         URLSession.lms.dataTask(with: request) { [weak self] data, response, error in
             self?.noteCommandResult(started: started, response: response, error: error)
             DispatchQueue.main.async {
-                self?.parseServerTimeResponse(data: data, error: error, stamp: stamp)
+                self?.parseServerTimeResponse(data: data, error: error, stamp: stamp, streamStart: streamStart)
             }
         }.resume()
     }
     
     /// Parse JSON-RPC response to extract real server time
-    private func parseServerTimeResponse(data: Data?, error: Error?, stamp: StatusPollGate.Stamp) {
+    private func parseServerTimeResponse(data: Data?, error: Error?, stamp: StatusPollGate.Stamp, streamStart: Date?) {
         guard let data = data, error == nil else {
             if let error = error {
                 os_log(.error, log: logger, "⏱️ Server time fetch FAILED: %{public}s", error.localizedDescription)
@@ -4900,6 +4974,12 @@ extension SlimProtoCoordinator {
                 return
             }
 
+            // Asked before this stream started: about the one before.
+            if streamStart == lastServerStreamStartAt {
+                // A station LMS has forgotten looks like a podcast: that changes nothing.
+                streamIsLiveRadio = Self.statusIsLiveRadio(result) || (streamIsLiveRadio && Self.statusIsLiveStream(result))
+            }
+
             // Update our time tracking with REAL server time
             clockIsThisServers()
             updateServerTime(position: serverTime, duration: duration, isPlaying: isPlaying)
@@ -4925,9 +5005,10 @@ extension SlimProtoCoordinator {
                     // its 0 of a stopped player, and nothing of a position
                     // that is not known to be this server's).
                     let unit = store.resumeUnit()
+                    let place = Self.statusIsLiveRadio(result) ? 0 : serverTime
                     if unit.hasTimestamp, serverTime > 0, let index = acceptedServerRecoveryIndex(serverIndex, owner: nil),
-                       unit.index != index || abs(unit.position - serverTime) > 1 {
-                        store.save(index: index, position: serverTime, at: Date())
+                       unit.index != index || abs(unit.position - place) > 1 {
+                        store.save(index: index, position: place, at: Date())
                     }
                 } else {
                     setRecoveryIndexFromServer(serverIndex)
@@ -5003,7 +5084,7 @@ extension SlimProtoCoordinator {
     func getCurrentTimeForSaving() -> Double {
         // The clock of the server before: not this server's to save.
         if Thread.isMainThread { dropRecoveryTargetsOfAnotherServer() }
-        guard !playbackClockIsUnknown else { return 0 }
+        guard !playbackClockIsUnknown, !playsLiveRadio else { return 0 }
         let (time, _) = getCurrentInterpolatedTime()
         return time
     }
@@ -5100,7 +5181,7 @@ extension SlimProtoCoordinator {
         if command.lowercased() == "pause" {
             // Local save first (instant, survives network transitions like CarPlay disconnect)
             let position = getCurrentTimeForSaving()
-            if position > 0 {
+            if isAPlace(position) {
                 RecoveryStore.shared.save(position: position, at: Date())
             }
             // Server roundtrip overwrites with authoritative data if reachable
@@ -7103,7 +7184,7 @@ extension SlimProtoCoordinator {
                 // Playback on a live connection saves no timestamp, and
                 // without one the recovery has nowhere to jump.
                 let position = self.getCurrentTimeForSaving()
-                if position > 0 { RecoveryStore.shared.save(position: position, at: Date()) }
+                if self.isAPlace(position) { RecoveryStore.shared.save(position: position, at: Date()) }
                 self.lastCutJump = (Date(), self.audioManager.bufferedPlaybackSeconds())
                 self.performPlaylistRecovery(shouldPlay: true)
             }
@@ -8768,8 +8849,8 @@ extension SlimProtoCoordinator {
                 // Not the tracker: polls since the loss carry LMS's time
                 // from our 0-elapsed STATs (device test 2026-10-12: 0.69s
                 // instead of 2:09).
-                let position = resumePosition
-                if position > 0 {
+                let position = self.playsLiveRadio ? 0 : resumePosition
+                if self.isAPlace(position) {
                     // Seed the tracker too, so NowPlayingManager's periodic
                     // save doesn't write the poisoned time back.
                     self.simpleTimeTracker.updateFromServer(time: position, playing: false)

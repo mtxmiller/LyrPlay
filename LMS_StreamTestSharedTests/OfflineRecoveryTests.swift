@@ -164,9 +164,9 @@ final class OfflineRecoveryTests: XCTestCase {
     }
 
     /// LMS's strm 's' for the 20 s stream the test server has.
-    private func strm() {
+    private func strm(autostart: Character = "1") {
         coordinator.didStartDirectStream(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "WAV", startTime: 0,
-                                         replayGain: 1, autostart: UInt8(ascii: "1"))
+                                         replayGain: 1, autostart: autostart.asciiValue!)
     }
 
     /// LMS's strm 's' for a stream of this length.
@@ -757,6 +757,112 @@ final class OfflineRecoveryTests: XCTestCase {
     private func strm(_ command: Character) {
         let frame = Data([command.asciiValue!, UInt8(ascii: "0"), UInt8(ascii: "w")]) + Data(count: 21)
         slim.send(Data([0, UInt8(frame.count + 4)]) + Data("strm".utf8) + frame, thenClose: false)
+    }
+
+    // MARK: - LMS is on a radio station (bd pwi1)
+
+    /// Track 0 is a station, track 1 a song with a copy. The station plays, then the connection drops.
+    private func stationPlaysThenTheConnectionDrops() throws -> Int {
+        func station(_ mode: String) -> String {
+            #"{"result":{"mode":"\#(mode)","player_connected":1,"remote":1,"time":54,"playlist_cur_index":"0","playlist_tracks":2,"playlist_loop":[{"playlist index":0,"id":"-7","live_edge":"0"}]}}"#
+        }
+        SlimProtoConnectionManager.reconnectDelay = 0.3
+        queueReply = { [weak self] body in
+            if body.contains(#"["stop"]"#) {
+                self?.lmsStopped = true
+                DispatchQueue.main.async { self?.strm("q") }
+                return #"{"result":{}}"#
+            }
+            if body.contains(#""jump""#) {   // LMS opens the station again, and starts it once it is loaded
+                DispatchQueue.main.async { self?.coordinator.didStopStream(); self?.strm(autostart: "0") }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.strm("u") }
+                return #"{"result":{}}"#
+            }
+            if body.contains(#"["pause","1"]"#) {
+                DispatchQueue.main.async { self?.coordinator.didPauseStream() }
+                return #"{"result":{}}"#
+            }
+            return body.contains(#"["status""#) ? station(self?.lmsStopped == true ? "stop" : "play") : nil
+        }
+        try connect(songs: [Song(title: "After the news", duration: 60, copySeconds: 60)], first: 1)
+        store.setIndex(0)
+        strm()
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" }, "precondition: the station plays")
+        coordinator.fetchServerTime()
+        XCTAssertTrue(runMain(upTo: 3) { self.coordinator.playsLiveRadio }, "precondition: taken for radio")
+        let port = slim.port
+        slim.stop()
+        XCTAssertTrue(runMain(upTo: 5) { !self.coordinator.isConnected }, "precondition: the connection dropped")
+        return port
+    }
+
+    /// The station is paused offline, and the server is back.
+    private func pauseTheStationOfflineAndReconnect() throws {
+        let port = try stationPlaysThenTheConnectionDrops()
+        coordinator.sendLockScreenCommand("pause")
+        XCTAssertTrue(coordinator.lifeboatPausedLocally, "precondition: paused offline")
+        slim = try SlimServer(port: port)
+        XCTAssertTrue(runMain(upTo: 20) { self.slim.helo(ofConnection: 0) != nil }, "precondition: reconnected")
+        speak()
+    }
+
+    private func plays() -> Int { web.requests(since: 0).filter { $0.contains(#"["pause","0"]"#) }.count }
+    private var isHeard: Bool { audio.getPlayerState() == "Playing" && !audio.isSilentRecoveryMuted }
+
+    func testRadioPausedOfflineComesBackPausedUnheardAndPlayWorks() throws {
+        try pauseTheStationOfflineAndReconnect()
+        XCTAssertFalse(runMain(upTo: 5) { self.isHeard }, "a paused listener heard the station")
+        XCTAssertEqual(jumps().count, 1)
+        XCTAssertEqual(offset(ofJump: jumps().first), 0)
+        XCTAssertEqual(audio.getPlayerState(), "Paused")
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute || audio.isSilentRecoveryMuted, "left muted")
+        XCTAssertFalse(coordinator.offlinePlaybackOwnsRecovery)
+
+        speak()
+        coordinator.sendLockScreenCommand("play")
+        XCTAssertTrue(runMain(upTo: 5) { self.plays() + self.jumps().count > 1 }, "Play sent nothing to LMS")
+    }
+
+    func testPlayWhileTheStationIsBeingRestoredWins() throws {
+        web.holdRequests(containing: #""jump""#)
+        try pauseTheStationOfflineAndReconnect()
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount > 0 }, "precondition: the jump is out")
+        coordinator.sendLockScreenCommand("play")
+        XCTAssertTrue(runMain(upTo: 3) { self.plays() > 0 }, "Play sent nothing to LMS")
+        web.releaseHeld(with: #"{"result":{}}"#)
+        strm()
+        XCTAssertTrue(runMain(upTo: 5) { self.isHeard }, "Play is silent")
+        pass(2)
+        XCTAssertTrue(isHeard, "the restore paused it again")
+    }
+
+    /// The connection drops again, and a saved song is chosen before the jump is answered.
+    func testASongChosenOfflineSurvivesTheStationsRestore() throws {
+        web.holdRequests(containing: #""jump""#)
+        try pauseTheStationOfflineAndReconnect()
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount > 0 }, "precondition: the jump is out")
+        slim.stop()
+        XCTAssertTrue(runMain(upTo: 5) { !self.coordinator.isConnected }, "precondition: the connection dropped")
+        coordinator.playSavedTrackOffline(index: 1)
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" }, "precondition: the copy plays")
+        web.releaseHeld(with: #"{"result":{}}"#)
+        pass(2)
+        XCTAssertEqual(coordinator.playingCopy?.index, 1)
+        XCTAssertTrue(coordinator.offlinePlaybackOwnsRecovery, "the reconnect would not move LMS to the song")
+        XCTAssertEqual(store.index().value, 1)
+    }
+
+    func testAStationOnLMSDoesNotEraseThePlaceOfTheCopyPlaying() throws {
+        _ = try stationPlaysThenTheConnectionDrops()
+        coordinator.playSavedTrackOffline(index: 1)
+        XCTAssertTrue(runMain(upTo: 5) { self.audio.getPlayerState() == "Playing" && self.coordinator.playingCopy != nil }, "precondition: the copy plays")
+        pass(3)
+        coordinator.sendLockScreenCommand("pause")
+        coordinator.saveCurrentPositionForRecovery()   // the app goes to the background
+        pass(1)
+        XCTAssertEqual(store.index().value, 1)
+        XCTAssertGreaterThan(store.resumeUnit().position, 2)
+        XCTAssertTrue(store.resumeUnit().hasTimestamp)
     }
 
     // MARK: - Paused online, then Play offline

@@ -541,6 +541,47 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertEqual(settings.currentActiveServer, .backup)
     }
 
+    private static func station(time: Int) -> String {
+        #"{"result":{"mode":"play","player_connected":1,"remote":1,"time":\#(time),"playlist_cur_index":"4","playlist_tracks":5,"playlist_loop":[{"playlist index":4,"id":"-7","live_edge":"0"}]}}"#
+    }
+
+    /// `a` plays track 2 (`aPoll`: what it says about it); the user switches to `b`, which has a station loaded.
+    private func playOnAAndSwitchToB(aPoll: String) {
+        useBackup()
+        connect(to: a)
+        store.setIndex(2)
+        a.pollReply = aPoll
+        coordinator.didStartDirectStream(url: a.streamURL, format: "WAV", startTime: 0, replayGain: 1, autostart: UInt8(ascii: "1"))
+        XCTAssertTrue(runMain(upTo: 5) { AudioManager.shared.getPlayerState() == "Playing" }, "precondition: A plays")
+        coordinator.fetchServerTime()
+        pass(0.5)
+        b.statusReply = Self.station(time: 7)
+        b.pollReply = Self.station(time: 7)
+        coordinator.switchToOtherServer()
+        XCTAssertTrue(runMain(upTo: 5) { self.b.slim.helo(ofConnection: 0) != nil && self.coordinator.isConnected })
+        speak(b)
+        XCTAssertTrue(runMain(upTo: 8) { self.coordinator.serverVerification == .verified(Self.uuidB) }, "precondition: on B")
+    }
+
+    /// Radio's 0 is A's: nothing of it is saved for B.
+    func testRadiosZeroIsNotSavedForAnotherServer() {
+        playOnAAndSwitchToB(aPoll: Self.station(time: 54).replacingOccurrences(of: #""4""#, with: #""2""#))
+        store.save(index: 4, position: 30, at: Date(), owner: store.ownerNow())
+        coordinator.saveCurrentPositionForRecovery()
+        pass(1)
+        XCTAssertEqual(store.savedSet(for: .server(Self.uuidA))?.position ?? 0, 0)
+        assertSet(of: Self.uuidB, index: 4, position: 30, timestamp: true)
+    }
+
+    /// B is on a station while A's song plays on: the song keeps its place.
+    func testAnotherServersStationDoesNotEraseThePlaceOfTheSongPlaying() {
+        playOnAAndSwitchToB(aPoll: #"{"result":{"mode":"play","time":100,"duration":300,"player_connected":1,"playlist_cur_index":"2","playlist_tracks":5}}"#)
+        XCTAssertGreaterThan(coordinator.getCurrentTimeForSaving(), 90, "precondition: A's song plays on")
+        coordinator.sendLockScreenCommand("pause")
+        pass(1)
+        XCTAssertGreaterThan(store.savedSet(for: .server(Self.uuidA))?.position ?? 0, 90)
+    }
+
     /// `disconnect()` during the wait before a restart connects again.
     func testAnAttemptUnderWayDoesNotConnectAfterADisconnect() {
         let client = SlimProtoClient()

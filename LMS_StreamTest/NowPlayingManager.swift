@@ -147,7 +147,7 @@ class NowPlayingManager: ObservableObject {
         // This timer runs continuously (never stopped), so position is saved even when
         // disconnected from server. Uses the same interpolated time shown on lock screen.
         if isPlaying && currentTime > 0 && !(slimClient?.playbackClockIsUnknown ?? false) {
-            RecoveryStore.shared.setPosition(currentTime)
+            RecoveryStore.shared.setPosition(slimClient?.playsLiveRadio == true ? 0 : currentTime)
             // Debug: Log position saves (throttled)
             if shouldLog {
                 os_log(.info, log: logger, "💾 RECOVERY SAVE: %.2f seconds (source: %{public}s)", currentTime, "\(timeSource)")
