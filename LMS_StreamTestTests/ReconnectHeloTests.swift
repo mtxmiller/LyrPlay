@@ -45,6 +45,36 @@ struct ReconnectHeloDecisionTests {
     }
 }
 
+// Play on a paused stream whose first reconnect attempt failed (bd 00xo).
+struct ReconnectRefillWaitTests {
+    private func waits(intact: Bool = true, state: String, attempt: Int = 0, userPlay: Bool) -> Bool {
+        SlimProtoCoordinator.reconnectWaitsForRefill(intact: intact, localState: state, attempt: attempt,
+                                                     userPlayWaiting: userPlay)
+    }
+
+    @Test func aUsersPlayOnAPausedStreamStartsAtOnce() {
+        #expect(!waits(state: "Paused", userPlay: true))
+        #expect(!waits(state: "Unknown", userPlay: true))   // paused by the device after an interruption
+    }
+
+    @Test func aStalledStreamGetsTimeToRefill() {
+        #expect(waits(state: "Buffering", userPlay: false))
+        #expect(waits(state: "Buffering", userPlay: true))
+        #expect(waits(state: "Buffering", attempt: 12, userPlay: false))
+        #expect(!waits(state: "Buffering", attempt: 13, userPlay: false))
+    }
+
+    @Test func withoutAUsersPlayAPausedStreamStillWaits() {
+        // LMS paused it to rebuffer, or a Pause has just taken the Play back.
+        #expect(waits(state: "Paused", userPlay: false))
+    }
+
+    @Test func aCutDownloadHasNothingToWaitFor() {
+        #expect(!waits(intact: false, state: "Buffering", userPlay: false))
+        #expect(!waits(intact: false, state: "Paused", userPlay: true))
+    }
+}
+
 struct HeloReconnectFieldTests {
     @Test func reconnectSetsSqueezelitesBit() {
         #expect(SlimProtoHeloReconnect(isReconnect: true, bytesReceived: 5).wlanChannels == 0x4000)

@@ -55,6 +55,9 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O46 | O44 with a slow link when it is back, and Next (JSON-RPC) while LMS's own restart is still loading | LMS playing the next song, time advancing: the paused place is not put back over it |
 | O47 | O44, but Play is pressed in another controller (JSON-RPC `play`, as Material does) | as O20 |
 | O48 | live radio (two stations queued, `LYRPLAY_RADIO_URLS`; needs internet) paused, app suspended and forgotten by LMS, then opened; twice, with Play from the lock screen and from another controller | LMS stays stopped on the station for 25s and the app opens no stream; Play starts that station, time advancing |
+| O49 | no outage: paused, app frozen 40s, SlimProto refused as it wakes, lock-screen Play, SlimProto back 1.5s later (the first reconnect attempt fails, the second works) | audio (LMS time moving) within 12s of the press, at the paused place, one jump |
+| O50 | O49, and LMS has forgotten the player meanwhile | as O49 |
+| O51 | O49, but Pause is pressed as the second attempt connects | LMS not playing 35s later, time not moving |
 | O21 | phase 2: as O13 with a 330s outage (LMS forgets the player) | as O13 |
 | O22 | phase 2: the next track's copy deleted (failed download), outage across that boundary | offline playback stops there; LMS back at the end of that track or the start of the next, never replaying what was heard |
 | O23 | phase 2: 150s offline; LyrPlay backgrounded (Settings app in front) 30s and foregrounded meanwhile | as O6 (±8s); screenshot of the offline player saved |
@@ -469,6 +472,75 @@ def o11_suspended_play(oracle, album_id):
     print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s")
     if s["mode"] != "play":
         raise CheckFailed(f"LMS {s['mode']} after lock-screen Play, expected play")
+
+
+def play_after_failed_reconnect(oracle, album_id, forget=False, pause=False):
+    # Device log 2026-12-28 (bd 00xo): Play in the car on a paused stream. The
+    # first reconnect attempt timed out, the second connected, and the app then
+    # waited 26s for the paused stream to "refill" before it jumped.
+    fresh_start(oracle, album_id, settle=10)
+    oracle.player_rpc(["pause", "1"])
+    time.sleep(3)
+    p0 = oracle.status()
+    app_signal("STOP")
+    try:
+        print("   … app frozen 40s", flush=True)
+        time.sleep(40)
+        if forget:
+            forget_player(oracle)
+            print("   … LMS forgot the player", flush=True)
+        fault("/outage?secs=60&after=drop&scope=slim&new=refuse")
+    finally:
+        app_signal("CONT")
+    press("play"); t_play = time.time()
+    time.sleep(1.5)
+    fault("/end")
+    if pause:
+        wait_connected(oracle, timeout=15)
+        press("pause")
+        time.sleep(35)
+        s = oracle.status()
+        print(f"   … LMS {s['mode']} at {s['time']:.1f}s 35s after Pause")
+        if s["mode"] == "play":
+            raise CheckFailed("LMS plays although Pause was pressed after Play")
+        assert_frozen(oracle, s)
+        return
+    first = None
+    while time.time() - t_play < 60:
+        if connected(oracle):
+            s = oracle.status()
+            if s["mode"] == "play" and first is not None and s["time"] > first + 0.3:
+                break
+            first = s["time"] if s["mode"] == "play" else None
+        time.sleep(0.2)
+    else:
+        raise CheckFailed(f"nothing plays 60s after Play: {oracle.status()}")
+    waited = time.time() - t_play
+    print(f"   … Play to audio {waited:.1f}s", flush=True)
+    time.sleep(2)
+    if not app_log_count("trigger networkRestored", since=t_play - 1):
+        raise CheckFailed("the first reconnect attempt did not fail: this run did not test the case (app log)")
+    jumps = app_log_count("Performing playlist recovery", since=t_play - 1)
+    s = watch_monotonic(oracle, seconds=5)
+    print(f"   … LMS {s['mode']} at track {s['index']} {s['time']:.1f}s (paused at {p0['time']:.1f}s), {jumps} jump(s)")
+    if waited > 12:
+        raise CheckFailed(f"{waited:.1f}s from Play to audio, expected at most 12s")
+    if s["index"] != p0["index"] or not p0["time"] - 2 <= s["time"] <= p0["time"] + (time.time() - t_play) + 2:
+        raise CheckFailed(f"LMS at track {s['index']} {s['time']:.1f}s, expected on from track {p0['index']} {p0['time']:.1f}s")
+    if jumps != 1:
+        raise CheckFailed(f"{jumps} recovery jumps, expected 1")
+
+
+def o49_play_after_failed_reconnect(oracle, album_id):
+    play_after_failed_reconnect(oracle, album_id)
+
+
+def o50_play_after_failed_reconnect_forgotten(oracle, album_id):
+    play_after_failed_reconnect(oracle, album_id, forget=True)
+
+
+def o51_pause_after_failed_reconnect(oracle, album_id):
+    play_after_failed_reconnect(oracle, album_id, pause=True)
 
 
 def o12_skip_then_slow_reconnect(oracle, album_id):
@@ -2323,6 +2395,9 @@ SCENARIOS = [
     ("O46", "forgotten, Next during the restore", o46_paused_offline_forgotten_next),
     ("O47", "forgotten, Play from Material", o47_paused_offline_forgotten_play_elsewhere),
     ("O48", "paused radio, app opened", o48_paused_radio_on_open),
+    ("O49", "Play, first reconnect fails", o49_play_after_failed_reconnect),
+    ("O50", "as O49, forgotten by LMS", o50_play_after_failed_reconnect_forgotten),
+    ("O51", "as O49, Pause wins", o51_pause_after_failed_reconnect),
     ("O21", "copies ran out, forgotten", o21_copies_ran_out_forgotten),
     ("O22", "missing copy in the plan", o22_missing_copy_in_plan),
     ("O23", "background/foreground offline", o23_background_foreground_offline),

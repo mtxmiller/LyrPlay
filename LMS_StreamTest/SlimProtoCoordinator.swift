@@ -2845,7 +2845,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
             index: RecoveryStore.shared.index().value,
             position: getCurrentTimeForSaving()) : nil
         reconnectTargetTrack = reconnectTarget.flatMap { lifeboat.track(at: $0.index) }.map { ($0.id, $0.duration) }
-        os_log(.info, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
+        os_log(.default, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
                reconnect ? "reconnect - LMS keeps the session" : "fresh",
                String(describing: pendingRecoveryTrigger), audioManager.getPlayerState(),
                outageHoldActive ? "ON" : "OFF")
@@ -6361,6 +6361,14 @@ extension SlimProtoCoordinator {
         return playerState == "Playing" || playerState == "Paused" || stalled || outageHold
     }
 
+    /// Whether a reconnect gives an open download time to get the audio going
+    /// by itself (2 s a try). Not when the user pressed Play on a paused
+    /// stream: nothing unpauses that but the jump (bd 00xo, 27 s of silence).
+    static func reconnectWaitsForRefill(intact: Bool, localState: String, attempt: Int, userPlayWaiting: Bool) -> Bool {
+        guard intact, attempt < 13 else { return false }
+        return !(userPlayWaiting && (localState == "Paused" || localState == "Unknown"))
+    }
+
     /// After a reconnect HELO LMS keeps our session and sends nothing. If the
     /// audio is still flowing from the buffer there is nothing to do; if it
     /// ran dry or the download was cut, jump to where we are (LMS won't
@@ -6428,14 +6436,17 @@ extension SlimProtoCoordinator {
             return
         }
         // A frozen download that came back can take a moment to refill a dry buffer.
-        if intact && attempt < 13 {
+        if Self.reconnectWaitsForRefill(intact: intact, localState: state, attempt: attempt,
+                                        userPlayWaiting: userPlayUndeliveredSince != nil) {
+            os_log(.default, log: logger, "🔁 Reconnected, audio not flowing (state %{public}s, download open) - waiting for it to refill (%d)",
+                   state, attempt)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self = self, self.outageHoldActive else { return }
                 self.continueAfterReconnectHelo(shouldPlay: true, attempt: attempt + 1, generation: generation)
             }
             return
         }
-        os_log(.info, log: logger, "🔁 Reconnected, audio not flowing (state %{public}s, download %{public}s) - jump to our position",
+        os_log(.default, log: logger, "🔁 Reconnected, audio not flowing (state %{public}s, download %{public}s) - jump to our position",
                state, intact ? "open" : "cut")
         unlessPausedOnServer {
             self.performPlaylistRecovery(shouldPlay: true)
