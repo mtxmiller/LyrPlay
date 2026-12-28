@@ -1969,6 +1969,7 @@ class SlimProtoCoordinator: ObservableObject {
             }
             if let stillNeeded = stillNeeded, !stillNeeded() {
                 os_log(.default, log: self.logger, "[APP-RECOVERY] 🔄 LMS plays us by itself meanwhile - skipping jump")
+                self.playIdentityWaitUntil = nil
                 self.liftPreMuteForAudibleRecovery()
                 return
             }
@@ -2076,7 +2077,8 @@ class SlimProtoCoordinator: ObservableObject {
                             return
                         }
                         self.performPlaylistRecovery(shouldPlay: shouldPlay, serverWaitAttempt: serverWaitAttempt + 1,
-                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming)
+                                                     landPausedEvenIfPlaying: landPausedEvenIfPlaying, resuming: resuming,
+                                                     stillNeeded: stillNeeded)
                     }
                     return
                 }
