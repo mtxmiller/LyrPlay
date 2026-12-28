@@ -319,6 +319,7 @@ class SlimProtoCoordinator: ObservableObject {
     /// an outage hold. After LMS's 300s forget time it ignores the bit and
     /// restarts at its own saved position; this is where to put it instead.
     var reconnectTarget: RecoveryTarget?
+    private var reconnectTargetIsLive = false
     /// reconnectTarget is where downloaded copies took us: any track, not just LMS's.
     private var reconnectTargetFromLifeboat = false
     /// The song at reconnectTarget's index when the HELO went out (id, duration).
@@ -419,9 +420,8 @@ class SlimProtoCoordinator: ObservableObject {
     static var pendingResumeLifetime: TimeInterval = 60
     /// The player's state on the server as the last silent recovery found it.
     private var silentPreflightServerState: String?
-    private var silentPreflightMode: String?
-    /// The current track, if that status shows it as live radio.
-    private var silentPreflightLiveIndex: Int?
+    /// That status itself (nil: LMS did not answer).
+    private var silentPreflightStatus: [String: Any]?
 
     /// What another controller would have changed: the queue, the track, the place in it.
     static func serverStateFingerprint(_ status: [String: Any]?) -> String? {
@@ -557,6 +557,40 @@ class SlimProtoCoordinator: ObservableObject {
         let remote = (result?["remote"] as? Int) == 1 || (result?["remote"] as? String) == "1"
         let duration = (result?["duration"] as? Double) ?? Double("\(result?["duration"] ?? "")") ?? 0.0
         return remote && duration <= 0.0
+    }
+
+    private static func currentTrack(fromStatus result: [String: Any]?) -> [String: Any]? {
+        (result?["playlist_loop"] as? [[String: Any]])?.first
+    }
+
+    private static func currentTrackID(fromStatus result: [String: Any]?) -> String? {
+        currentTrack(fromStatus: result)?["id"].map { "\($0)" }
+    }
+
+    /// The current track's id if LMS says it is live radio (asked with tag V:
+    /// 0 or more when the station sent no length, -1 when it did or LMS has
+    /// not opened it). A missing duration alone does not say so.
+    private static func liveTrackID(fromStatus result: [String: Any]?) -> String? {
+        guard statusIsLiveStream(result), let edge = currentTrack(fromStatus: result)?["live_edge"],
+              let seconds = Double("\(edge)"), seconds >= 0 else { return nil }
+        return currentTrackID(fromStatus: result)
+    }
+
+    /// Notes with the saved place whether its track is live radio, if this status says.
+    private func noteLiveTrack(_ result: [String: Any]?) {
+        let live = Self.liveTrackID(fromStatus: result)
+        guard live != nil || !Self.statusIsLiveStream(result), let index = Self.playlistIndex(fromStatus: result) else { return }
+        RecoveryStore.shared.setLiveTrack(live, at: index)
+    }
+
+    /// The saved place at `index` is in live radio: noted with it, and not
+    /// contradicted by a newer `status`. Unknown is not live.
+    private func isLiveRadio(at index: Int, status: [String: Any]?) -> Bool {
+        let unit = RecoveryStore.shared.resumeUnit()
+        guard let live = unit.liveTrack, unit.index == index else { return false }
+        guard let status = status else { return true }
+        return Self.statusIsLiveStream(status) && Self.playlistIndex(fromStatus: status) == index
+            && Self.currentTrackID(fromStatus: status) == live
     }
 
     private var secondsSinceServerHeardOnThisConnection: TimeInterval? {
@@ -1311,7 +1345,6 @@ class SlimProtoCoordinator: ObservableObject {
         silentRecoveryPauseGeneration = nil
         silentRecoveryWaiting = false
         awaitingSilentRecoveryUnmute = false
-        silentRecoveryStopping = false
         audioManager.disableSilentRecoveryMode()
     }
 
@@ -1546,12 +1579,14 @@ class SlimProtoCoordinator: ObservableObject {
     private var silentPauseResendCancelled = false
     /// A silent recovery is waiting for the server to talk on the connection.
     private var silentRecoveryWaiting = false
-    /// What a silent recovery's jump went out for, to put it back if its stream fails.
-    private var silentRecoveryJump: (target: RecoveryTarget, operation: RecoveryOperation)?
-    /// A silent recovery's stream failed, and LMS is being stopped (still muted).
-    private var silentRecoveryStopping = false
-    /// Streams LMS started since a silent recovery's jump (nil: not counted).
-    private var streamsSinceSilentJump: Int?
+    /// What a silent recovery's jump went out for (`track`: its id, if known).
+    private var silentRecoveryJump: (target: RecoveryTarget, track: String?, operation: RecoveryOperation)?
+    /// The silent recovery whose stream failed (see `silentRecoveryFailed`).
+    private var failedSilentRecovery: (generation: Int, stopSent: Bool)?
+    /// Its mute and its pause stay armed until LMS is known to be silent.
+    var failedSilentRecoveryHoldsMute: Bool {   // not private: AudioManager's mute ceiling
+        failedSilentRecovery?.generation == recoveryGeneration && silentRecoveryPauseGeneration == recoveryGeneration
+    }
 
     /// A silent recovery owns the mute: waiting, mid jump, or waiting to pause or unmute.
     var silentRecoveryOwnsMute: Bool {   // not private: tests
@@ -1559,7 +1594,6 @@ class SlimProtoCoordinator: ObservableObject {
             || (isRecoveryInProgress && currentRecoveryIsSilent)
             || silentRecoveryPauseGeneration != nil
             || awaitingSilentRecoveryUnmute
-            || silentRecoveryStopping
     }
     
     // MARK: - Playlist-Based Position Recovery (Home Assistant Approach)
@@ -1599,7 +1633,7 @@ class SlimProtoCoordinator: ObservableObject {
         let statusCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": [settings.playerMACAddress, ["status", "-", 1, "tags:u,K,c"]]
+            "params": [settings.playerMACAddress, ["status", "-", 1, "tags:u,K,c,V"]]
         ]
 
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
@@ -1631,6 +1665,7 @@ class SlimProtoCoordinator: ObservableObject {
                 // One save: track, second and when are stored together.
                 RecoveryStore.shared.save(index: self.acceptedServerRecoveryIndex(playlistCurIndex, owner: owner), indexOwner: owner,
                                           position: currentPosition, at: Date(), owner: positionOwner)
+                self.noteLiveTrack(result)
 
                 os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
             }
@@ -1734,71 +1769,88 @@ class SlimProtoCoordinator: ObservableObject {
             // pauses; until then the server is still buffering and ignores a pause.
             if self.audioManager.getPlayerState() == "Playing" && !self.pendingUnpauseSTMs {
                 self.sendSilentRecoveryPause(generation: generation, reason: "player state playing")
-            } else if checksLeft > 1 || self.remotePlayIntent != nil {   // a user play being decided takes it over
-                self.pauseSilentRecoveryWhenPlaying(generation: generation, checksLeft: max(checksLeft - 1, 1))
+            } else if checksLeft > 1 {
+                self.pauseSilentRecoveryWhenPlaying(generation: generation, checksLeft: checksLeft - 1)
             } else if self.recoveryGeneration == generation {
-                self.stopFailedSilentRecovery(reason: "silent stream never played")
+                self.silentRecoveryFailed(reason: "silent stream never played")
             } else {
+                // The stream never played: end the recovery (pauses locally and on
+                // the server if anything is flowing, then unmutes, clears the arm).
                 self.settleSilentRecoveryAudio(reason: "silent stream never played")
             }
         }
     }
 
-    /// A silent recovery's stream did not open or never played. LMS would go
-    /// on with it, or with the next song, by itself, and ignores a pause while
-    /// it buffers: stop it, and stay muted until it has (bd pwi1: paused radio
-    /// started to play when the app was opened). The position goes back into
-    /// the store, so Play starts there. Must be called on main.
-    private func stopFailedSilentRecovery(reason: String) {
-        os_log(.default, log: logger, "[APP-RECOVERY] ⏹️ Silent recovery failed (%{public}s) - stopping LMS", reason)
+    /// A silent recovery's stream did not open or never played. LMS is not
+    /// told (after an STMn it starts the next song, bd pwi1) but stopped, and
+    /// the place goes back into the store for the next Play. Mute and pause
+    /// stay armed until LMS is known to be silent: what it starts meanwhile
+    /// is paused like the recovery's own stream, and then the mute ends.
+    /// Must be called on main.
+    private func silentRecoveryFailed(reason: String) {
+        os_log(.default, log: logger, "[APP-RECOVERY] ⏹️ Silent recovery failed (%{public}s) - staying muted until LMS is silent", reason)
+        audioManager.stop()
+        guard !failedSilentRecoveryHoldsMute, let jump = silentRecoveryJump else { return }
         recoveryGeneration += 1   // the jump's reply and timers stand down
         isRecoveryInProgress = false
-        silentRecoveryPauseGeneration = nil
         awaitingSilentRecoveryUnmute = false
-        silentRecoveryStopping = true
-        audioManager.stop()
-        if let jump = silentRecoveryJump, isCurrent(jump.operation), !RecoveryStore.shared.hasPositionToRestore {
-            RecoveryStore.shared.save(index: jump.target.index, position: jump.target.position, at: Date())
+        silentRecoveryPauseGeneration = recoveryGeneration
+        failedSilentRecovery = (recoveryGeneration, false)
+        lastServerStreamStartAt = nil   // that stream is gone: it must not hold up a Play
+        if isCurrent(jump.operation) {
+            if !RecoveryStore.shared.hasPositionToRestore {
+                RecoveryStore.shared.save(index: jump.target.index, position: jump.target.position, at: Date())
+            }
+            simpleTimeTracker.updateFromServer(time: jump.target.position, playing: false)
         }
-        sendStopForSilentRecovery(generation: recoveryGeneration, reason: reason, attemptsLeft: 3)
+        endFailedSilentRecovery(generation: recoveryGeneration)
     }
 
-    private func sendStopForSilentRecovery(generation: Int, reason: String, attemptsLeft: Int) {
-        guard recoveryGeneration == generation, silentRecoveryStopping else { return }   // a play took over
-        let finish = { [weak self] in
-            guard let self = self else { return }
-            self.silentRecoveryStopping = false
-            self.lastServerStreamStartAt = nil   // that stream is gone: it must not hold up a Play
-            if let position = self.silentRecoveryJump?.target.position {
-                self.simpleTimeTracker.updateFromServer(time: position, playing: false)
-            }
-            self.settleSilentRecoveryAudio(reason: reason, pauseOnServer: false)
+    static var failedSilentRecoveryInterval: TimeInterval = 1
+    /// Asks LMS until it is silent. Stops it at most once, and only while it
+    /// is at our track, on the connection the jump went out on.
+    private func endFailedSilentRecovery(generation: Int) {
+        // Over once a stream was paused, the user pressed Play, or the session ended.
+        guard failedSilentRecoveryHoldsMute, recoveryGeneration == generation, let jump = silentRecoveryJump else { return }
+        guard isCurrent(jump.operation), !lifeboatActive, playingCopy == nil else {
+            standDownRecovery()   // another server, or the user plays saved copies
+            return
         }
-        guard attemptsLeft > 0, let jump = silentRecoveryJump, stillOnItsConnection(jump.operation) else { finish(); return }
+        let again = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.failedSilentRecoveryInterval) { [weak self] in
+                self?.endFailedSilentRecovery(generation: generation)
+            }
+        }
+        if audioManager.getPlayerState() == "Playing" && !pendingUnpauseSTMs {
+            sendSilentRecoveryPause(generation: generation, reason: "player state playing")
+            again()   // if a Play was being decided
+            return
+        }
+        guard recoveryCommandsReachThisConnectionsServer else { again(); return }
+        let asked = beginRecoveryOperation()
+        let player = settings.playerMACAddress
         sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
-                                  "params": [settings.playerMACAddress, ["stop"]]], timeout: 2.0) { [weak self] response in
+                                  "params": [player, ["status", "-", 1, "tags:V"]]], timeout: 2.0) { [weak self] response in
             DispatchQueue.main.async {
-                guard let self = self, self.recoveryGeneration == generation, self.silentRecoveryStopping else { return }
-                if response["result"] != nil { finish(); return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.sendStopForSilentRecovery(generation: generation, reason: reason, attemptsLeft: attemptsLeft - 1)
+                guard let self = self, self.failedSilentRecoveryHoldsMute, self.recoveryGeneration == generation else { return }
+                guard self.remotePlayIntent == nil, self.stillOnItsConnection(asked),
+                      let status = response["result"] as? [String: Any], let mode = status["mode"] as? String else { again(); return }
+                self.noteLiveTrack(status)
+                let synced = status["sync_master"] != nil   // a stop would be the whole group's
+                let track = Self.currentTrackID(fromStatus: status)
+                if mode != "stop", !synced, self.failedSilentRecovery?.stopSent == false, self.stillOnItsConnection(jump.operation),
+                   Self.playlistIndex(fromStatus: status) == jump.target.index, jump.track == nil || track == jump.track {
+                    self.failedSilentRecovery?.stopSent = true
+                    self.sendJSONRPCCommandDirect(["id": 1, "method": "slim.request", "params": [player, ["stop"]]],
+                                                  timeout: 2.0) { [weak self] _ in
+                        DispatchQueue.main.async { self?.endFailedSilentRecovery(generation: generation) }
+                    }
+                } else if mode == "play", !synced {
+                    again()   // its stream is paused when it plays
+                } else {
+                    self.settleSilentRecoveryAudio(reason: "failed, LMS is silent", pauseOnServer: false)
                 }
             }
-        }
-    }
-
-    /// LMS started a stream while a silent recovery waits to pause its own.
-    /// The first one is the jump's. One after that (`afterOurs`: not the next
-    /// song of a stream that ended) was picked by someone, in Material say:
-    /// it is to be heard.
-    private func noteStreamDuringSilentRecovery(afterOurs: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.silentRecoveryPauseGeneration != nil, let streams = self.streamsSinceSilentJump,
-                  let jump = self.silentRecoveryJump, self.stillOnItsConnection(jump.operation) else { return }   // else LMS resent it
-            self.streamsSinceSilentJump = streams + 1
-            guard streams > 0, !afterOurs else { return }
-            os_log(.default, log: self.logger, "[APP-RECOVERY] 🔊 LMS was told to play something else - the silent recovery ends")
-            self.standDownRecovery()
         }
     }
 
@@ -1812,29 +1864,25 @@ class SlimProtoCoordinator: ObservableObject {
         let finish = { [weak self] (stopped: Bool) in
             guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
             self.isRecoveryInProgress = false
-            if stopped {
+            if stopped && self.stillOnItsConnection(operation) {
                 self.simpleTimeTracker.updateFromServer(time: 0, playing: false)
                 RecoveryStore.shared.jumpLanded(at: index, sentAt: sentAt, generation: operation.ownership, revision: operation.revision)
             }
             self.settleSilentRecoveryAudio(reason: "live radio", pauseOnServer: false)
         }
-        if silentPreflightMode == "stop" { finish(true); return }
+        if silentPreflightStatus?["mode"] as? String == "stop" { finish(true); return }
+        if silentPreflightStatus?["sync_master"] != nil { finish(false); return }   // not the whole group
         sendJSONRPCCommandDirect(["id": 1, "method": "slim.request",
                                   "params": [settings.playerMACAddress, ["stop"]]]) { response in
             DispatchQueue.main.async { finish(response["result"] != nil) }
         }
     }
 
-    /// The saved place is in live radio (LMS said so while it played it).
-    private func isLiveRadio(_ index: Int) -> Bool {
-        RecoveryStore.shared.resumeUnit().liveIndex == index
-    }
-
     /// A jump to a place in a track. Never with an offset into live radio: LMS
     /// drops that many bytes of the station's stream and then takes audio for
     /// titles, so what arrives can't be decoded (bd pwi1).
     private func jumpCommand(to target: RecoveryTarget, isLive: Bool) -> [Any] {
-        let jump: [Any] = ["playlist", "jump", target.index, 1, 0]
+        let jump: [Any] = ["playlist", "jump", target.index, 1, 0]   // 0: noplay
         return isLive ? jump : jump + [["timeOffset": target.position]]
     }
 
@@ -2190,10 +2238,8 @@ class SlimProtoCoordinator: ObservableObject {
                         return
                     }
                     let mode = (response["result"] as? [String: Any])?["mode"] as? String
-                    let result = response["result"] as? [String: Any]
-                    self.silentPreflightServerState = Self.serverStateFingerprint(result)
-                    self.silentPreflightMode = mode
-                    self.silentPreflightLiveIndex = Self.statusIsLiveStream(result) ? Self.playlistIndex(fromStatus: result) : nil
+                    self.silentPreflightServerState = Self.serverStateFingerprint(response["result"] as? [String: Any])
+                    self.silentPreflightStatus = response["result"] as? [String: Any]
                     if mode == "play" && !landPausedEvenIfPlaying {
                         os_log(.info, log: self.logger, "[APP-RECOVERY] 🔄 Server is already playing us - not restoring paused")
                         self.isRecoveryInProgress = false
@@ -2249,7 +2295,7 @@ class SlimProtoCoordinator: ObservableObject {
                 // server-pause retry before gain is restored (bd 34l). No-op when mute isn't armed.
                 self.awaitingSilentRecoveryUnmute = false
                 if self.silentRecoveryPauseGeneration == generation {
-                    self.stopFailedSilentRecovery(reason: "recovery timeout")   // the jump may have landed
+                    self.silentRecoveryFailed(reason: "recovery timeout")   // the jump may have landed
                 } else {
                     self.settleSilentRecoveryAudio(reason: "recovery timeout")
                 }
@@ -2428,8 +2474,9 @@ class SlimProtoCoordinator: ObservableObject {
         silentResumeAwaitingIdentity = nil
         pausedPlace = nil  // LMS's next strm is this jump's
 
-        let isLive = isLiveRadio(savedIndex)
-        if !shouldPlay && isLive && silentPreflightLiveIndex == savedIndex {
+        let status = shouldPlay ? nil : silentPreflightStatus
+        let isLive = isLiveRadio(at: savedIndex, status: status)
+        if isLive && status != nil {
             leaveLiveRadioStopped(index: savedIndex, generation: generation, operation: operation)
             return
         }
@@ -2464,15 +2511,13 @@ class SlimProtoCoordinator: ObservableObject {
         if !shouldPlay {
             silentRecoveryPauseGeneration = generation
             silentRecoveryJumpSentAt = Date()
-            silentRecoveryJump = (target, operation)
-            // Not when LMS may be starting a stream by itself just now.
-            streamsSinceSilentJump = landPausedEvenIfPlaying ? nil : 0
+            silentRecoveryJump = (target, Self.playlistIndex(fromStatus: status) == savedIndex ? Self.currentTrackID(fromStatus: status) : nil,
+                                  operation)
         }
 
         // CRITICAL: Always use noplay=0 (play) because noplay=1 doesn't work on STOPPED clients
         // After 300s server forget, new client is STOPPED, and noplay=1 only calls resetSongqueue()
         // which doesn't actually seek to the position. So we always play, then pause if needed.
-        // (the last 0 in `jumpCommand`)
 
         // The jump our offline copies asked for: its strm may hand back (bd 5syr).
         var armedHandback: CopyPlaybackDecision.ExpectedHandback?
@@ -2518,7 +2563,7 @@ class SlimProtoCoordinator: ObservableObject {
                         if let armed = armedHandback { self.expectHandback(armed, for: Self.lateJumpWindow) }
                         self.retryAudibleRecovery(reason: "jump failed")
                     } else {
-                        self.stopFailedSilentRecovery(reason: "jump failed")   // it may have landed all the same
+                        self.silentRecoveryFailed(reason: "jump failed")   // it may have landed all the same
                     }
                     return
                 }
@@ -2888,6 +2933,7 @@ extension SlimProtoCoordinator: SlimProtoClientDelegate {
             hasTimestamp: true,
             index: RecoveryStore.shared.index().value,
             position: getCurrentTimeForSaving()) : nil
+        reconnectTargetIsLive = reconnectTarget.map { isLiveRadio(at: $0.index, status: nil) } ?? false
         reconnectTargetTrack = reconnectTarget.flatMap { lifeboat.track(at: $0.index) }.map { ($0.id, $0.duration) }
         os_log(.info, log: logger, "🤝 HELO: %{public}s (trigger %{public}s, player %{public}s, hold %{public}s)",
                reconnect ? "reconnect - LMS keeps the session" : "fresh",
@@ -3414,7 +3460,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         streamArrivedOnEpoch = streamConnectionEpoch
         streamArrivedAt = client.socketServer?.endpoint
         lastServerStreamStartAt = Date()
-        noteStreamDuringSilentRecovery(afterOurs: expectingGaplessTransition)
+        RecoveryStore.shared.setLiveTrack(nil)   // until LMS says so of this one
         streamCommandSerial += 1
         streamRerequest.streamStartAccepted()
         userPlayUndeliveredSince = nil
@@ -3471,7 +3517,7 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
         streamArrivedOnEpoch = streamConnectionEpoch
         streamArrivedAt = client.socketServer?.endpoint
         lastServerStreamStartAt = Date()
-        noteStreamDuringSilentRecovery(afterOurs: expectingGaplessTransition)
+        RecoveryStore.shared.setLiveTrack(nil)   // until LMS says so of this one
         streamCommandSerial += 1
         DispatchQueue.main.async { [weak self] in
             // The server plays something: a position restored later would stop it.
@@ -4138,11 +4184,8 @@ extension SlimProtoCoordinator: SlimProtoCommandHandlerDelegate {
 
     /// Send STMn message when decoder encounters error (like squeezelite DECODE_ERROR)
     func sendTrackDecodeError(keepGaplessQueue: Bool = false) {
-        // Of a silent recovery's stream: after an STMn LMS starts the next song.
-        // (Not once the user has pressed Play: then LMS may.)
-        if silentRecoveryPauseGeneration == recoveryGeneration || (awaitingSilentRecoveryUnmute && currentRecoveryIsSilent),
-           remotePlayIntent == nil {
-            stopFailedSilentRecovery(reason: "its stream failed")
+        if silentRecoveryPauseGeneration == recoveryGeneration || (awaitingSilentRecoveryUnmute && currentRecoveryIsSilent) {
+            silentRecoveryFailed(reason: "its stream failed")
             return
         }
         decodeErrorSinceStrm = true
@@ -4869,7 +4912,7 @@ extension SlimProtoCoordinator {
             "method": "slim.request",
             "params": [
                 playerID,
-                ["status", "-", "1", "tags:u,d,t,K,c"]
+                ["status", "-", "1", "tags:u,d,t,K,c,V"]
             ]
         ] as [String : Any]
         
@@ -5056,10 +5099,7 @@ extension SlimProtoCoordinator {
                 } else {
                     setRecoveryIndexFromServer(serverIndex)
                 }
-                // (While it opens or after a stop, a podcast has no duration either.)
-                if mode == "play" || mode == "pause", serverTime > 0, result["waitingToPlay"] == nil {
-                    store.setLiveIndex(serverIndex, isLive: Self.statusIsLiveStream(result))
-                }
+                noteLiveTrack(result)
             }
 
             if shouldLog {
@@ -5236,7 +5276,13 @@ extension SlimProtoCoordinator {
             os_log(.info, log: logger, "💾 Saved position on pause command for future recovery")
         }
 
-        if handleOfflineCommand(command.lowercased()) { return }
+        // A Next, or a saved copy that plays now, is to be heard.
+        let endsFailedRecovery = failedSilentRecoveryHoldsMute && !["pause", "stop"].contains(command.lowercased())
+        if handleOfflineCommand(command.lowercased()) {
+            if endsFailedRecovery { standDownRecovery() }
+            return
+        }
+        if endsFailedRecovery && command.lowercased() != "play" { standDownRecovery() }
 
         if command.lowercased() == "pause" { pauseLocallyForUser() }
 
@@ -5314,14 +5360,13 @@ extension SlimProtoCoordinator {
     /// Returns true when the play has been handled.
     private func takeOverSilentRecoveryForUserPlay() -> Bool {
         guard silentRecoveryOwnsMute else { return false }
-        let jumpSent = silentRecoveryPauseGeneration != nil || awaitingSilentRecoveryUnmute
+        let jumpSent = (silentRecoveryPauseGeneration != nil || awaitingSilentRecoveryUnmute) && !failedSilentRecoveryHoldsMute
         // An audible recovery holds the lock (a silent one's leftover arm is all
         // that's left): clear the leftovers, never its lock or generation.
         if isRecoveryInProgress && !currentRecoveryIsSilent {
             silentRecoveryPauseGeneration = nil
             awaitingSilentRecoveryUnmute = false
             silentRecoveryWaiting = false
-            silentRecoveryStopping = false
             audioManager.disableSilentRecoveryMode()
             return false
         }
@@ -5331,7 +5376,6 @@ extension SlimProtoCoordinator {
         silentRecoveryPauseGeneration = nil
         awaitingSilentRecoveryUnmute = false
         silentRecoveryWaiting = false
-        silentRecoveryStopping = false
         isRecoveryInProgress = false
         audioManager.disableSilentRecoveryMode()
         guard jumpSent else {
@@ -6518,7 +6562,7 @@ extension SlimProtoCoordinator {
     private func confirmKeptSession() {
         let statusCommand: [String: Any] = [
             "id": 1, "method": "slim.request",
-            "params": [settings.playerMACAddress, ["status", "-", 1]]
+            "params": [settings.playerMACAddress, ["status", "-", 1, "tags:V"]]
         ]
         let operation = beginRecoveryOperation()
         sendJSONRPCCommandDirect(statusCommand) { [weak self] response in
@@ -6548,7 +6592,7 @@ extension SlimProtoCoordinator {
                     let jump: [String: Any] = [
                         "id": 1, "method": "slim.request",
                         "params": [self.settings.playerMACAddress, self.jumpCommand(
-                            to: RecoveryTarget(index: index, position: time), isLive: Self.statusIsLiveStream(result))]
+                            to: RecoveryTarget(index: index, position: time), isLive: Self.liveTrackID(fromStatus: result) != nil)]
                     ]
                     self.sendJSONRPCCommandDirect(jump) { _ in }   // the hold ends when that stream plays
                 }
@@ -7012,8 +7056,8 @@ extension SlimProtoCoordinator {
                     self.performPlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: true)
                     return
                 }
-                let isLive = self.isLiveRadio(saved.index)   // restarted from now: nothing to correct
-                guard !(isLive && index == target.index), Self.forgottenRestartNeedsJump(serverIndex: index, serverTime: time, mode: mode,
+                let atStation = self.reconnectTargetIsLive && index == target.index   // plays from now: nothing to correct
+                guard !atStation, Self.forgottenRestartNeedsJump(serverIndex: index, serverTime: time, mode: mode,
                                                      target: target, anyTrack: anyTrack) else {
                     self.liftLifeboatRestartMute()
                     os_log(.info, log: self.logger, "🔁 LMS restart at %.1f (track %{public}s, %{public}s) - no correction (target track %d at %.1f)",
@@ -7043,7 +7087,7 @@ extension SlimProtoCoordinator {
                 self.suppressServerTimePollsUntil = Date().addingTimeInterval(3.0)
                 let jump: [String: Any] = [
                     "id": 1, "method": "slim.request",
-                    "params": [self.settings.playerMACAddress, self.jumpCommand(to: settled, isLive: isLive)]
+                    "params": [self.settings.playerMACAddress, self.jumpCommand(to: settled, isLive: self.reconnectTargetIsLive)]
                 ]
                 self.sendJSONRPCCommandDirect(jump) { [weak self] _ in
                     DispatchQueue.main.async { self?.liftLifeboatRestartMute(after: 1.0) }

@@ -33,8 +33,12 @@ final class SilentRecoverySilenceTests: XCTestCase {
     private var statusReply = ""
 
     /// LMS has the paused radio, or a podcast it forgot: they look the same.
-    private static func remote(_ mode: String, time: Double = 0, extra: String = "") -> String {
-        #"{"result":{"mode":"\#(mode)","player_connected":1,"remote":1,"time":\#(time),"playlist_cur_index":"2","playlist_tracks":4\#(extra)}}"#
+    /// `edge`: LMS's `live_edge`, 0 while it knows the station sent no length.
+    private static func remote(_ mode: String, time: Double = 0, id: Int = -7, edge: Int = -1, extra: String = "") -> String {
+        #"{"result":{"mode":"\#(mode)","player_connected":1,"remote":1,"time":\#(time),"playlist_cur_index":"2","playlist_tracks":4\#(extra),"playlist_loop":[{"playlist index":2,"id":"\#(id)","live_edge":"\#(edge)"}]}}"#
+    }
+    private static func song(_ mode: String, id: Int = 41, extra: String = "") -> String {
+        #"{"result":{"mode":"\#(mode)","player_connected":1,"time":0,"duration":200,"playlist_cur_index":"2","playlist_tracks":4\#(extra),"playlist_loop":[{"playlist index":2,"id":\#(id)}]}}"#
     }
     private static let stop = #"["stop"]"#
 
@@ -107,7 +111,7 @@ final class SilentRecoverySilenceTests: XCTestCase {
     /// Paused 30 s into track 2; `live`: what LMS said about it while it played (nil: the app never heard).
     private func savePlace(live: Bool?) {
         store.save(index: 2, position: 30, at: Date())
-        if let live = live { store.setLiveIndex(2, isLive: live) }
+        if let live = live { store.setLiveTrack(live ? "-7" : nil, at: 2) }
     }
 
     private func openApp() {
@@ -139,7 +143,7 @@ final class SilentRecoverySilenceTests: XCTestCase {
 
     /// Paused on LMS, a Play in Material would only unpause a stream that is gone.
     func testRadioStillPausedOnLMSIsStopped() {
-        status = Self.remote("pause", time: 30)
+        status = Self.remote("pause", time: 30, edge: 0)
         savePlace(live: true)
         openApp()
         waitUntilSettled()
@@ -200,28 +204,55 @@ final class SilentRecoverySilenceTests: XCTestCase {
         XCTAssertTrue(jumps[0].contains(#""timeOffset":30"#), jumps[0])
     }
 
-    /// The app notes it from its status poll, only where LMS's answer can be trusted.
+    /// The app notes it from its status poll, from LMS's own word for it.
     func testTheStatusPollNotesLiveRadio() {
+        store.save(index: 2, position: 30, at: Date())
         func poll(_ reply: String, until done: () -> Bool) -> Bool {
             status = reply
             coordinator.fetchServerTime()
-            return runMain(upTo: 3, until: done)
+            return runMain(upTo: 2, until: done)
         }
-        var live: Int? { store.resumeUnit().liveIndex }
-        XCTAssertTrue(poll(Self.remote("play", time: 5)) { live == 2 }, "radio was not noted")
-        XCTAssertFalse(poll(Self.remote("stop", time: 5, extra: #","duration":60"#)) { live != 2 }, "a stopped player says nothing")
-        XCTAssertTrue(poll(Self.remote("play", time: 5, extra: #","duration":60"#)) { live == -1 }, "a podcast is taken for radio")
-        XCTAssertFalse(poll(Self.remote("stop")) { live != -1 }, "a forgotten podcast is taken for radio")
-        XCTAssertFalse(poll(Self.remote("play", time: 1, extra: #","waitingToPlay":1"#)) { live != -1 }, "an opening podcast is taken for radio")
+        var live: String? { store.resumeUnit().liveTrack }
+        XCTAssertFalse(poll(Self.remote("play", time: 5)) { live != nil }, "a podcast without a duration is taken for radio")
+        XCTAssertTrue(poll(Self.remote("play", time: 5, edge: 0)) { live == "-7" }, "radio was not noted")
+        XCTAssertFalse(poll(Self.remote("stop")) { live != "-7" }, "LMS forgot the station: that says nothing")
+        XCTAssertTrue(poll(Self.remote("play", time: 5, extra: #","duration":60"#)) { live == nil }, "a podcast is taken for radio")
+    }
+
+    /// Radio was at this place in the queue; now it is a song (review, blocker 3).
+    func testASongWhereRadioWasKeepsItsPlace() {
+        savePlace(live: true)
+        status = Self.song("stop")
+        openApp()
+        XCTAssertTrue(runMain(upTo: 5) { !self.jumps.isEmpty })
+        XCTAssertTrue(jumps[0].contains(#""timeOffset":30"#), jumps[0])
+    }
+
+    func testAnotherRemoteTrackWhereRadioWasKeepsItsPlace() {
+        savePlace(live: true)
+        status = Self.remote("stop", id: -8)
+        openApp()
+        XCTAssertTrue(runMain(upTo: 5) { !self.jumps.isEmpty })
+        XCTAssertTrue(jumps[0].contains(#""timeOffset":30"#), jumps[0])
+    }
+
+    /// A Play does not ask LMS first: the note is gone once LMS starts another stream.
+    func testANewStreamEndsTheNoteAboutRadio() {
+        savePlace(live: true)
+        sendSong()
+        XCTAssertTrue(runMain(upTo: 5) { self.isPlaying })
+        store.save(position: 12, at: Date())   // paused before LMS was asked about it
+        XCTAssertNil(store.resumeUnit().liveTrack)
     }
 
     // MARK: - A stream that fails
 
     private func openAppOnASong() {
-        status = #"{"result":{"mode":"stop","player_connected":1,"time":0,"duration":200,"playlist_cur_index":"2","playlist_tracks":4}}"#
+        status = Self.song("stop")
         savePlace(live: false)
         openApp()
         XCTAssertTrue(runMain(upTo: 5) { !self.jumps.isEmpty })
+        status = Self.song("play")   // LMS starts it
     }
 
     func testASongThatDoesNotOpenEndsStoppedAndKeepsItsPlace() {
@@ -233,7 +264,9 @@ final class SilentRecoverySilenceTests: XCTestCase {
         sendSong()
         runMain(upTo: 1) { false }
         XCTAssertTrue(isMuted, "the next song is heard")
+        status = Self.song("stop")
         web.releaseHeld(with: #"{"result":{}}"#)
+        coordinator.didStopStream()
         waitUntilSettled()
         XCTAssertFalse(isPlaying)
         XCTAssertEqual(slim.count(of: "STMn"), 0, "LMS was sent on to the next song")
@@ -248,6 +281,7 @@ final class SilentRecoverySilenceTests: XCTestCase {
         SlimProtoCoordinator.silentStreamChecks = 2
         openAppOnASong()
         XCTAssertTrue(runMain(upTo: 5) { !self.sent(Self.stop).isEmpty }, "LMS was not stopped")
+        status = Self.song("stop")
         waitUntilSettled()
         XCTAssertEqual(store.resumeUnit().position, 30)
         XCTAssertEqual(store.resumeUnit().index, 2)
@@ -266,18 +300,81 @@ final class SilentRecoverySilenceTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 5) { self.isPlaying && !self.isMuted }, "Play is silent")
     }
 
-    /// Picked in Material while the app's own muted stream is still opening.
-    func testASongPickedMeanwhileIsHeard() {
+    /// LMS's own second try is not a person's choice (review, blocker 1).
+    func testASecondStreamFromLMSIsPausedUnheard() {
         openAppOnASong()
         coordinator.didStartDirectStream(url: "http://127.0.0.1:\(web.port)/stream.wav", format: "WAV", startTime: 0,
-                                         replayGain: 1, autostart: UInt8(ascii: "0"))   // waits for LMS's 'u'
+                                         replayGain: 1, autostart: UInt8(ascii: "0"))   // never gets to play
         runMain(upTo: 0.5) { false }
-        XCTAssertTrue(isMuted, "the app's own stream is heard")
         coordinator.didStopStream()
         sendSong()
-        XCTAssertTrue(runMain(upTo: 5) { self.isPlaying && !self.isMuted }, "the song picked is silent")
+        XCTAssertTrue(runMain(upTo: 12) { !self.isMuted || !(self.sent(#"["pause","1"]"#) + self.sent(Self.stop)).isEmpty })
+        XCTAssertTrue(isMuted, "LMS's second try is heard")
+        status = Self.song("stop")
+        coordinator.didStopStream()
+        waitUntilSettled()
+        XCTAssertFalse(isPlaying)
+    }
+
+    /// The answer to the stop is lost and another song is picked elsewhere (review, blocker 2).
+    func testASongPickedAfterTheStopIsNotStopped() {
+        SlimProtoCoordinator.silentStreamChecks = 2
+        web.holdRequests(containing: Self.stop)
+        openAppOnASong()
+        XCTAssertTrue(runMain(upTo: 5) { self.web.heldCount(containing: Self.stop) == 1 }, "precondition: LMS is being stopped")
+        status = Self.song("play", id: 42)
+        web.closeHeld { $0.contains(Self.stop) }
+        runMain(upTo: 4) { false }
+        XCTAssertEqual(sent(Self.stop).count, 1, "the picked song was stopped")
+    }
+
+    /// Picked before the app asked: not stopped either.
+    func testAnotherSongThanTheRestoredOneIsNotStopped() {
+        SlimProtoCoordinator.silentStreamChecks = 2
+        openAppOnASong()
+        status = Self.song("play", id: 42)
+        runMain(upTo: 3) { false }
+        XCTAssertEqual(sent(Self.stop), [])
+    }
+
+    func testASyncGroupIsNotStopped() {
+        SlimProtoCoordinator.silentStreamChecks = 2
+        openAppOnASong()
+        status = Self.song("play", extra: #","sync_master":"02:00:00:00:00:01","sync_slaves":"02:00:00:00:00:02""#)
+        waitUntilSettled()
+        XCTAssertEqual(sent(Self.stop), [])
+    }
+
+    /// LMS can't be asked: muted for as long as that lasts, past the mute's
+    /// ceiling (20 s); what LMS then starts is paused unheard, and the next
+    /// Play from any controller is heard (review, blocker 4).
+    func testStaysMutedUntilLMSIsKnownToBeSilentAndNoLonger() {
+        SlimProtoCoordinator.silentStreamChecks = 2
+        openAppOnASong()
+        status = ""
+        XCTAssertFalse(runMain(upTo: 23) { !self.isMuted }, "unmuted without knowing that LMS is silent")
+        XCTAssertEqual(sent(Self.stop), [])
+
+        sendSong()   // the late stream
+        XCTAssertTrue(runMain(upTo: 5) { !self.isMuted || !self.sent(#"["pause","1"]"#).isEmpty })
+        XCTAssertTrue(isMuted, "the late stream is heard")
+        coordinator.didPauseStream()
+        waitUntilSettled()
+
+        coordinator.didResumeStream()   // Play in Material: strm 'u'
+        XCTAssertTrue(runMain(upTo: 5) { self.isPlaying && !self.isMuted }, "Play is silent")
+    }
+
+    func testUnmutesOnceLMSSaysItIsSilent() {
+        SlimProtoCoordinator.silentStreamChecks = 2
+        openAppOnASong()
+        status = ""
+        XCTAssertFalse(runMain(upTo: 4) { !self.isMuted })
+        status = Self.song("stop")
+        waitUntilSettled()
+        sendSong()   // Play in Material
+        XCTAssertTrue(runMain(upTo: 5) { self.isPlaying && !self.isMuted }, "Play is silent")
         runMain(upTo: 1) { false }
-        XCTAssertTrue(isPlaying)
-        XCTAssertEqual(sent(#"["pause","1"]"#) + sent(Self.stop), [])
+        XCTAssertEqual(sent(#"["pause","1"]"#), [])
     }
 }

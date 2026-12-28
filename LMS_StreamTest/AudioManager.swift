@@ -472,7 +472,10 @@ class AudioManager: NSObject, ObservableObject {
             guard let self = self else { return }
             self.muteSafetyCeilingWorkItem = nil
             if self.isSilentRecoveryMuted {
-                if escalated {
+                if escalated, self.slimClient?.failedSilentRecoveryHoldsMute == true {
+                    // Not orphaned: it asks LMS until that is known to be silent.
+                    self.armMuteSafetyCeiling(escalated: true)
+                } else if escalated {
                     // 20s with silent recovery still engaged: every legitimate
                     // settle path (STMp confirm, 3.5s fallback, 10s recovery
                     // timeout) has long expired — the recovery was orphaned.

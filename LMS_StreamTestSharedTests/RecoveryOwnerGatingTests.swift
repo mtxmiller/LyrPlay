@@ -66,6 +66,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         var sessionName: String { "127.0.0.1:\(slim.port)" }
         func jumps(since mark: Int = 0) -> [String] { web.requests(since: mark).filter { $0.contains(#""jump""#) } }
         func pauses(since mark: Int = 0) -> [String] { web.requests(since: mark).filter { $0.contains(#"["pause""#) } }
+        func stops(since mark: Int = 0) -> [String] { web.requests(since: mark).filter { $0.contains(#"["stop"]"#) } }
         /// The plain unpause a Play sends when there is no position to jump to.
         func plainPlays(since mark: Int = 0) -> [String] {
             web.requests(since: mark).filter { $0.contains(#"["pause","0"]"#) || $0.contains(#"["play"]"#) }
@@ -916,8 +917,27 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         assertTheJumpIsFollowedByItsPause(on: a, since: markA)
         XCTAssertEqual(b.pauses(since: markB), [], "a pause went to the other server")
         XCTAssertEqual(b.jumps(since: markB), [], "a jump went to the other server")
+        XCTAssertEqual(b.stops(since: markB), [], "a stop went to the other server")
         assertSet(of: Self.uuidA, index: 2, position: nil, timestamp: false, "after its jump landed")
         assertNoSet(of: Self.uuidB)
+    }
+
+    /// The silent recovery's stream fails after Settings moved to another server.
+    func testAFailedSilentRecoveryDoesNotStopTheServerSettingsMovedTo() {
+        connect(to: a)
+        savePosition()
+        recoverSilently()
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: the jump went out")
+        pass(0.5)
+        let markA = a.web.requestCount
+        let markB = b.web.requestCount
+        usePrimary(b)
+        coordinator.sendTrackDecodeError()
+        pass(3)
+        XCTAssertEqual(b.stops(since: markB), [], "a stop went to the other server")
+        XCTAssertEqual(b.pauses(since: markB), [])
+        XCTAssertEqual(a.stops(since: markA), [])
+        XCTAssertTrue(AudioManager.shared.isSilentRecoveryMuted, "unmuted without knowing that A is silent")
     }
 
     /// The same gap during a deliberate disconnect: the reply arrives while
