@@ -964,6 +964,9 @@ def o48_paused_radio_on_open(oracle, album_id):
         if int(s["playlist_cur_index"]) != 0 or now != stations[0]:
             raise CheckFailed(f"Play started station {s['playlist_cur_index']} ({now}), expected 0 ({stations[0]})")
         oracle.assert_time_advancing(window=8.0)
+        opened = stream_requests(pressed)
+        if len(opened) != 1:
+            raise CheckFailed(f"{len(opened)} streams after Play, expected 1: {[r['request'] for r in opened]}")
 
 
 def o21_copies_ran_out_forgotten(oracle, album_id):

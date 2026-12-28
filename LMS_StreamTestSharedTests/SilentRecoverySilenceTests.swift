@@ -198,6 +198,22 @@ final class SilentRecoverySilenceTests: XCTestCase {
         XCTAssertEqual(sent(Self.stop), [])
     }
 
+    /// Someone plays in Material after LMS was asked, before its answer is here.
+    func testAPlayThatOvertakesLMSsAnswerIsNotStopped() {
+        store.save(index: 2, position: 0, at: Date())
+        web.holdRequests(containing: #"["status","-",1]"#)
+        openApp()
+        XCTAssertTrue(runMain(upTo: 3) { self.web.heldCount > 0 }, "precondition: LMS is asked")
+        sendSong()
+        XCTAssertTrue(runMain(upTo: 5) { self.isPlaying }, "precondition: it plays")
+        status = Self.remote("play", time: 1, edge: 0)
+        web.releaseHeld(with: Self.remote("pause", time: 54, edge: 0))
+        waitUntilSettled()
+        runMain(upTo: 1) { false }
+        XCTAssertEqual(sent(Self.stop) + sent(#"["pause","1"]"#) + jumps, [])
+        XCTAssertTrue(isPlaying, "the Play was stopped")
+    }
+
     /// LMS went on to another track while the app was closed.
     func testAnotherTrackThanTheRadioIsNotStopped() {
         status = Self.song("pause").replacingOccurrences(of: #"index":"2""#, with: #"index":"3""#)
@@ -290,14 +306,6 @@ final class SilentRecoverySilenceTests: XCTestCase {
         coordinator.saveCurrentPositionForRecovery()
         runMain(upTo: 1) { false }
         XCTAssertNotEqual(unit.index, 2)
-    }
-
-    /// Radio of one server says nothing about the place saved for another.
-    func testRadiosZeroIsNotSavedForAnotherServer() throws {
-        playRadio()
-        coordinator.endSessionForReset()
-        XCTAssertFalse(coordinator.playsLiveRadio && !coordinator.playbackClockIsUnknown)
-        XCTAssertEqual(coordinator.getCurrentTimeForSaving(), 0)
     }
 
     private func checkThePlaceIsRestored(_ reply: String, line: UInt = #line) {

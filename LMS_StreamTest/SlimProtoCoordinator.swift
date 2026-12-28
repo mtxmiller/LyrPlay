@@ -828,7 +828,9 @@ class SlimProtoCoordinator: ObservableObject {
     /// The song being decoded comes from a saved copy (queued or playing).
     private var decodingCopy: CopySource?
     /// The song playing now comes from a saved copy (Signal Path, handback).
-    private(set) var playingCopy: CopySource?
+    private(set) var playingCopy: CopySource? {
+        didSet { if playingCopy != nil { streamIsLiveRadio = false } }
+    }
     /// One per strm 's' / stop: a status reply for an older one is dropped.
     private var copyDecisionGeneration = 0
     /// STATs report 0 elapsed while we ask LMS where the strm starts (its
@@ -1604,6 +1606,10 @@ class SlimProtoCoordinator: ObservableObject {
             return
         }
 
+        // LMS may still be on the station while a saved copy or another server's song plays.
+        let playsLMSsStream = !lifeboatUsed && playingCopy == nil && playbackOwnerIfNotTheSessions == nil
+        let streamStart = lastServerStreamStartAt
+
         // Query server for current playlist state (but use local time for position)
         let statusCommand: [String: Any] = [
             "id": 1,
@@ -1621,9 +1627,6 @@ class SlimProtoCoordinator: ObservableObject {
                 }
 
                 guard self.pausedPlace == nil else { return }
-                // Radio's 0 is not for the song LMS went on to.
-                guard currentPosition > 0 || Self.statusIsLiveStream(result) else { return }
-                let currentPosition = Self.statusIsLiveRadio(result) ? 0 : currentPosition
                 // Parse playlist_cur_index - could be Int or String
                 let playlistCurIndex: Int
                 if let indexAsInt = result["playlist_cur_index"] as? Int {
@@ -1637,11 +1640,18 @@ class SlimProtoCoordinator: ObservableObject {
                     return
                 }
 
+                let acceptedIndex = self.acceptedServerRecoveryIndex(playlistCurIndex, owner: owner)
+                let isAboutThisAudio = playsLMSsStream && !self.lifeboatUsed && self.playingCopy == nil
+                    && streamStart == self.lastServerStreamStartAt && acceptedIndex != nil
+                // Radio's 0 is not for the song LMS went on to.
+                guard currentPosition > 0 || (isAboutThisAudio && Self.statusIsLiveStream(result)) else { return }
+                let currentPosition = isAboutThisAudio && Self.statusIsLiveRadio(result) ? 0 : currentPosition
+
                 // Save to user preferences for recovery (using live position, not server time).
                 // Not after Reset All Settings ended the session this was asked in:
                 // the store takes nothing then.
                 // One save: track, second and when are stored together.
-                RecoveryStore.shared.save(index: self.acceptedServerRecoveryIndex(playlistCurIndex, owner: owner), indexOwner: owner,
+                RecoveryStore.shared.save(index: acceptedIndex, indexOwner: owner,
                                           position: currentPosition, at: Date(), owner: positionOwner)
 
                 os_log(.info, log: self.logger, "💾 Saved recovery state: track %d at %.2f seconds (live position)", playlistCurIndex, currentPosition)
@@ -1878,16 +1888,26 @@ class SlimProtoCoordinator: ObservableObject {
     /// again. LMS is stopped if it isn't, so that a Play from anywhere starts
     /// the station now, and not a paused stream that is gone (bd pwi1).
     /// False: not that, or a sync group, which one player must not stop.
-    private func leaveLiveRadioStopped(_ status: [String: Any]?, generation: Int, operation: RecoveryOperation) -> Bool {
+    /// `overtaken`: LMS started or resumed a stream since it was asked.
+    private func leaveLiveRadioStopped(_ status: [String: Any]?, overtaken: Bool, landPaused: Bool,
+                                       generation: Int, operation: RecoveryOperation) -> Bool {
         let unit = RecoveryStore.shared.resumeUnit()
         guard unit.hasTimestamp, unit.position == 0, let index = unit.index, index == Self.playlistIndex(fromStatus: status),
               Self.statusIsLiveStream(status), status?["sync_master"] == nil else { return false }
+        if overtaken {
+            if landPaused { return false }   // LMS's own restart over our offline pause
+            isRecoveryInProgress = false
+            audioManager.disableSilentRecoveryMode()
+            return true
+        }
         os_log(.default, log: logger, "[APP-RECOVERY] 📻 Track %d is live radio - leaving it stopped", index)
         let sentAt = Date().timeIntervalSince1970
         let finish = { [weak self] (stopped: Bool) in
             guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
             if stopped {
                 RecoveryStore.shared.jumpLanded(at: index, sentAt: sentAt, generation: operation.ownership, revision: operation.revision)
+                // No new stream ends the pause made offline: the next Play is LMS's again.
+                if self.offlinePlaybackOwnsRecovery { self.abandonLifeboat(stopLocal: false) }
             }
             self.finishRecoveryWithoutJump(shouldPlay: false, pauseOnServer: !stopped)
         }
@@ -2122,6 +2142,7 @@ class SlimProtoCoordinator: ObservableObject {
             // The answer is the server's it was asked on, over the connection
             // it was asked on: nothing of it is used on another.
             let asked = self.beginRecoveryOperation()
+            let streams = [self.lastServerStreamStartAt, self.lastServerResumeAt]
             self.sendJSONRPCCommandDirect(statusCommand, timeout: 2.0) { [weak self] response in
                 DispatchQueue.main.async {
                     guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
@@ -2141,7 +2162,9 @@ class SlimProtoCoordinator: ObservableObject {
                         self.audioManager.disableSilentRecoveryMode()
                         return
                     }
-                    if self.leaveLiveRadioStopped(response["result"] as? [String: Any], generation: generation, operation: asked) { return }
+                    if self.leaveLiveRadioStopped(response["result"] as? [String: Any],
+                                                  overtaken: streams != [self.lastServerStreamStartAt, self.lastServerResumeAt],
+                                                  landPaused: landPausedEvenIfPlaying, generation: generation, operation: asked) { return }
                     self.executePlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: landPausedEvenIfPlaying)
                 }
             }
