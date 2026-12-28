@@ -3357,7 +3357,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Met DSD-versterking +6 dB klinkt de meeste sacd-muziek even luid als een cd, maar bij luid opgenomen sacd’s kan dan vervorming optreden.\n\n‘Vaste uitvoer’ schakelt de volumeregeling via software uit. Gebruik deze instelling voor een DAC of versterker met een eigen volumeregeling. Als ReplayGain ook uitstaat, wordt de audio ongewijzigd verstuurd."
+            "value" : "Met DSD-versterking +6 dB klinkt de meeste sacd-muziek even luid als een cd, maar bij luid opgenomen sacd’s kan dan vervorming optreden.\n\n‘Vast volume’ schakelt de volumeregeling via software uit. Gebruik deze instelling voor een DAC of versterker met een eigen volumeregeling. Als ReplayGain ook uitstaat, wordt de audio ongewijzigd verstuurd."
           }
         }
       }
@@ -3610,7 +3610,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vooruit downloaden"
+            "value" : "Vooraf downloaden"
           }
         }
       }
@@ -4087,7 +4087,7 @@
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vaste uitvoer (100%)"
+            "value" : "Vast volume (100%)"
           }
         }
       }
