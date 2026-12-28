@@ -1889,13 +1889,11 @@ class SlimProtoCoordinator: ObservableObject {
     /// the station now, and not a paused stream that is gone (bd pwi1).
     /// False: not that, or a sync group, which one player must not stop.
     /// `overtaken`: LMS started or resumed a stream since it was asked.
-    private func leaveLiveRadioStopped(_ status: [String: Any]?, overtaken: Bool, landPaused: Bool,
-                                       generation: Int, operation: RecoveryOperation) -> Bool {
+    private func leaveLiveRadioStopped(_ status: [String: Any]?, overtaken: Bool, generation: Int, operation: RecoveryOperation) -> Bool {
         let unit = RecoveryStore.shared.resumeUnit()
         guard unit.hasTimestamp, unit.position == 0, let index = unit.index, index == Self.playlistIndex(fromStatus: status),
               Self.statusIsLiveStream(status), status?["sync_master"] == nil else { return false }
         if overtaken {
-            if landPaused { return false }   // LMS's own restart over our offline pause
             isRecoveryInProgress = false
             audioManager.disableSilentRecoveryMode()
             return true
@@ -1906,8 +1904,6 @@ class SlimProtoCoordinator: ObservableObject {
             guard let self = self, self.recoveryGeneration == generation, self.isRecoveryInProgress else { return }
             if stopped {
                 RecoveryStore.shared.jumpLanded(at: index, sentAt: sentAt, generation: operation.ownership, revision: operation.revision)
-                // No new stream ends the pause made offline: the next Play is LMS's again.
-                if self.offlinePlaybackOwnsRecovery { self.abandonLifeboat(stopLocal: false) }
             }
             self.finishRecoveryWithoutJump(shouldPlay: false, pauseOnServer: !stopped)
         }
@@ -2162,9 +2158,11 @@ class SlimProtoCoordinator: ObservableObject {
                         self.audioManager.disableSilentRecoveryMode()
                         return
                     }
-                    if self.leaveLiveRadioStopped(response["result"] as? [String: Any],
+                    // A pause made offline ends with a new stream: that takes the jump.
+                    if !landPausedEvenIfPlaying, !self.offlinePlaybackOwnsRecovery,
+                       self.leaveLiveRadioStopped(response["result"] as? [String: Any],
                                                   overtaken: streams != [self.lastServerStreamStartAt, self.lastServerResumeAt],
-                                                  landPaused: landPausedEvenIfPlaying, generation: generation, operation: asked) { return }
+                                                  generation: generation, operation: asked) { return }
                     self.executePlaylistRecovery(shouldPlay: false, landPausedEvenIfPlaying: landPausedEvenIfPlaying)
                 }
             }
@@ -2356,7 +2354,7 @@ class SlimProtoCoordinator: ObservableObject {
         let savedPosition = target.position
 
         // Live radio is started again by a jump to 0: LMS may still say "play", and then ignores a play.
-        guard savedPosition > 0 || (shouldPlay && (playsLiveRadio || isAudibleRetry)) else {
+        guard savedPosition > 0 || (shouldPlay ? playsLiveRadio || isAudibleRetry : landPausedEvenIfPlaying) else {
             os_log(.error, log: logger, "[APP-RECOVERY] 🔄 No saved position - using simple %{public}s command", shouldPlay ? "play" : "pause")
             finishRecoveryWithoutJump(shouldPlay: shouldPlay)
             return
