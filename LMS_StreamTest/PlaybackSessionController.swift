@@ -242,6 +242,7 @@ final class PlaybackSessionController {
         // BASS auto-manages audio session - no manual activation needed
 
         if command == .play {
+            notePlayForLog(from: "remote command")
             wasPlayingBeforeCarPlayDetach = false
         }
 
@@ -266,6 +267,24 @@ final class PlaybackSessionController {
 
         os_log(.default, log: logger, "🔒 Remote command handled: %{public}s", command.slimCommand)
         return .success
+    }
+
+    /// Logs the audio session as a remote Play finds it (bd usy5). Read off the
+    /// caller's thread: these getters ask iOS's media server, which can be slow
+    /// while a car connects, and the Play must not wait for a log line.
+    func notePlayForLog(from source: String) {
+        RemotePlayLog.shared.playPressed()
+        let interruption = interruptionContext.map {
+            String(format: "%@ %.0fs ago", $0.type.rawValue, Date().timeIntervalSince($0.beganAt))
+        } ?? "none"
+        let ended = interruptionHasEnded
+        DispatchQueue.global(qos: .utility).async { [logger] in
+            let session = AVAudioSession.sharedInstance()
+            os_log(.default, log: logger, "📺 Play (%{public}s): interruption %{public}s, ended %{public}s; session %{public}s options %lu, output %{public}s, other audio %{public}s, silence hint %{public}s",
+                   source, interruption, ended ? "yes" : "no", session.category.rawValue, session.categoryOptions.rawValue,
+                   session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+"),
+                   session.isOtherAudioPlaying ? "yes" : "no", session.secondaryAudioShouldBeSilencedHint ? "yes" : "no")
+        }
     }
 
     private func handleShuffleCommand(_ shuffleType: MPShuffleType) -> MPRemoteCommandHandlerStatus {
@@ -317,6 +336,23 @@ final class PlaybackSessionController {
                            selector: #selector(handleAppWillEnterForeground),
                            name: UIApplication.willEnterForegroundNotification,
                            object: nil)
+
+        center.addObserver(self,
+                           selector: #selector(handleSceneWillEnterForeground(_:)),
+                           name: UIScene.willEnterForegroundNotification,
+                           object: nil)
+    }
+
+    /// What iOS has been told, before the app-open recovery touches it (bd usy5).
+    @objc private func handleSceneWillEnterForeground(_ notification: Notification) {
+        let info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        func number(_ key: String) -> String {
+            (info?[key] as? NSNumber).map { String(format: "%.1f", $0.doubleValue) } ?? "none"
+        }
+        let role = (notification.object as? UIScene)?.session.role
+        os_log(.default, log: logger, "📺 Now Playing as a screen comes forward (%{public}s): rate %{public}s, elapsed %{public}s, app %{public}s",
+               role == .windowApplication ? "phone" : "other", number(MPNowPlayingInfoPropertyPlaybackRate),
+               number(MPNowPlayingInfoPropertyElapsedPlaybackTime), RemotePlayLog.appState)
     }
 
     deinit {

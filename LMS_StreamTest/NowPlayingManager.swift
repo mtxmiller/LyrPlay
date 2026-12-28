@@ -6,6 +6,61 @@ import MediaPlayer
 import UIKit
 import os.log
 
+/// What is logged about Now Playing after a remote Play (bd usy5: CarPlay
+/// showed a paused song while one played, and the log could not tell what iOS
+/// had been told). Decides only whether a line is due; at most `maxWrites` + one
+/// per reply outcome for each Play, and nothing while playback goes on normally.
+final class RemotePlayLog {
+    static let shared = RemotePlayLog()
+    static let window: TimeInterval = 15
+    static let maxWrites = 26
+
+    private let lock = NSLock()
+    private var playedAt: Date?
+    private var writes = 0
+    private var lastRate: Double?
+    private var replies = Set<String>()
+
+    func playPressed(at now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        playedAt = now
+        writes = 0
+        replies.removeAll()
+    }
+
+    /// A write to MPNowPlayingInfoCenter (`rate` nil: cleared): every one just
+    /// after a Play, later only a changed rate.
+    func logsWrite(rate: Double?, at now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let changed = rate != lastRate
+        lastRate = rate
+        if let playedAt = playedAt, now.timeIntervalSince(playedAt) < Self.window, writes < Self.maxWrites {
+            writes += 1
+            return true
+        }
+        return changed
+    }
+
+    /// Seconds since the Play, for its first reply with this outcome
+    /// ("accepted" or the reason it was rejected); nil: not logged.
+    func logsReply(_ outcome: String, at now: Date = Date()) -> TimeInterval? {
+        lock.lock(); defer { lock.unlock() }
+        guard let playedAt = playedAt, replies.insert(outcome).inserted else { return nil }
+        return now.timeIntervalSince(playedAt)
+    }
+
+    /// UIApplication's state may only be read on the main thread.
+    static var appState: String {
+        guard Thread.isMainThread else { return "unread (not main)" }
+        switch UIApplication.shared.applicationState {
+        case .active: return "active"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
 class NowPlayingManager: ObservableObject {
 
     // MARK: - Configuration
@@ -439,7 +494,7 @@ class NowPlayingManager: ObservableObject {
     }
     
     // MARK: - Now Playing Info Updates
-    private func updateNowPlayingInfo(isPlaying: Bool, currentTime: Double = 0.0) {
+    private func updateNowPlayingInfo(isPlaying: Bool, currentTime: Double = 0.0, writer: String = #function) {
         //os_log(.debug, log: logger, "🔒 SETTING LOCK SCREEN: %.2f (playing: %{public}s)",
          //      currentTime, isPlaying ? "YES" : "NO")
         
@@ -473,6 +528,11 @@ class NowPlayingManager: ObservableObject {
         }
         
         nowPlayingInfoCenter.nowPlayingInfo = nowPlayingInfo
+        let rate = isPlaying ? 1.0 : 0.0
+        if RemotePlayLog.shared.logsWrite(rate: rate) {
+            os_log(.default, log: logger, "📺 Now Playing written: rate %.0f, elapsed %.1f (local %{public}s, app %{public}s, by %{public}s)",
+                   rate, currentTime, audioManager?.getPlayerState() ?? "?", RemotePlayLog.appState, String(writer.prefix { $0 != "(" }))
+        }
 
         #if os(tvOS)
         reportPlaybackStateForIdleTimer(isPlaying)
@@ -546,6 +606,9 @@ class NowPlayingManager: ObservableObject {
     func clearNowPlayingInfo() {
         let nowPlayingInfoCenter = MPNowPlayingInfoCenter.default()
         nowPlayingInfoCenter.nowPlayingInfo = nil
+        if RemotePlayLog.shared.logsWrite(rate: nil) {
+            os_log(.default, log: logger, "📺 Now Playing cleared (app %{public}s)", RemotePlayLog.appState)
+        }
 
         // Open a new generation and cancel any in-flight load so a download that
         // completes after this teardown can't repaint a cover over the cleared state.
