@@ -246,17 +246,6 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertNil(store.savedSet(for: .server(server)), "\(server.logDescription) has a saved position \(message)", file: file, line: line)
     }
 
-    /// The silent recovery ended as it must: a pause went to `server` after
-    /// the jump, none to the other, and nothing is left muted.
-    private func assertSilentRecoveryEndedPaused(on server: Server, since mark: Int, notOn other: Server, otherSince: Int,
-                                                 file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(runMain(upTo: 15) { !server.pauses(since: mark).isEmpty && !self.coordinator.silentRecoveryOwnsMute },
-                      "the silent recovery did not end with its pause", file: file, line: line)
-        XCTAssertFalse(AudioManager.shared.isSilentRecoveryMuted, "left muted", file: file, line: line)
-        XCTAssertEqual(other.pauses(since: otherSince), [], "a pause went to the other server", file: file, line: line)
-        XCTAssertEqual(other.jumps(since: otherSince), [], "a jump went to the other server", file: file, line: line)
-    }
-
     /// The app is opened: the real trigger (what ContentView's gate sets), not the recovery called directly.
     private func openApp() {
         coordinator.pendingRecoveryTrigger = .appOpen
@@ -904,7 +893,6 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// Nothing is sent to that server; the recovery goes on when commands
     /// reach the position's server again.
     func testADelayedStatusReplyDoesNotSendTheJumpToTheServerSettingsMovedTo() {
-        SlimProtoCoordinator.silentStreamChecks = 4
         connect(to: a)
         savePosition()
         a.web.holdRequests(containing: #"["status","-",1]"#)
@@ -925,7 +913,9 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         usePrimary(a)                              // commands reach A again
         XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "the suspended recovery did not go on")
         assertJump(a.jumps().first, index: 2, seconds: 30)
-        assertSilentRecoveryEndedPaused(on: a, since: markA, notOn: b, otherSince: markB)
+        assertTheJumpIsFollowedByItsPause(on: a, since: markA)
+        XCTAssertEqual(b.pauses(since: markB), [], "a pause went to the other server")
+        XCTAssertEqual(b.jumps(since: markB), [], "a jump went to the other server")
         assertSet(of: Self.uuidA, index: 2, position: nil, timestamp: false, "after its jump landed")
         assertNoSet(of: Self.uuidB)
     }

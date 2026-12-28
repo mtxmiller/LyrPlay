@@ -54,6 +54,7 @@ Env: the smoke.py knobs (LYRPLAY_LMS_HOST/PORT, LYRPLAY_PLAYER_NAME/ID), plus
 | O45 | O44, and the connection drops twice more for 2s right after the outage | as O20 |
 | O46 | O44 with a slow link when it is back, and Next (JSON-RPC) while LMS's own restart is still loading | LMS playing the next song, time advancing: the paused place is not put back over it |
 | O47 | O44, but Play is pressed in another controller (JSON-RPC `play`, as Material does) | as O20 |
+| O48 | live radio (two stations queued, `LYRPLAY_RADIO_URLS`; needs internet) paused, app suspended and forgotten by LMS, then opened; twice, with Play from the lock screen and from another controller | LMS stays stopped on the station for 25s and the app opens no stream; Play starts that station, time advancing |
 | O21 | phase 2: as O13 with a 330s outage (LMS forgets the player) | as O13 |
 | O22 | phase 2: the next track's copy deleted (failed download), outage across that boundary | offline playback stops there; LMS back at the end of that track or the start of the next, never replaying what was heard |
 | O23 | phase 2: 150s offline; LyrPlay backgrounded (Settings app in front) 30s and foregrounded meanwhile | as O6 (±8s); screenshot of the offline player saved |
@@ -793,6 +794,9 @@ def o19_queue_edited_offline(oracle, album_id):
         raise CheckFailed(f"LMS on id {got} {s['time']:.1f}s, expected id {want} {t:.1f}±8s")
 
 
+RADIO_URLS = "https://kexp.streamguys1.com/kexp160.aac https://kexp.streamguys1.com/kexp64.aac"
+
+
 def forget_player(oracle):
     """What LMS's 300s timer does (Slimproto.pm); ignored while it counts as connected."""
     deadline = time.time() + 60
@@ -912,6 +916,54 @@ def o46_paused_offline_forgotten_next(oracle, album_id):
     if s["mode"] != "play" or got != picked:
         raise CheckFailed(f"LMS {s['mode']} on id {got}, expected the picked song (id {picked}) to play")
     oracle.assert_time_advancing(window=4.0)
+
+
+def o48_paused_radio_on_open(oracle, album_id):
+    # Live radio, paused; LMS forgets the suspended app; the app is opened.
+    # Until 1.8.3 (6) it loaded the station again, muted and at a time offset
+    # that breaks the stream, and LMS went on to the next station, audibly.
+    stations = os.environ.get("LYRPLAY_RADIO_URLS", RADIO_URLS).split()
+    oracle.player_rpc(["playlist", "clear"])
+    for url in stations:
+        oracle.player_rpc(["playlist", "add", url])
+    oracle.player_rpc(["playlist", "index", 0])
+    oracle.wait_until_advancing(timeout=25)
+    time.sleep(10)   # the app's status poll sees that it is live
+
+    def open_app():
+        oracle.player_rpc(["pause", "1"])
+        time.sleep(3)
+        run(["xcrun", "simctl", "launch", SIM_NAME, "com.apple.Preferences"])
+        time.sleep(2)
+        app_signal("STOP")
+        try:
+            forget_player(oracle)
+        finally:
+            app_signal("CONT")
+        since = time.time()
+        smoke.launch_app()
+        wait_connected(oracle)
+        while time.time() - since < 25:   # the old failure took 10-20s
+            s = oracle.player_rpc(["status", "-", 1])
+            if s["mode"] == "play":
+                raise CheckFailed(f"LMS plays {time.time() - since:.0f}s after the app was opened on paused radio")
+            time.sleep(0.5)
+        if s["mode"] != "stop" or int(s.get("playlist_cur_index", -1)) != 0:
+            raise CheckFailed(f"LMS {s['mode']} on station {s.get('playlist_cur_index')}, expected stop on station 0")
+        if stream_requests(since):
+            raise CheckFailed("the app opened a stream before Play (proxy)")
+
+    for name, play in (("lock screen", lambda: press("play")), ("Material", lambda: oracle.player_rpc(["play"]))):
+        open_app()
+        pressed = time.time()
+        play()
+        oracle.wait_until_advancing(timeout=20)
+        s = oracle.player_rpc(["status", "-", 1, "tags:u"])
+        now = s["playlist_loop"][0].get("url")
+        print(f"   … silent for 25s; Play ({name}): {now} after {time.time() - pressed:.1f}s")
+        if int(s["playlist_cur_index"]) != 0 or now != stations[0]:
+            raise CheckFailed(f"Play started station {s['playlist_cur_index']} ({now}), expected 0 ({stations[0]})")
+        oracle.assert_time_advancing(window=8.0)
 
 
 def o21_copies_ran_out_forgotten(oracle, album_id):
@@ -2267,6 +2319,7 @@ SCENARIOS = [
     ("O45", "forgotten, then two more drops", o45_paused_offline_forgotten_flap),
     ("O46", "forgotten, Next during the restore", o46_paused_offline_forgotten_next),
     ("O47", "forgotten, Play from Material", o47_paused_offline_forgotten_play_elsewhere),
+    ("O48", "paused radio, app opened", o48_paused_radio_on_open),
     ("O21", "copies ran out, forgotten", o21_copies_ran_out_forgotten),
     ("O22", "missing copy in the plan", o22_missing_copy_in_plan),
     ("O23", "background/foreground offline", o23_background_foreground_offline),
