@@ -66,7 +66,6 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         var sessionName: String { "127.0.0.1:\(slim.port)" }
         func jumps(since mark: Int = 0) -> [String] { web.requests(since: mark).filter { $0.contains(#""jump""#) } }
         func pauses(since mark: Int = 0) -> [String] { web.requests(since: mark).filter { $0.contains(#"["pause""#) } }
-        func stops(since mark: Int = 0) -> [String] { web.requests(since: mark).filter { $0.contains(#"["stop"]"#) } }
         /// The plain unpause a Play sends when there is no position to jump to.
         func plainPlays(since mark: Int = 0) -> [String] {
             web.requests(since: mark).filter { $0.contains(#"["pause","0"]"#) || $0.contains(#"["play"]"#) }
@@ -245,6 +244,17 @@ final class RecoveryOwnerGatingTests: XCTestCase {
 
     private func assertNoSet(of server: ServerIdentity, _ message: String = "", file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertNil(store.savedSet(for: .server(server)), "\(server.logDescription) has a saved position \(message)", file: file, line: line)
+    }
+
+    /// The silent recovery ended as it must: a pause went to `server` after
+    /// the jump, none to the other, and nothing is left muted.
+    private func assertSilentRecoveryEndedPaused(on server: Server, since mark: Int, notOn other: Server, otherSince: Int,
+                                                 file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(runMain(upTo: 15) { !server.pauses(since: mark).isEmpty && !self.coordinator.silentRecoveryOwnsMute },
+                      "the silent recovery did not end with its pause", file: file, line: line)
+        XCTAssertFalse(AudioManager.shared.isSilentRecoveryMuted, "left muted", file: file, line: line)
+        XCTAssertEqual(other.pauses(since: otherSince), [], "a pause went to the other server", file: file, line: line)
+        XCTAssertEqual(other.jumps(since: otherSince), [], "a jump went to the other server", file: file, line: line)
     }
 
     /// The app is opened: the real trigger (what ContentView's gate sets), not the recovery called directly.
@@ -894,6 +904,7 @@ final class RecoveryOwnerGatingTests: XCTestCase {
     /// Nothing is sent to that server; the recovery goes on when commands
     /// reach the position's server again.
     func testADelayedStatusReplyDoesNotSendTheJumpToTheServerSettingsMovedTo() {
+        SlimProtoCoordinator.silentStreamChecks = 4
         connect(to: a)
         savePosition()
         a.web.holdRequests(containing: #"["status","-",1]"#)
@@ -914,30 +925,9 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         usePrimary(a)                              // commands reach A again
         XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "the suspended recovery did not go on")
         assertJump(a.jumps().first, index: 2, seconds: 30)
-        assertTheJumpIsFollowedByItsPause(on: a, since: markA)
-        XCTAssertEqual(b.pauses(since: markB), [], "a pause went to the other server")
-        XCTAssertEqual(b.jumps(since: markB), [], "a jump went to the other server")
-        XCTAssertEqual(b.stops(since: markB), [], "a stop went to the other server")
+        assertSilentRecoveryEndedPaused(on: a, since: markA, notOn: b, otherSince: markB)
         assertSet(of: Self.uuidA, index: 2, position: nil, timestamp: false, "after its jump landed")
         assertNoSet(of: Self.uuidB)
-    }
-
-    /// The silent recovery's stream fails after Settings moved to another server.
-    func testAFailedSilentRecoveryDoesNotStopTheServerSettingsMovedTo() {
-        connect(to: a)
-        savePosition()
-        recoverSilently()
-        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: the jump went out")
-        pass(0.5)
-        let markA = a.web.requestCount
-        let markB = b.web.requestCount
-        usePrimary(b)
-        coordinator.sendTrackDecodeError()
-        pass(3)
-        XCTAssertEqual(b.stops(since: markB), [], "a stop went to the other server")
-        XCTAssertEqual(b.pauses(since: markB), [])
-        XCTAssertEqual(a.stops(since: markA), [])
-        XCTAssertTrue(AudioManager.shared.isSilentRecoveryMuted, "unmuted without knowing that A is silent")
     }
 
     /// The same gap during a deliberate disconnect: the reply arrives while

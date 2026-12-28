@@ -286,8 +286,6 @@ final class RecoveryStore {
         let generation: Int
         /// Counts the saves of this set: what a jump uses up is the save it read.
         let revision: Int
-        /// The id of the track at `index` if LMS played it as live radio.
-        let liveTrack: String?
     }
 
     /// What became of a jump's answer.
@@ -398,8 +396,6 @@ final class RecoveryStore {
         /// When its position was last used up by a jump: a position saved
         /// before that is not brought back by an older set of the same server.
         var usedAt: Date?
-        /// Belongs to `index`: gone when that changes.
-        var liveTrack: String?
 
         /// A boundary time alone is no set.
         var isEmpty: Bool { index == nil && position == nil && timestamp == nil }
@@ -416,9 +412,7 @@ final class RecoveryStore {
             }
             set {
                 switch field {
-                case .index:
-                    if index != newValue as? Int { liveTrack = nil }
-                    index = newValue as? Int
+                case .index: index = newValue as? Int
                 case .position: position = newValue as? Double
                 case .timestamp: timestamp = newValue as? Date
                 case .indexBumpedAt: bumpedAt = newValue as? Double
@@ -434,7 +428,6 @@ final class RecoveryStore {
             at = stored["at"] as? Date ?? .distantPast
             revision = stored["revision"] as? Int ?? 0
             usedAt = stored["usedAt"] as? Date
-            liveTrack = stored["liveTrack"] as? String
         }
 
         var stored: [String: Any] {
@@ -442,7 +435,6 @@ final class RecoveryStore {
             values["at"] = at
             values["revision"] = revision
             if let usedAt = usedAt { values["usedAt"] = usedAt }
-            if let liveTrack = liveTrack { values["liveTrack"] = liveTrack }
             return values
         }
 
@@ -464,7 +456,7 @@ final class RecoveryStore {
                 result.position = nil
                 result.timestamp = nil
             }
-            if let index = newer.index { result.index = index; result.liveTrack = newer.liveTrack }
+            if let index = newer.index { result.index = index }
             if let position = newer.position { result.position = position }
             if let timestamp = newer.timestamp { result.timestamp = timestamp }
             if let bumpedAt = newer.bumpedAt { result.bumpedAt = bumpedAt }
@@ -666,17 +658,6 @@ final class RecoveryStore {
         write(values)
     }
 
-    /// The track at the saved `index` is live radio (its id), or not (nil).
-    /// Kept with the place: once LMS has forgotten the player, a podcast
-    /// looks the same in its status.
-    func setLiveTrack(_ id: String?, at index: Int? = nil) {
-        withState { state in
-            guard !self.closed, let key = state.current, let set = state.sets[key], set.liveTrack != id,
-                  index == nil || set.index == index else { return }
-            state.sets[key]?.liveTrack = id
-        }
-    }
-
     /// Removes values of the current set.
     func remove(_ fields: Field...) {
         if fields.contains(.backgroundedAt) {
@@ -731,7 +712,7 @@ final class RecoveryStore {
     private func unit(of set: SavedSet?, owner: Owner?) -> ResumeUnit {
         ResumeUnit(index: set?.index, position: set?.position ?? 0, hasTimestamp: set?.timestamp != nil,
                    indexBumpedAt: set?.bumpedAt ?? 0, owner: owner, generation: generationCount,
-                   revision: set?.revision ?? 0, liveTrack: set?.liveTrack)
+                   revision: set?.revision ?? 0)
     }
 
     private func write(_ field: Field, _ value: Any, _ atStart: OwnerAtStart?) {
