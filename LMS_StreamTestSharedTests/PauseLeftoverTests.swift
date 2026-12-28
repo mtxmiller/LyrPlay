@@ -60,7 +60,9 @@ final class PauseLeftoverTests: XCTestCase {
         slim.send(Data([0, 9]) + Data("vers9.0.0".utf8), thenClose: false)
         XCTAssertTrue(runMain(upTo: 5) { self.coordinator.connectionIsLive }, "precondition: the connection is live")
         sendSong(autostart: "1")
-        XCTAssertTrue(runMain(upTo: 10) { self.isPlaying }, "precondition: the song plays")
+        // STMs too: a pause between the first sound and the app's own report of it is sent twice.
+        XCTAssertTrue(runMain(upTo: 10) { self.isPlaying && self.slim.count(of: "STMs") > 0 },
+                      "precondition: the song plays")
     }
 
     override func tearDown() {

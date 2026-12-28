@@ -476,6 +476,9 @@ class SlimProtoCommandHandler: ObservableObject {
             return
         }
 
+        // LMS restarted a player it forgot; that stream was not opened (bd c5ta).
+        if let coordinator = delegate as? SlimProtoCoordinator, coordinator.keepsPausedPlace { return }
+
         // CRITICAL FIX: Check if we have an active stream before unpausing
         // If no stream (e.g., after disconnect/reconnect), use playlist jump to recover position
         if let coordinator = delegate as? SlimProtoCoordinator {

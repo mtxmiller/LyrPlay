@@ -1624,6 +1624,19 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertEqual(b.jumps(), [], "the play jumped after Pause")
     }
 
+    /// The same, with Pause between the wait's check and its next try.
+    func testAPauseJustBeforeTheWaitsNextTryCancelsIt() {
+        SlimProtoCoordinator.identityWaitForPlay = 2.5
+        onAsServerAAtAnUnrecordedAddressThatAsksForALogin()
+        coordinator.sendLockScreenCommand("play")
+        pass(1)
+        b.asksForALogin = false
+        coordinator.performPlaylistRecovery(shouldPlay: true, serverWaitAttempt: 1)
+        coordinator.sendLockScreenCommand("pause")
+        pass(SlimProtoCoordinator.identityWaitForPlay + 1)
+        XCTAssertEqual(b.jumps(), [], "the play jumped after Pause")
+    }
+
     // MARK: - Review round 4
 
     private static let pollSaysTrack2At30 =
