@@ -332,6 +332,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         // A direct audible jump here was skipped 3s after an app-open recovery
         // (device log 2026-10-25) and jumped LMS during offline playback.
         os_log(.info, log: logger, "✅ Resuming like lock-screen Play...")
+        PlaybackSessionController.shared.notePlayForLog(from: "CarPlay Resume")
         coordinator.sendLockScreenCommand("play")
     }
 

@@ -2428,7 +2428,8 @@ class SlimProtoCoordinator: ObservableObject {
         suppressServerTimePollsUntil = Date().addingTimeInterval(3.0)
         holdTimeUntilRecoveryJump = false
         clockIsThisServers()   // if the position turns out to be another server's, so does the clock
-        os_log(.info, log: logger, "⏱️ Seeded time tracker at %.2f, suppressing server-time polls for 3s", savedPosition)
+        os_log(.default, log: logger, "📺 Clock seeded: %{public}s at %.2f, server time ignored for 3s (gen %d)",
+               shouldPlay ? "playing" : "paused", savedPosition, generation)
 
         // Arm the pause before the jump: the stream can start before its reply arrives.
         if !shouldPlay {
@@ -4873,6 +4874,13 @@ extension SlimProtoCoordinator {
         }.resume()
     }
     
+    /// After a remote Play: its first accepted reply, and its first rejected one for each reason (bd usy5).
+    private func logServerTimeReply(rejected reason: String?, serverTime: Double, mode: String = "-") {
+        guard let after = RemotePlayLog.shared.logsReply(reason ?? "accepted") else { return }
+        os_log(.default, log: logger, "📺 Server time %{public}s, %.1fs after Play (server %.1f, mode %{public}s)",
+               reason.map { "rejected - \($0)" } ?? "accepted", after, serverTime, mode)
+    }
+
     /// Parse JSON-RPC response to extract real server time
     private func parseServerTimeResponse(data: Data?, error: Error?, stamp: StatusPollGate.Stamp, streamStart: Date?) {
         guard let data = data, error == nil else {
@@ -4898,6 +4906,8 @@ extension SlimProtoCoordinator {
             // older time over a newer one, nor one from another server or connection.
             guard statusPollGate.admit(stamp, server: statusPollServer,
                                        connection: lastConnectedAt) else {
+                logServerTimeReply(rejected: "stale: another server or connection, or a newer reply came first",
+                                   serverTime: result["time"] as? Double ?? 0)
                 os_log(.info, log: logger, "⏱️ Dropping stale server-time poll reply (seq %d)", stamp.seq)
                 return
             }
@@ -4924,6 +4934,7 @@ extension SlimProtoCoordinator {
             }
             if userPausePendingSince != nil {
                 // The phone is paused where the user pressed; LMS's running clock is not ours yet.
+                logServerTimeReply(rejected: "the user's pause awaits LMS", serverTime: serverTime, mode: mode)
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll while the user's pause awaits LMS (server=%.2f)", serverTime)
                 return
             }
@@ -4933,6 +4944,7 @@ extension SlimProtoCoordinator {
             // elapsed). The tracker was seeded with the true resume position
             // when the jump was issued — hold it until the window closes.
             if serverTimeUpdatesSuppressed() {
+                logServerTimeReply(rejected: "recovery window", serverTime: serverTime, mode: mode)
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll during recovery window (server=%.2f)", serverTime)
                 return
             }
@@ -4946,16 +4958,19 @@ extension SlimProtoCoordinator {
                 // the server resumes and ends the hold. Right after a reconnect
                 // LMS's time is our drained stream's 0 (rig O4) or stale (O9:
                 // 260s replaced our paused 42.8s), and a recovery would jump there.
+                logServerTimeReply(rejected: "outage hold or saved copies", serverTime: serverTime, mode: mode)
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll during the outage (server=%.2f)", serverTime)
                 return
             }
             if Self.statusPlayerConnected(result) != true {
+                logServerTimeReply(rejected: "LMS has us disconnected", serverTime: serverTime, mode: mode)
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll: LMS has us disconnected (frozen time %.2f)", serverTime)
                 return
             }
             // Neither the clock nor the saved track: a save meanwhile would
             // put this time against that target's track (review round 4, F1).
             if savedTargetAwaitsRecovery {
+                logServerTimeReply(rejected: "the saved position waits for its recovery", serverTime: serverTime, mode: mode)
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll: the saved position waits for its recovery (server=%.2f)", serverTime)
                 return
             }
@@ -4987,6 +5002,7 @@ extension SlimProtoCoordinator {
             // The time is the session's server's; the audio is still the
             // server's before (its song plays on after the switch).
             guard playbackOwnerIfNotTheSessions == nil else {
+                logServerTimeReply(rejected: "the song playing is another server's", serverTime: serverTime, mode: mode)
                 os_log(.info, log: logger, "⏱️ Ignoring server-time poll: the song playing is the server's before (server=%.2f)", serverTime)
                 return
             }
@@ -4999,6 +5015,7 @@ extension SlimProtoCoordinator {
 
             // Update our time tracking with REAL server time
             clockIsThisServers()
+            logServerTimeReply(rejected: nil, serverTime: serverTime, mode: mode)
             updateServerTime(position: serverTime, duration: duration, isPlaying: isPlaying)
 
             // Throttle logging to every 10 seconds to reduce spam
@@ -5344,7 +5361,7 @@ extension SlimProtoCoordinator {
             simpleTimeTracker.updateFromServer(time: savedPosition, playing: false)
             clockIsThisServers()
             holdTimeUntilRecoveryJump = true
-            os_log(.info, log: logger, "⏱️ Holding lock screen at %.2f until the recovery jump", savedPosition)
+            os_log(.default, log: logger, "📺 Clock seeded: paused at %.2f until the recovery jump (gen %d)", savedPosition, recoveryGeneration)
         }
 
         if connectionIsLive {
@@ -7024,6 +7041,8 @@ extension SlimProtoCoordinator {
                 os_log(.info, log: self.logger, "🔁 LMS forgot us and restarted at %.1f - jumping to where the audio stopped: track %d at %.1f",
                        time, settled.index, settled.position)
                 self.simpleTimeTracker.updateFromServer(time: settled.position, playing: true)
+                os_log(.default, log: self.logger, "📺 Clock seeded: playing at %.2f, server time ignored for 3s (gen %d, LMS forgot us)",
+                       settled.position, self.recoveryGeneration)
                 self.clockIsThisServers()
                 self.suppressServerTimePollsUntil = Date().addingTimeInterval(3.0)
                 let jump: [String: Any] = [
