@@ -274,16 +274,18 @@ final class PlaybackSessionController {
     /// while a car connects, and the Play must not wait for a log line.
     func notePlayForLog(from source: String) {
         RemotePlayLog.shared.playPressed()
-        let interruption = interruptionContext.map {
-            String(format: "%@ %.0fs ago", $0.type.rawValue, Date().timeIntervalSince($0.beganAt))
-        } ?? "none"
-        let ended = interruptionHasEnded
-        DispatchQueue.global(qos: .utility).async { [logger] in
-            let session = AVAudioSession.sharedInstance()
-            os_log(.default, log: logger, "📺 Play (%{public}s): interruption %{public}s, ended %{public}s; session %{public}s options %lu, output %{public}s, other audio %{public}s, silence hint %{public}s",
-                   source, interruption, ended ? "yes" : "no", session.category.rawValue, session.categoryOptions.rawValue,
-                   session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+"),
-                   session.isOtherAudioPlaying ? "yes" : "no", session.secondaryAudioShouldBeSilencedHint ? "yes" : "no")
+        DispatchQueue.main.async { [self] in   // where iOS posts interruptions
+            let interruption = interruptionContext.map {
+                String(format: "%@ %.0fs ago", $0.type.rawValue, Date().timeIntervalSince($0.beganAt))
+            } ?? "none"
+            let ended = interruptionHasEnded
+            DispatchQueue.global(qos: .utility).async { [logger] in
+                let session = AVAudioSession.sharedInstance()
+                os_log(.default, log: logger, "📺 Play (%{public}s): interruption %{public}s, ended %{public}s; session %{public}s options %lu, output %{public}s, other audio %{public}s, silence hint %{public}s",
+                       source, interruption, ended ? "yes" : "no", session.category.rawValue, session.categoryOptions.rawValue,
+                       session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+"),
+                       session.isOtherAudioPlaying ? "yes" : "no", session.secondaryAudioShouldBeSilencedHint ? "yes" : "no")
+            }
         }
     }
 
