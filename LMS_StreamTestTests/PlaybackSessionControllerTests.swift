@@ -42,6 +42,33 @@ final class PlaybackSessionControllerTests: XCTestCase {
     // asserted the pre-BASS-migration behavior and failed on every runtime (misfiled as an
     // "iOS 26 simulator" issue in bd LMS_StreamTest-u91).
 
+    /// GH #232: what the Mac's play/pause key sends. The coordinator decides
+    /// between play and pause.
+    func testToggleIsLeftToTheCoordinatorOncePerPress() {
+        XCTAssertEqual(controller.handleRemoteCommand(.toggle), .success)
+        XCTAssertEqual(controller.handleRemoteCommand(.toggle), .success)
+        let sent = expectation(description: "main queue ran")
+        DispatchQueue.main.async { sent.fulfill() }
+        wait(for: [sent], timeout: 2)
+        XCTAssertEqual(fakeSlimProto.commandsSent, ["toggle", "toggle"])
+    }
+
+    /// Only on a Mac, so the car, headsets and the lock screen keep sending play and pause.
+    func testToggleIsRegisteredOnlyOnAMac() {
+        let center = MPRemoteCommandCenter.shared()
+        for mac in [false, true] {
+            center.togglePlayPauseCommand.isEnabled = false
+            let controller = PlaybackSessionController(audioSession: fakeAudioSession, notificationCenter: notificationCenter,
+                                                       commandCenter: center, runsOnMac: mac)
+            controller.refreshRemoteCommandCenter()
+            let deadline = Date().addingTimeInterval(mac ? 5 : 1)
+            while !center.togglePlayPauseCommand.isEnabled, Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertEqual(center.togglePlayPauseCommand.isEnabled, mac)
+        }
+    }
+
     func testInterruptionPausesThenResumesViaServerCommands() {
         fakePlaybackController.isPlayingStub = true
 
@@ -275,6 +302,10 @@ private final class FakeSlimProtoCoordinator: SlimProtoControlling {
 
     func sendLockScreenCommand(_ command: String) {
         commandsSent.append(command)
+    }
+
+    func toggleLockScreenPlayPause() {
+        commandsSent.append("toggle")
     }
 
     func toggleShuffleMode(completion: ((Int) -> Void)?) {

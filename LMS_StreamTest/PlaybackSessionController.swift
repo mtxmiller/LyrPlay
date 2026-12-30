@@ -23,6 +23,7 @@ extension AVAudioSession: AudioSessionManaging {
 
 protocol SlimProtoControlling: AnyObject {
     func sendLockScreenCommand(_ command: String)
+    func toggleLockScreenPlayPause()
     func toggleShuffleMode(completion: ((Int) -> Void)?)
     func sendPauseWithConfirmation(maxRetries: Int, completion: ((Bool) -> Void)?)
     func outageHoldInterruptionBegan(isSiri: Bool)
@@ -48,13 +49,14 @@ final class PlaybackSessionController {
         case backgroundRefresh
     }
 
-    private enum RemoteCommand {
-        case play, pause, next, previous
+    enum RemoteCommand {
+        case play, pause, toggle, next, previous
 
         var slimCommand: String {
             switch self {
             case .play: return "play"
             case .pause: return "pause"
+            case .toggle: return "toggle"
             case .next: return "next"
             case .previous: return "previous"
             }
@@ -83,6 +85,7 @@ final class PlaybackSessionController {
     private let audioSession: AudioSessionManaging
     private let center: NotificationCenter
     private let commandCenter: MPRemoteCommandCenter
+    private let runsOnMac: Bool
     private let workQueue = DispatchQueue(label: "com.lmsstream.playback-session", qos: .userInitiated)
 
     private weak var playbackController: AudioPlaybackControlling?
@@ -97,10 +100,12 @@ final class PlaybackSessionController {
 
     init(audioSession: AudioSessionManaging = AVAudioSession.sharedInstance(),
          notificationCenter: NotificationCenter = .default,
-         commandCenter: MPRemoteCommandCenter = MPRemoteCommandCenter.shared()) {
+         commandCenter: MPRemoteCommandCenter = MPRemoteCommandCenter.shared(),
+         runsOnMac: Bool = ProcessInfo.processInfo.isiOSAppOnMac) {
         self.audioSession = audioSession
         self.center = notificationCenter
         self.commandCenter = commandCenter
+        self.runsOnMac = runsOnMac
     }
 
     func configure(audioManager: AudioPlaybackControlling,
@@ -183,6 +188,16 @@ final class PlaybackSessionController {
         commandCenter.pauseCommand.addTarget { [weak self] _ in
             self?.handleRemoteCommand(.pause) ?? .commandFailed
         }
+        // A Mac's play/pause key sends only this command (GH #232). Not on iPhone,
+        // where play and pause cover the car, headsets and the lock screen: a
+        // press that came as both would undo itself.
+        if runsOnMac {
+            commandCenter.togglePlayPauseCommand.removeTarget(nil)
+            commandCenter.togglePlayPauseCommand.isEnabled = true
+            commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
+                self?.handleRemoteCommand(.toggle) ?? .commandFailed
+            }
+        }
         commandCenter.nextTrackCommand.addTarget { [weak self] _ in
             self?.handleRemoteCommand(.next) ?? .commandFailed
         }
@@ -238,7 +253,7 @@ final class PlaybackSessionController {
     }
     #endif
 
-    private func handleRemoteCommand(_ command: RemoteCommand) -> MPRemoteCommandHandlerStatus {
+    func handleRemoteCommand(_ command: RemoteCommand) -> MPRemoteCommandHandlerStatus {
         // BASS auto-manages audio session - no manual activation needed
 
         if command == .play {
@@ -253,7 +268,11 @@ final class PlaybackSessionController {
 
         let endBackgroundTask = beginBackgroundTask(named: "LockScreenCommand")
         DispatchQueue.main.async {
-            coordinator.sendLockScreenCommand(command.slimCommand)
+            if command == .toggle {
+                coordinator.toggleLockScreenPlayPause()
+            } else {
+                coordinator.sendLockScreenCommand(command.slimCommand)
+            }
         }
 
         // Update idle timer after a short delay to let playback state settle
