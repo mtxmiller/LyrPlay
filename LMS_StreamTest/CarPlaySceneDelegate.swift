@@ -89,6 +89,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// quick to load, and some cars report 500 while showing far fewer.
     private static let maxListRows = 100
 
+    /// For each cover, Material goes through every playlist on the server. With
+    /// more playlists than this only a page's first rows get theirs.
+    private static let maxPlaylistsWithAllCovers = 100
+
     /// Lists that reload in place (updateSections, never a pop or push) when
     /// the limits shrink or the style changes, so a page that no longer fits gets
     /// a reachable More row and icons get the right color. Any list still in the
@@ -562,7 +566,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                     accessoryImage: nil,
                     accessoryType: .disclosureIndicator
                 )
-                item.userInfo = self.rowCover(path: Self.playlistCoverPath(name: playlist.name, version: Int(self.homeRefreshStartTime)))
+                item.userInfo = self.rowCover(path: Self.playlistCoverPath(name: playlist.name, version: Int(self.homeRefreshStartTime)),
+                                              ignoresCap: playlists.count <= Self.maxPlaylistsWithAllCovers)
                 item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
                     self?.handlePlaylistSelection(playlist: playlist, server: server)
                     completion()
@@ -1033,9 +1038,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// The same for a picture at another (already escaped) path on the server.
-    private func rowCover(path: String?) -> CarPlayRowCover? {
+    private func rowCover(path: String?, ignoresCap: Bool = true) -> CarPlayRowCover? {
         guard let path = path else { return nil }
-        return URL(string: SettingsManager.shared.buildURLString(path: path)).map { CarPlayRowCover(url: $0, ignoresCap: true) }
+        return URL(string: SettingsManager.shared.buildURLString(path: path)).map { CarPlayRowCover(url: $0, ignoresCap: ignoresCap) }
     }
 
     /// An artist's photo, by Material's rules: the server's own picture of the
@@ -1048,8 +1053,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     }
 
     /// The picture Material shows for a playlist: the user's own, else the first
-    /// cover among its songs. A server without Material answers 404. The answer is
-    /// a permanent redirect, so `version` keeps an old one from being reused.
+    /// cover among its songs, else a generic one. A server without Material
+    /// answers 404. The answer is a permanent redirect, so `version` keeps an
+    /// old one from being reused.
     static func playlistCoverPath(name: String, version: Int) -> String? {
         // What JavaScript's encodeURIComponent leaves alone, as Material sends it.
         let unescaped = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
@@ -1552,8 +1558,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// a reply for an older load or another server changes nothing.
     private func refreshHomeTemplateData() {
         homeRefreshStartTime = CFAbsoluteTimeGetCurrent()
-        artistPhotoPlugin = nil
-        checkArtistPhotoPlugin()
+        checkArtistPhotoPlugin(again: true)
         let refreshID = homeLoader.start()
         os_log(.info, log: logger, "🔄 Fetching metadata for CarPlay home (load %d)", refreshID)
     }
@@ -2099,12 +2104,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    /// `replacing` swaps that page for the next one. "More" pages must not
-    /// stack: CarPlay allows 5 templates, so stacked pages ran out after two
-    /// "More" taps and the rest of a large range was unreachable (GH #113).
-    /// `existing` reloads that page in place (new limits).
     /// The row of an artist list: opens the artist's albums.
-    private func artistRow(_ artist: Artist, detailText: String?, placeholder: UIImage, photoPlugin: Bool, server: String) -> CPListItem {
+    private func artistRow(_ artist: Artist, detailText: String?, placeholder: UIImage, server: String) -> CPListItem {
         let item = CPListItem(
             text: artist.name,
             detailText: detailText,
@@ -2112,7 +2113,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             accessoryImage: nil,
             accessoryType: .disclosureIndicator
         )
-        item.userInfo = rowCover(path: Self.artistPhotoPath(artist, plugin: photoPlugin))
+        item.userInfo = rowCover(path: Self.artistPhotoPath(artist, plugin: hasArtistPhotoPlugin))
         item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
             self?.showArtistAlbums(artist: artist, server: server)
             completion()
@@ -2120,8 +2121,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         return item
     }
 
+    /// `replacing` swaps that page for the next one. "More" pages must not
+    /// stack: CarPlay allows 5 templates, so stacked pages ran out after two
+    /// "More" taps and the rest of a large range was unreachable (GH #113).
+    /// `existing` reloads that page in place (new limits).
     func fetchArtistsForRange(offset: Int, count: Int, title: String,
-                                      replacing: CPTemplate? = nil, into existing: CPListTemplate? = nil) {
+                              replacing: CPTemplate? = nil, into existing: CPListTemplate? = nil) {
         guard let coordinator = AudioManager.shared.slimClient else { return }
 
         // All of it if it fits, else leave the last row for "More"
@@ -2139,63 +2144,62 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
 
         let server = SettingsManager.shared.serverToken
         let generation = existing.map { beginReload($0) }
-        checkArtistPhotoPlugin { [weak self] photoPlugin in
-            coordinator.sendJSONRPCCommandDirect(fetchCommand) { response in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if let existing = existing, !self.isCurrentReload(existing, generation) { return }
+        checkArtistPhotoPlugin()
+        coordinator.sendJSONRPCCommandDirect(fetchCommand) { [weak self] response in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let existing = existing, !self.isCurrentReload(existing, generation) { return }
 
-                    guard let result = response["result"] as? [String: Any],
-                          let artistsLoop = result["artists_loop"] as? [[String: Any]] else {
-                        os_log(.error, log: self.logger, "❌ Failed to fetch artists for range %{public}s", title)
-                        return
-                    }
-
-                    let artists = artistsLoop.compactMap { artistData -> Artist? in
-                        guard let id = artistData["id"] as? String ?? (artistData["id"] as? Int).map(String.init),
-                              let name = artistData["artist"] as? String else {
-                            return nil
-                        }
-                        return Artist(id: id, name: name, albumCount: nil, portraitID: Artist.portraitID(artistData))
-                    }
-
-                    let placeholder = self.createListPlaceholderImage("music.mic")
-                    var artistItems = artists.map {
-                        self.artistRow($0, detailText: nil, placeholder: placeholder, photoPlugin: photoPlugin, server: server)
-                    }
-
-                    // Add "More..." if there are remaining artists beyond this page
-                    let remaining = count - pageSize
-                    if remaining > 0 {
-                        let moreItem = CPListItem(
-                            text: String(localized: "More (\(String(remaining)) remaining)"),
-                            detailText: nil,
-                            image: nil,
-                            accessoryImage: nil,
-                            accessoryType: .disclosureIndicator
-                        )
-                        let nextOffset = offset + pageSize
-                        moreItem.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                            self?.fetchArtistsForRange(offset: nextOffset, count: remaining, title: title,
-                                                       replacing: self?.interfaceController?.topTemplate)
-                            completion()
-                        }
-                        artistItems.append(moreItem)
-                    }
-
-                    let sections = [CPListSection(items: artistItems)]
-                    if let existing = existing {
-                        self.finishReload(existing, sections: sections, limit: maxItems)
-                    } else {
-                        let artistsTemplate = CPListTemplate(title: title, sections: sections)
-                        self.showTemplate(artistsTemplate, replacing: replacing)
-                        self.registerRefresh(artistsTemplate, limit: maxItems, usesIcons: false) { [weak self] template in
-                            self?.fetchArtistsForRange(offset: offset, count: count, title: title, into: template)
-                        }
-                    }
-                    os_log(.info, log: self.logger, "✅ Displayed %d artists for %{public}s (%d remaining)",
-                           artists.count, title, max(0, count - pageSize))
+                guard let result = response["result"] as? [String: Any],
+                      let artistsLoop = result["artists_loop"] as? [[String: Any]] else {
+                    os_log(.error, log: self.logger, "❌ Failed to fetch artists for range %{public}s", title)
+                    return
                 }
+
+                let artists = artistsLoop.compactMap { artistData -> Artist? in
+                    guard let id = artistData["id"] as? String ?? (artistData["id"] as? Int).map(String.init),
+                          let name = artistData["artist"] as? String else {
+                        return nil
+                    }
+                    return Artist(id: id, name: name, albumCount: nil, portraitID: Artist.portraitID(artistData))
+                }
+
+                let placeholder = self.createListPlaceholderImage("music.mic")
+                var artistItems = artists.map {
+                    self.artistRow($0, detailText: nil, placeholder: placeholder, server: server)
+                }
+
+                // Add "More..." if there are remaining artists beyond this page
+                let remaining = count - pageSize
+                if remaining > 0 {
+                    let moreItem = CPListItem(
+                        text: String(localized: "More (\(String(remaining)) remaining)"),
+                        detailText: nil,
+                        image: nil,
+                        accessoryImage: nil,
+                        accessoryType: .disclosureIndicator
+                    )
+                    let nextOffset = offset + pageSize
+                    moreItem.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
+                        self?.fetchArtistsForRange(offset: nextOffset, count: remaining, title: title,
+                                                   replacing: self?.interfaceController?.topTemplate)
+                        completion()
+                    }
+                    artistItems.append(moreItem)
+                }
+
+                let sections = [CPListSection(items: artistItems)]
+                if let existing = existing {
+                    self.finishReload(existing, sections: sections, limit: maxItems)
+                } else {
+                    let artistsTemplate = CPListTemplate(title: title, sections: sections)
+                    self.showTemplate(artistsTemplate, replacing: replacing)
+                    self.registerRefresh(artistsTemplate, limit: maxItems, usesIcons: false) { [weak self] template in
+                        self?.fetchArtistsForRange(offset: offset, count: count, title: title, into: template)
+                    }
+                }
+                os_log(.info, log: self.logger, "✅ Displayed %d artists for %{public}s (%d remaining)",
+                       artists.count, title, max(0, count - pageSize))
             }
         }
     }
@@ -2301,6 +2305,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         os_log(.info, log: logger, "🎤 Fetching random artists for CarPlay")
 
         let server = SettingsManager.shared.serverToken
+        checkArtistPhotoPlugin()
         fetchRandomArtists { [weak self] artists in
             guard let self = self else { return }
 
@@ -2309,22 +2314,19 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 return
             }
 
-            self.checkArtistPhotoPlugin { [weak self] photoPlugin in
-                guard let self = self else { return }
-                let placeholder = self.createListPlaceholderImage("music.mic")
-                let artistItems = artists.map { artist in
-                    self.artistRow(artist, detailText: artist.albumCount.map { "\($0) album\($0 == 1 ? "" : "s")" },
-                                   placeholder: placeholder, photoPlugin: photoPlugin, server: server)
-                }
-
-                let artistsTemplate = CPListTemplate(
-                    title: String(localized: "Random Artists"),
-                    sections: [CPListSection(items: artistItems)]
-                )
-
-                self.pushTemplateSafely(artistsTemplate, animated: true)
-                os_log(.info, log: self.logger, "✅ Displayed %d random artists", artistItems.count)
+            let placeholder = self.createListPlaceholderImage("music.mic")
+            let artistItems = artists.map { artist in
+                self.artistRow(artist, detailText: artist.albumCount.map { "\($0) album\($0 == 1 ? "" : "s")" },
+                               placeholder: placeholder, server: server)
             }
+
+            let artistsTemplate = CPListTemplate(
+                title: String(localized: "Random Artists"),
+                sections: [CPListSection(items: artistItems)]
+            )
+
+            self.pushTemplateSafely(artistsTemplate, animated: true)
+            os_log(.info, log: self.logger, "✅ Displayed %d random artists", artistItems.count)
         }
     }
 
@@ -2659,21 +2661,22 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    /// Whether the active server has the plugin with artist photos. Without it
-    /// the server sends one generic picture for every artist. Answers at once
-    /// after the first time.
-    private func checkArtistPhotoPlugin(completion: @escaping (Bool) -> Void = { _ in }) {
+    /// Asks the active server for the plugin with artist photos, unless it has
+    /// said already. Lists don't wait for the answer: opened before it, they
+    /// show placeholders.
+    func checkArtistPhotoPlugin(again: Bool = false) {
         let server = SettingsManager.shared.serverToken
-        if let known = artistPhotoPlugin, known.server == server {
-            completion(known.available)
-            return
-        }
+        guard again || artistPhotoPlugin?.server != server else { return }
         checkServerCan(["musicartistinfo", "artistphoto"]) { [weak self] can in
             if let can = can {
                 self?.artistPhotoPlugin = (server, can)
             }
-            completion(can == true)
         }
+    }
+
+    /// Without the plugin the server sends one generic picture for every artist.
+    var hasArtistPhotoPlugin: Bool {
+        artistPhotoPlugin?.server == SettingsManager.shared.serverToken && artistPhotoPlugin?.available == true
     }
 
     private func hitsItems(for artist: Artist, server: String) -> [CPListItem] {
