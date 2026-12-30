@@ -96,4 +96,28 @@ final class CarPlayArtworkTests: XCTestCase {
         XCTAssertEqual(resolve("html/100% mix.png"),
                        "http://192.168.1.8:9000/html/100%25%20mix.png")
     }
+
+    // MARK: - Artist photos and playlist covers (Material's rules)
+
+    func testArtistPhotoIsTheServersOwnElseThePlugins() {
+        let own = Artist(id: "7", name: "A", albumCount: nil, portraitID: "ab12")
+        let plain = Artist(id: "7", name: "A", albumCount: nil)
+        XCTAssertEqual(CarPlaySceneDelegate.artistPhotoPath(own, plugin: true), "/contributor/ab12/image_200x200_f")
+        XCTAssertEqual(CarPlaySceneDelegate.artistPhotoPath(own, plugin: false), "/contributor/ab12/image_200x200_f")
+        XCTAssertEqual(CarPlaySceneDelegate.artistPhotoPath(plain, plugin: true), "/imageproxy/mai/artist/7/image_200x200_f")
+        XCTAssertNil(CarPlaySceneDelegate.artistPhotoPath(plain, plugin: false))
+    }
+
+    func testPortraitIDArrivesAsTextOrNumber() {
+        XCTAssertEqual(Artist.portraitID(["portraitid": "ab12"]), "ab12")
+        XCTAssertEqual(Artist.portraitID(["portraitid": 1234]), "1234")
+        XCTAssertNil(Artist.portraitID([:]))
+    }
+
+    func testPlaylistCoverPathEscapesTheName() throws {
+        let path = try XCTUnwrap(CarPlaySceneDelegate.playlistCoverPath(name: "50% Rock/Pop? & Été #1", version: 5))
+        XCTAssertEqual(path, "/material/playlists/50%25%20Rock%2FPop%3F%20%26%20%C3%89t%C3%A9%20%231?ts=5")
+        XCTAssertNotNil(URL(string: "http://192.168.1.8:9000" + path))
+        XCTAssertNil(CarPlaySceneDelegate.playlistCoverPath(name: "", version: 5))
+    }
 }

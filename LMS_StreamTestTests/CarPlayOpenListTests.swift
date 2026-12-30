@@ -292,4 +292,55 @@ final class CarPlayOpenListTests: XCTestCase {
         while !done, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
         XCTAssertTrue(done)
     }
+
+    // MARK: - Pictures of artists and playlists
+
+    /// Answers like a server with one artist that has its own picture and one without.
+    private func answerArtists(plugin: Int) {
+        web.respond { body in
+            if body.contains(#""can""#) { return (200, #"{"result":{"_can":\#(plugin)}}"#) }
+            return (200, #"{"result":{"count":2,"artists_loop":[{"id":1,"artist":"Own","portraitid":"ab12"},{"id":2,"artist":"Plain"}]}}"#)
+        }
+    }
+
+    private var coverPaths: [String?] {
+        shownRows.map { ($0.userInfo as? CarPlayRowCover).map { $0.url.path } }
+    }
+
+    func testArtistListsShowPhotosWithThePlugin() throws {
+        answerArtists(plugin: 1)
+        let photos = ["/contributor/ab12/image_200x200_f", "/imageproxy/mai/artist/2/image_200x200_f"]
+        XCTAssertEqual(try rows { scene.fetchArtistsForRange(offset: 0, count: 2, title: "A") }, ["Own", "Plain"])
+        XCTAssertEqual(coverPaths, photos)
+        XCTAssertFalse(shownRows.contains { $0.image == nil }, "a row has no placeholder")
+
+        _ = try rows { scene.showRandomArtists() }
+        XCTAssertEqual(Set(coverPaths), Set(photos))
+        XCTAssertEqual(web.requests(since: 0).filter { $0.contains("musicartistinfo") }.count, 1, "asked once")
+    }
+
+    func testArtistsWithoutAPhotoKeepThePlaceholderWithoutThePlugin() throws {
+        answerArtists(plugin: 0)
+        _ = try rows { scene.fetchArtistsForRange(offset: 0, count: 2, title: "A") }
+        XCTAssertEqual(coverPaths, ["/contributor/ab12/image_200x200_f", nil])
+        XCTAssertFalse(shownRows.contains { $0.image == nil }, "a row has no placeholder")
+    }
+
+    func testPluginIsAskedAgainOnAnotherServer() throws {
+        answerArtists(plugin: 1)
+        _ = try rows { scene.fetchArtistsForRange(offset: 0, count: 2, title: "A") }
+        let other = try WebServer()
+        otherServers.append(other)
+        web = { otherServers.append(web); return other }()
+        settings.serverWebPort = other.port
+        answerArtists(plugin: 0)
+        _ = try rows { scene.fetchArtistsForRange(offset: 0, count: 2, title: "A") }
+        XCTAssertEqual(coverPaths, ["/contributor/ab12/image_200x200_f", nil])
+    }
+
+    func testPlaylistsShowTheirCovers() throws {
+        XCTAssertEqual(try rows { scene.displayPlaylists([playlist], server: settings.serverToken) }, ["Mix"])
+        XCTAssertEqual(coverPaths, ["/material/playlists/Mix"])
+        XCTAssertNotNil(shownRows.first?.image)
+    }
 }
