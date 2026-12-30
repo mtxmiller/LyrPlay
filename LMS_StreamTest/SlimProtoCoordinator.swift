@@ -5101,6 +5101,8 @@ extension SlimProtoCoordinator {
     private var isPlayingOrAboutTo: Bool {
         // Our own Play is on its way: to LMS, or not yet carried out by it.
         if remotePlayPending || resumeInPlaceCheck != nil || userPlayUndeliveredSince != nil { return true }
+        // The muted stream of an app-open recovery: the user hears nothing.
+        if silentRecoveryOwnsMute { return false }
         // A strm 's' whose audio has not begun. The engine may still say
         // "Paused" (the song before) and the clock "stopped".
         let songIsStarting = copyDecisionPending || (pendingUnpauseSTMs && commandHandler.isStreamActive)

@@ -590,6 +590,25 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertFalse(runMain(upTo: 1) { self.a.slim.helo(ofConnection: 0) != nil }, "the server left got a HELO")
     }
 
+    /// Nothing is heard yet, so the play/pause key means play.
+    func testThePlayPauseKeyPlaysDuringASilentRecovery() {
+        connect(to: a)
+        savePosition()
+        recoverSilently()
+        XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: the jump was sent")
+        coordinator.didStartDirectStream(url: a.streamURL, format: "WAV", startTime: 0, replayGain: 1,
+                                         autostart: UInt8(ascii: "1"))
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the pause is armed")
+
+        coordinator.toggleLockScreenPlayPause()
+        XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
+        XCTAssertFalse(AudioManager.shared.isSilentRecoveryMuted, "left muted")
+        XCTAssertTrue(runMain(upTo: 10) { AudioManager.shared.getPlayerState() == "Playing" }, "the key did not play")
+        pass(1)   // past the pause on playback start and its 0.5 s fallback
+        XCTAssertEqual(a.pauses(), [], "the key or the recovery paused")
+        coordinator.didStopStream()
+    }
+
     /// The silent recovery's jump is out and its stream is still opening.
     func testTheUsersSwitchEndsASilentRecovery() {
         useBackup()
