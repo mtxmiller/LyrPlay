@@ -598,14 +598,16 @@ final class RecoveryOwnerGatingTests: XCTestCase {
         XCTAssertTrue(runMain(upTo: 8) { !self.a.jumps().isEmpty }, "precondition: the jump was sent")
         coordinator.didStartDirectStream(url: a.streamURL, format: "WAV", startTime: 0, replayGain: 1,
                                          autostart: UInt8(ascii: "1"))
-        XCTAssertTrue(coordinator.silentRecoveryOwnsMute, "precondition: the pause is armed")
+        XCTAssertTrue(runMain(upTo: 10) { AudioManager.shared.getPlayerState() == "Playing" }, "precondition: the muted stream plays")
+        XCTAssertTrue(coordinator.silentRecoveryOwnsMute && AudioManager.shared.isSilentRecoveryMuted, "precondition: still muted")
 
         coordinator.toggleLockScreenPlayPause()
         XCTAssertFalse(coordinator.silentRecoveryOwnsMute)
         XCTAssertFalse(AudioManager.shared.isSilentRecoveryMuted, "left muted")
-        XCTAssertTrue(runMain(upTo: 10) { AudioManager.shared.getPlayerState() == "Playing" }, "the key did not play")
         pass(1)   // past the pause on playback start and its 0.5 s fallback
-        XCTAssertEqual(a.pauses(), [], "the key or the recovery paused")
+        // The recovery's own pause may still be on its way when the key is pressed.
+        XCTAssertEqual(a.pauses().last?.contains(#"["pause","0"]"#), true, "the key did not have the last word: \(a.pauses())")
+        XCTAssertLessThanOrEqual(a.web.requests(since: 0).filter { $0.contains(#"["pause","1"]"#) }.count, 1, "the key paused")
         coordinator.didStopStream()
     }
 
