@@ -240,9 +240,16 @@ struct Artist: Identifiable, Hashable {
     let id: String
     let name: String
     let albumCount: Int?
+    /// The server's own picture of the artist, for `/contributor/<id>/image`.
+    var portraitID: String? = nil
 }
 
 extension Artist {
+    /// `portraitid` (tag 4) arrives as String OR Int from LMS.
+    static func portraitID(_ artistData: [String: Any]) -> String? {
+        artistData["portraitid"] as? String ?? (artistData["portraitid"] as? Int).map(String.init)
+    }
+
     private static let parseLogger = OSLog(subsystem: "com.lmsstream", category: "Artist")
 
     /// Parses an `artists_loop` JSON array from LMS `["artists", ...]` into Artist instances.

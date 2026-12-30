@@ -45,6 +45,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// The image rows on Home now; thumbnails are set on these in place.
     private weak var homeNewMusicRow: CPListImageRowItem?
     private weak var homeRandomReleasesRow: CPListImageRowItem?
+    /// The rows on Home now that have an icon, to recolor it when the style changes.
+    private var homeIcons: [(row: CPListItem, symbol: String)] = []
+    /// Whether `server` has artist photos of the Music & Artist Information
+    /// plugin; nil until it has said so. Asked again by each Home load.
+    private var artistPhotoPlugin: (server: String, available: Bool)?
 
     // Connection observer for event-driven data loading
     private var connectionObserver: NSObjectProtocol?
@@ -83,6 +88,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// Cap even when the car reports more: one page of a large library stays
     /// quick to load, and some cars report 500 while showing far fewer.
     private static let maxListRows = 100
+
+    /// For each cover, Material goes through every playlist on the server. With
+    /// more playlists than this only a page's first rows get theirs.
+    private static let maxPlaylistsWithAllCovers = 100
 
     /// Lists that reload in place (updateSections, never a pop or push) when
     /// the limits shrink or the style changes, so a page that no longer fits gets
@@ -544,18 +553,21 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    private func displayPlaylists(_ playlists: [Playlist], server: String, from: CPTemplate? = nil) {
+    func displayPlaylists(_ playlists: [Playlist], server: String, from: CPTemplate? = nil) {
         showPagedList(title: String(localized: "Playlists"), server: server, emptyText: String(localized: "No playlists"), from: from) { [weak self] offset, limit, done in
             guard let self = self else { return }
             let page = playlists.dropFirst(offset).prefix(limit)
+            let placeholder = self.createListPlaceholderImage("music.note.list")
             let items = page.map { playlist -> CPListItem in
                 let item = CPListItem(
                     text: playlist.name,
                     detailText: playlist.trackCountDisplay,
-                    image: nil,
+                    image: placeholder,
                     accessoryImage: nil,
                     accessoryType: .disclosureIndicator
                 )
+                item.userInfo = self.rowCover(path: Self.playlistCoverPath(name: playlist.name, version: Int(self.homeRefreshStartTime)),
+                                              ignoresCap: playlists.count <= Self.maxPlaylistsWithAllCovers)
                 item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
                     self?.handlePlaylistSelection(playlist: playlist, server: server)
                     completion()
@@ -1025,6 +1037,32 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         return URL(string: urlString).map { CarPlayRowCover(url: $0, ignoresCap: ignoresCap) }
     }
 
+    /// The same for a picture at another (already escaped) path on the server.
+    private func rowCover(path: String?, ignoresCap: Bool = true) -> CarPlayRowCover? {
+        guard let path = path else { return nil }
+        return URL(string: SettingsManager.shared.buildURLString(path: path)).map { CarPlayRowCover(url: $0, ignoresCap: ignoresCap) }
+    }
+
+    /// An artist's photo, by Material's rules: the server's own picture of the
+    /// artist, else the Music & Artist Information plugin's. nil: neither.
+    static func artistPhotoPath(_ artist: Artist, plugin: Bool) -> String? {
+        if let portrait = artist.portraitID, !portrait.isEmpty {
+            return "/contributor/\(portrait)/image_200x200_f"
+        }
+        return plugin ? "/imageproxy/mai/artist/\(artist.id)/image_200x200_f" : nil
+    }
+
+    /// The picture Material shows for a playlist: the user's own, else the first
+    /// cover among its songs, else a generic one. A server without Material
+    /// answers 404. The answer is a permanent redirect, so `version` keeps an
+    /// old one from being reused.
+    static func playlistCoverPath(name: String, version: Int) -> String? {
+        // What JavaScript's encodeURIComponent leaves alone, as Material sends it.
+        let unescaped = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+        guard !name.isEmpty, let escaped = name.addingPercentEncoding(withAllowedCharacters: unescaped) else { return nil }
+        return "/material/playlists/\(escaped)?ts=\(version)"
+    }
+
     /// Resolve a favorite's `icon`/`image` string into a loadable artwork URL.
     /// Pure + unit-tested (`CarPlayArtworkTests`). iOS/CarPlay twin of tvOS
     /// `LMSArtworkURL.favoriteIcon` — kept separate on purpose: auth differs
@@ -1483,9 +1521,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// Builds an immediate template with just the Resume item - no network calls
     /// This allows CarPlay UI to appear instantly on connection
     private func buildImmediateHomeTemplate() -> CPListTemplate {
+        homeIcons = []
         // Resume Playback item - always available immediately
         let resumeItem = CPListItem(
-            text: String(localized: "▶︎ Resume Playback"),
+            text: Self.homeResumeText,
             detailText: String(localized: "Start or resume from saved position"),
             image: nil,
             accessoryImage: nil,
@@ -1506,6 +1545,9 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             accessoryType: .none
         )
 
+        setHomeIcon("play.circle.fill", on: resumeItem)
+        setHomeIcon("hourglass", on: loadingItem)
+
         let section = CPListSection(items: [resumeItem, loadingItem])
         return CPListTemplate(title: "LyrPlay", sections: [section])
     }
@@ -1516,6 +1558,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// a reply for an older load or another server changes nothing.
     private func refreshHomeTemplateData() {
         homeRefreshStartTime = CFAbsoluteTimeGetCurrent()
+        checkArtistPhotoPlugin(again: true)
         let refreshID = homeLoader.start()
         os_log(.info, log: logger, "🔄 Fetching metadata for CarPlay home (load %d)", refreshID)
     }
@@ -1603,11 +1646,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// Build the home screen sections from cached data.
     /// Shared by both setRootTemplate (initial) and updateSections (artwork refresh).
     private func buildHomeTemplateSections() -> [CPListSection] {
+        homeIcons = []
         var items: [CPListTemplateItem] = []
 
         // Item 1: Resume Playback (always first)
         let resumeItem = CPListItem(
-            text: String(localized: "▶︎ Resume Playback"),
+            text: Self.homeResumeText,
             detailText: String(localized: "Start or resume from saved position"),
             image: nil,
             accessoryImage: nil,
@@ -1618,6 +1662,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             self?.pushNowPlayingTemplate()
             completion()
         }
+        setHomeIcon("play.circle.fill", on: resumeItem)
         items.append(resumeItem)
 
         // Add New Music row if we have albums
@@ -1649,6 +1694,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             self?.showFavorites()
             completion()
         }
+        setHomeIcon("star.fill", on: favoritesItem)
         items.append(favoritesItem)
 
         // Add Browse Artists item (alphabetical)
@@ -1663,6 +1709,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             self?.showBrowseArtists()
             completion()
         }
+        setHomeIcon("music.mic", on: browseArtistsItem)
         items.append(browseArtistsItem)
 
         // Add Playlists item (navigates to full playlist list)
@@ -1677,6 +1724,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             self?.showPlaylists()
             completion()
         }
+        setHomeIcon("music.note.list", on: playlistsItem)
         items.append(playlistsItem)
 
         // Add Random Artists item
@@ -1691,6 +1739,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             self?.showRandomArtists()
             completion()
         }
+        setHomeIcon("shuffle", on: randomArtistsItem)
         items.append(randomArtistsItem)
 
         // Add Refresh item at bottom
@@ -1706,6 +1755,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             completion()
         }
         homeRefreshItem = refreshItem
+        setHomeIcon("arrow.clockwise", on: refreshItem)
         items.append(refreshItem)
 
         return [CPListSection(items: items)]
@@ -1866,6 +1916,20 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                                  height: iconSize)
             if let icon = UIImage(systemName: "music.note")?.withTintColor(.systemGray, renderingMode: .alwaysOriginal) {
                 icon.draw(in: iconRect)
+            }
+        }
+    }
+
+    /// The picture of an artist or playlist row until its own has loaded.
+    private func createListPlaceholderImage(_ systemName: String) -> UIImage {
+        let size = CGSize(width: 200, height: 200)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+
+            let symbol = UIImage.SymbolConfiguration(pointSize: 90)
+            if let icon = UIImage(systemName: systemName, withConfiguration: symbol)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                icon.draw(at: CGPoint(x: (size.width - icon.size.width) / 2, y: (size.height - icon.size.height) / 2))
             }
         }
     }
@@ -2040,12 +2104,29 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
+    /// The row of an artist list: opens the artist's albums.
+    private func artistRow(_ artist: Artist, detailText: String?, placeholder: UIImage, server: String) -> CPListItem {
+        let item = CPListItem(
+            text: artist.name,
+            detailText: detailText,
+            image: placeholder,
+            accessoryImage: nil,
+            accessoryType: .disclosureIndicator
+        )
+        item.userInfo = rowCover(path: Self.artistPhotoPath(artist, plugin: hasArtistPhotoPlugin))
+        item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
+            self?.showArtistAlbums(artist: artist, server: server)
+            completion()
+        }
+        return item
+    }
+
     /// `replacing` swaps that page for the next one. "More" pages must not
     /// stack: CarPlay allows 5 templates, so stacked pages ran out after two
     /// "More" taps and the rest of a large range was unreachable (GH #113).
     /// `existing` reloads that page in place (new limits).
-    private func fetchArtistsForRange(offset: Int, count: Int, title: String,
-                                      replacing: CPTemplate? = nil, into existing: CPListTemplate? = nil) {
+    func fetchArtistsForRange(offset: Int, count: Int, title: String,
+                              replacing: CPTemplate? = nil, into existing: CPListTemplate? = nil) {
         guard let coordinator = AudioManager.shared.slimClient else { return }
 
         // All of it if it fits, else leave the last row for "More"
@@ -2058,11 +2139,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         let fetchCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": ["", ["artists", offset, pageSize, "role_id:ALBUMARTIST"]]
+            "params": ["", ["artists", offset, pageSize, "role_id:ALBUMARTIST", "tags:4"]]
         ]
 
         let server = SettingsManager.shared.serverToken
         let generation = existing.map { beginReload($0) }
+        checkArtistPhotoPlugin()
         coordinator.sendJSONRPCCommandDirect(fetchCommand) { [weak self] response in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -2079,26 +2161,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                           let name = artistData["artist"] as? String else {
                         return nil
                     }
-                    return Artist(id: id, name: name, albumCount: nil)
+                    return Artist(id: id, name: name, albumCount: nil, portraitID: Artist.portraitID(artistData))
                 }
 
-                var artistItems: [CPListItem] = []
-
-                for artist in artists {
-                    let item = CPListItem(
-                        text: artist.name,
-                        detailText: nil,
-                        image: nil,
-                        accessoryImage: nil,
-                        accessoryType: .disclosureIndicator
-                    )
-
-                    item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                        self?.showArtistAlbums(artist: artist, server: server)
-                        completion()
-                    }
-
-                    artistItems.append(item)
+                let placeholder = self.createListPlaceholderImage("music.mic")
+                var artistItems = artists.map {
+                    self.artistRow($0, detailText: nil, placeholder: placeholder, server: server)
                 }
 
                 // Add "More..." if there are remaining artists beyond this page
@@ -2233,10 +2301,11 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         }
     }
 
-    private func showRandomArtists() {
+    func showRandomArtists() {
         os_log(.info, log: logger, "🎤 Fetching random artists for CarPlay")
 
         let server = SettingsManager.shared.serverToken
+        checkArtistPhotoPlugin()
         fetchRandomArtists { [weak self] artists in
             guard let self = self else { return }
 
@@ -2245,24 +2314,10 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                 return
             }
 
-            var artistItems: [CPListItem] = []
-
-            for artist in artists {
-                let detailText = artist.albumCount.map { "\($0) album\($0 == 1 ? "" : "s")" }
-                let item = CPListItem(
-                    text: artist.name,
-                    detailText: detailText,
-                    image: nil,
-                    accessoryImage: nil,
-                    accessoryType: .disclosureIndicator
-                )
-
-                item.handler = { [weak self] (item: CPSelectableListItem, completion: @escaping () -> Void) in
-                    self?.showArtistAlbums(artist: artist, server: server)
-                    completion()
-                }
-
-                artistItems.append(item)
+            let placeholder = self.createListPlaceholderImage("music.mic")
+            let artistItems = artists.map { artist in
+                self.artistRow(artist, detailText: artist.albumCount.map { "\($0) album\($0 == 1 ? "" : "s")" },
+                               placeholder: placeholder, server: server)
             }
 
             let artistsTemplate = CPListTemplate(
@@ -2477,6 +2532,16 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
         UIImage(systemName: systemName)?.withTintColor(listIconColor, renderingMode: .alwaysOriginal)
     }
 
+    /// Home's Resume row has an icon, so its text goes without the ▶︎.
+    private static var homeResumeText: String {
+        String(localized: "▶︎ Resume Playback").replacingOccurrences(of: "▶︎ ", with: "")
+    }
+
+    private func setHomeIcon(_ systemName: String, on row: CPListItem) {
+        row.setImage(listIcon(systemName))
+        homeIcons.append((row, systemName))
+    }
+
     // MARK: - List reloads (limits and style)
 
     private func registerRefresh(_ template: CPListTemplate, limit: Int, usesIcons: Bool,
@@ -2571,24 +2636,47 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
     /// True when the server has the HitsPlaylist plugin (its `hitsplaylist playhits`
     /// command is registered). Without it the Hits rows are not shown.
     private func checkHitsPluginAvailable(completion: @escaping (Bool) -> Void) {
+        checkServerCan(["hitsplaylist", "playhits"]) { completion($0 == true) }
+    }
+
+    /// Whether the server knows `command`. nil: it didn't answer.
+    private func checkServerCan(_ command: [String], completion: @escaping (Bool?) -> Void) {
         guard let coordinator = AudioManager.shared.slimClient else {
-            completion(false)
+            completion(nil)
             return
         }
 
         let canCommand: [String: Any] = [
             "id": 1,
             "method": "slim.request",
-            "params": ["", ["can", "hitsplaylist", "playhits", "?"]]
+            "params": ["", ["can"] + command + ["?"]]
         ]
 
         coordinator.sendJSONRPCCommandDirect(canCommand) { response in
             let result = response["result"] as? [String: Any]
-            let can = Self.intValue(result?["_can"]) ?? 0
+            let can = Self.intValue(result?["_can"])
             DispatchQueue.main.async {
-                completion(can == 1)
+                completion(can.map { $0 == 1 })
             }
         }
+    }
+
+    /// Asks the active server for the plugin with artist photos, unless it has
+    /// said already. Lists don't wait for the answer: opened before it, they
+    /// show placeholders.
+    func checkArtistPhotoPlugin(again: Bool = false) {
+        let server = SettingsManager.shared.serverToken
+        guard again || artistPhotoPlugin?.server != server else { return }
+        checkServerCan(["musicartistinfo", "artistphoto"]) { [weak self] can in
+            if let can = can {
+                self?.artistPhotoPlugin = (server, can)
+            }
+        }
+    }
+
+    /// Without the plugin the server sends one generic picture for every artist.
+    var hasArtistPhotoPlugin: Bool {
+        artistPhotoPlugin?.server == SettingsManager.shared.serverToken && artistPhotoPlugin?.available == true
     }
 
     private func hitsItems(for artist: Artist, server: String) -> [CPListItem] {
@@ -2840,7 +2928,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
             let fetchCommand: [String: Any] = [
                 "id": 1,
                 "method": "slim.request",
-                "params": ["", ["artists", randomOffset, 20, "role_id:ALBUMARTIST"]]
+                "params": ["", ["artists", randomOffset, 20, "role_id:ALBUMARTIST", "tags:4"]]
             ]
 
             coordinator.sendJSONRPCCommandDirect(fetchCommand) { [weak self] response in
@@ -2857,7 +2945,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPN
                               let name = artistData["artist"] as? String else {
                             return nil
                         }
-                        return Artist(id: id, name: name, albumCount: nil)
+                        return Artist(id: id, name: name, albumCount: nil, portraitID: Artist.portraitID(artistData))
                     }
 
                     // Shuffle the results so adjacent artists aren't always together
@@ -3514,6 +3602,7 @@ extension CarPlaySceneDelegate: CPSessionConfigurationDelegate {
                    contentStyle.contains(.light) ? "light" : "dark")
             guard contentStyle != self.contentStyle else { return }
             self.contentStyle = contentStyle
+            self.homeIcons.forEach { $0.row.setImage(self.listIcon($0.symbol)) }
             self.reloadListsForNewLimits()
         }
     }
