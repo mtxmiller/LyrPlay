@@ -254,7 +254,11 @@ struct ContentView: View {
                 // The real top inset comes from the ZStack-level GeometryReader (.background below),
                 // NOT from here — a GeometryReader under .ignoresSafeArea reads 0. WebView reacts
                 // to topInset changes in updateUIView (rotation, cold launch / CarPlay foreground).
-                .ignoresSafeArea(.container, edges: [.top, .bottom])
+                // .all, not .container: that also leaves out the keyboard. Otherwise SwiftUI makes the
+                // web view shorter while typing, and on an iPad in landscape Material then switches
+                // to its phone layout and keeps that layout's now-playing bar height. WebKit moves
+                // the page itself to keep the text field in view, as Safari does.
+                .ignoresSafeArea(.all, edges: [.top, .bottom])
                 .opacity(isLoading ? 0 : 1) // Hidden while loading; the loading screen fades out over it
                 .onChange(of: webView) { newWebView in
                     // Pass webView reference to coordinator for Material UI refresh
