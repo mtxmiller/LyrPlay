@@ -254,11 +254,7 @@ struct ContentView: View {
                 // The real top inset comes from the ZStack-level GeometryReader (.background below),
                 // NOT from here — a GeometryReader under .ignoresSafeArea reads 0. WebView reacts
                 // to topInset changes in updateUIView (rotation, cold launch / CarPlay foreground).
-                // .all, not .container: that also leaves out the keyboard. Otherwise SwiftUI makes the
-                // web view shorter while typing, and on an iPad in landscape Material then switches
-                // to its phone layout and keeps that layout's now-playing bar height. WebKit moves
-                // the page itself to keep the text field in view, as Safari does.
-                .ignoresSafeArea(.all, edges: [.top, .bottom])
+                .ignoresSafeArea(.container, edges: [.top, .bottom])
                 .opacity(isLoading ? 0 : 1) // Hidden while loading; the loading screen fades out over it
                 .onChange(of: webView) { newWebView in
                     // Pass webView reference to coordinator for Material UI refresh
@@ -1231,6 +1227,28 @@ struct WebView: UIViewRepresentable {
 
     private let logger = OSLog(subsystem: "com.lmsstream", category: "WebView")
     
+    /// bd f7rf: on an iPad in landscape the keyboard leaves the page less than the 425 px
+    /// Material wants for its desktop layout. Material then switched to its phone layout,
+    /// and kept that layout's now-playing bar height after the keyboard closed. So no
+    /// switch for a low page while a text field has the focus (an iframe is a settings or
+    /// plugin page). The page must still shrink: that keeps dialog buttons above the keyboard.
+    static let keepLayoutWhileTypingScript = """
+    (function install() {
+        if (window.__lyrKeepLayout) { return; }
+        if (typeof app === 'undefined' || !app || typeof app.checkLayout !== 'function' || !app.$store) {
+            setTimeout(install, 500); return;
+        }
+        window.__lyrKeepLayout = true;
+        var check = app.checkLayout;
+        app.checkLayout = function () {
+            var e = document.activeElement;
+            var typing = !!e && (/^(INPUT|TEXTAREA|IFRAME)$/.test(e.tagName) || e.isContentEditable);
+            if (typing && app.$store.state.desktopLayout && window.innerWidth >= LMS_MIN_DESKTOP_WIDTH) { return; }
+            return check.apply(this, arguments);
+        };
+    })();
+    """
+
     func makeUIView(context: Context) -> WKWebView {
         // Mask credentials in URL for logging (security)
         let maskedURL = url.absoluteString.maskingURLCredentials
@@ -1249,6 +1267,8 @@ struct WebView: UIViewRepresentable {
         // Tells a player the user chose from Material's own switch to its
         // default player, so only the second is undone after a reconnect.
         contentController.addUserScript(WKUserScript(source: MaterialPlayerRestore.watchScript,
+                                                     injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        contentController.addUserScript(WKUserScript(source: Self.keepLayoutWhileTypingScript,
                                                      injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         configuration.userContentController = contentController
         
